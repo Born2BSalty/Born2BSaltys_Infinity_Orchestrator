@@ -4,6 +4,20 @@ use egui_kittest::{Harness, kittest::Queryable};
 
 struct LanguageScanFixture(std::path::PathBuf);
 
+struct DisplayNamesRestore(bool);
+
+impl DisplayNamesRestore {
+    fn new() -> Self {
+        Self(crate::app::mod_display_name::display_mod_names())
+    }
+}
+
+impl Drop for DisplayNamesRestore {
+    fn drop(&mut self) {
+        crate::app::mod_display_name::set_display_mod_names(self.0);
+    }
+}
+
 impl Drop for LanguageScanFixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -142,6 +156,7 @@ fn display_mod_names_toggle_defaults_off_and_sets_the_live_setting() {
     let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = DisplayNamesRestore::new();
     let mut harness = scene("en_US", UiLanguage::English);
     assert!(!harness.state().redesign_settings.display_mod_names);
     for expected in [true, false] {
@@ -154,7 +169,25 @@ fn display_mod_names_toggle_defaults_off_and_sets_the_live_setting() {
         assert_eq!(crate::app::mod_display_name::display_mod_names(), expected);
         assert_eq!(harness.state().wizard_state.step1.language, "en_US");
     }
-    crate::app::mod_display_name::set_display_mod_names(false);
+}
+
+#[test]
+fn display_mod_names_setting_restores_prior_state_on_unwind() {
+    let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = DisplayNamesRestore::new();
+    for previous in [false, true] {
+        crate::app::mod_display_name::set_display_mod_names(previous);
+        let result = std::panic::catch_unwind(|| {
+            let _restore = DisplayNamesRestore::new();
+            let _harness = scene("en_US", UiLanguage::English);
+            crate::app::mod_display_name::set_display_mod_names(!previous);
+            assert_eq!(previous, !previous, "controlled assertion unwind");
+        });
+        assert!(result.is_err());
+        assert_eq!(crate::app::mod_display_name::display_mod_names(), previous);
+    }
 }
 
 fn scene(language: &str, general: UiLanguage) -> Harness<'static, OrchestratorApp> {

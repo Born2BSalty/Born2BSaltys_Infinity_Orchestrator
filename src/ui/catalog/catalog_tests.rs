@@ -5332,12 +5332,16 @@ fn source_categories_sheet_click<T>(harness: &mut Harness<'_, T>, text: &str) {
 fn source_categories_sheet_capture<T>(harness: &mut Harness<'_, T>, name: &str) {
     if let Some(directory) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR") {
         let directory = PathBuf::from(directory);
+        let image = harness.render().unwrap();
         std::fs::create_dir_all(&directory).unwrap();
-        harness
-            .render()
-            .unwrap()
-            .save(directory.join(format!("source-categories-{name}.png")))
-            .unwrap();
+        let path = directory.join(format!("source-categories-{name}.png"));
+        image.save(&path).unwrap_or_else(|error| {
+            panic!(
+                "saving {} (parent exists: {}): {error}",
+                path.display(),
+                directory.is_dir()
+            )
+        });
     }
 }
 
@@ -5776,6 +5780,75 @@ fn source_sheet_spacing_versions_keeps_original_flush_bounds() {
             );
         }
     }
+}
+
+#[test]
+fn versions_display_name_is_editable_above_aliases_for_a_non_catalog_form() {
+    let _lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    let size = egui::vec2(1570.0, 1002.0);
+    let mut harness = source_tag_versions_scene(size, ThemePalette::Dark);
+    {
+        let form = harness
+            .state_mut()
+            .app
+            .wizard_state
+            .step2
+            .versions_ui
+            .source_form
+            .as_mut()
+            .unwrap();
+        assert_eq!(form.card_key, "tdd");
+        form.name = "EEex test".to_string();
+        form.advanced_open = true;
+    }
+    harness.run();
+    let mut input = None;
+    for _ in 0..12 {
+        let display = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| text_bounds(&shape.shape, "Display name"));
+        let aliases = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| text_bounds(&shape.shape, "Other TP2 or folder names"));
+        if let (Some(display), Some(aliases)) = (display, aliases) {
+            assert!(display.bottom() <= aliases.top());
+            input = harness
+                .output()
+                .shapes
+                .iter()
+                .filter_map(|shape| text_bounds(&shape.shape, "EEex test"))
+                .max_by(|a, b| a.top().total_cmp(&b.top()));
+            break;
+        }
+        source_categories_sheet_scroll(&mut harness, size, -120.0);
+    }
+    let input = input.expect("Versions exposes the prefilled display-name input");
+    catalog_pointer_click(&mut harness, input.center());
+    harness.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::Text("Shared display name".to_string()));
+    harness.run();
+    let form = harness
+        .state()
+        .app
+        .wizard_state
+        .step2
+        .versions_ui
+        .source_form
+        .as_ref()
+        .unwrap();
+    assert_eq!(form.name, "Shared display name");
+    assert_eq!(form.save_to, ModSourceEditDestination::GlobalDefault);
+    source_categories_sheet_capture(&mut harness, "versions-display-name-destination");
 }
 
 fn source_sheet_assert_flush_bounds(harness: &Harness<'_, CatalogScene>, size: egui::Vec2) {
@@ -6396,4 +6469,223 @@ tp2 = \"tdd\"
             .iter()
             .any(|&index| state.rows[index].tp2 == "tdd")
     );
+}
+
+#[test]
+fn clear_name_catalog_prefill_save_reset_writes_default_and_preserves_full_sources() {
+    let _lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    let root = FixtureRoot::new();
+    let mut app = isolated_app(&root);
+    mod_downloads::set_active_modlist_dir(None);
+    let defaults = mod_downloads::default_mod_downloads_content();
+    let default_name = mod_downloads::load_mod_download_sources_from_texts(defaults, "", "")
+        .mod_name("tdd")
+        .unwrap();
+    app.catalog_screen_state.replace_from_texts(defaults, "");
+    app.catalog_screen_state.open_editor("tdd");
+    assert_eq!(
+        app.catalog_screen_state
+            .editor_step2
+            .versions_ui
+            .source_form
+            .as_ref()
+            .unwrap()
+            .name,
+        default_name
+    );
+    let template = include_str!("../../core/config/user_mod_downloads.toml");
+    let custom = "\n[[mods]]\nname = \"User Display\"\ntp2 = \"tdd\"\naliases = [\"old-tdd\"]\nconfig_files = [\"settings.ini\"]\ncategories = [\"Quest\"]\n\n[[mods.sources]]\nid = \"main\"\nlabel = \"Maintainer\"\ndefault = true\ntype = \"github\"\nurl = \"https://github.com/Fixture/The_Darkest_Day\"\nrepo = \"Fixture/The_Darkest_Day\"\ncommit = \"abc123\"\n\n[[mods.sources]]\nid = \"mirror\"\nlabel = \"Mirror\"\ntype = \"url\"\nurl = \"https://example.invalid/tdd.zip\"\n";
+    let original = format!("{template}{custom}");
+    let path = mod_downloads::mod_downloads_user_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &original).unwrap();
+    let list_dir = root.join("name-prefill-list");
+    std::fs::create_dir_all(&list_dir).unwrap();
+    std::fs::write(
+        list_dir.join("mod_downloads_user.toml"),
+        "format = 2\n[[mods]]\nname = \"List Display\"\ntp2 = \"tdd\"\n",
+    )
+    .unwrap();
+    mod_downloads::set_active_modlist_dir(Some(list_dir));
+    app.catalog_screen_state
+        .replace_from_texts(defaults, &original);
+    app.catalog_screen_state.choose_source("tdd", "main");
+    app.catalog_screen_state.open_editor("tdd");
+    let form = app
+        .catalog_screen_state
+        .editor_step2
+        .versions_ui
+        .source_form
+        .as_mut()
+        .unwrap();
+    assert_eq!(form.name, "User Display");
+    form.name = "My Edited Display".to_string();
+    app.catalog_runtime
+        .save_editor(&mut app.catalog_screen_state)
+        .unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let parsed: toml::Value = toml::from_str(&saved).unwrap();
+    let before: toml::Value = toml::from_str(&original).unwrap();
+    let parent = &parsed["mods"][0];
+    assert_eq!(parent["name"].as_str(), Some("My Edited Display"));
+    for key in ["aliases", "config_files", "categories"] {
+        assert_eq!(parent[key], before["mods"][0][key]);
+    }
+    assert_eq!(parent["sources"][1], before["mods"][0]["sources"][1]);
+    let loaded = mod_downloads::load_mod_download_sources_from_texts("", &saved, "");
+    let main = loaded
+        .sources
+        .iter()
+        .find(|source| source.source_id == "main")
+        .unwrap();
+    assert_eq!(main.commit.as_deref(), Some("abc123"));
+    assert_eq!(loaded.sources.len(), 2);
+    app.catalog_screen_state.open_editor("tdd");
+    app.catalog_screen_state
+        .editor_step2
+        .versions_ui
+        .source_form
+        .as_mut()
+        .unwrap()
+        .name = "  ".to_string();
+    app.catalog_runtime
+        .save_editor(&mut app.catalog_screen_state)
+        .unwrap();
+    let cleared = std::fs::read_to_string(&path).unwrap();
+    let parsed: toml::Value = toml::from_str(&cleared).unwrap();
+    assert_eq!(
+        parsed["mods"][0]["name"].as_str(),
+        Some(default_name.as_str())
+    );
+    let reset = mod_downloads::load_mod_download_sources_from_texts(defaults, &cleared, "");
+    assert_eq!(
+        reset.mod_name("tdd").as_deref(),
+        Some(default_name.as_str())
+    );
+    assert_eq!(
+        parsed["mods"][0]["sources"][1],
+        before["mods"][0]["sources"][1]
+    );
+}
+
+#[test]
+fn catalog_display_name_first_save_appends_below_the_entire_starter() {
+    let _lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    let root = FixtureRoot::new();
+    let mut app = isolated_app(&root);
+    mod_downloads::set_active_modlist_dir(None);
+    let template = include_str!("../../core/config/user_mod_downloads.toml");
+    let path = mod_downloads::mod_downloads_user_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, template).unwrap();
+    app.catalog_screen_state = fixture_state();
+    app.catalog_screen_state.open_editor("tdd");
+    app.catalog_screen_state
+        .editor_step2
+        .versions_ui
+        .source_form
+        .as_mut()
+        .unwrap()
+        .name = "First Display".to_string();
+    app.catalog_runtime
+        .save_editor(&mut app.catalog_screen_state)
+        .unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        saved
+            .replace("\r\n", "\n")
+            .starts_with(&template.replace("\r\n", "\n"))
+    );
+    let parsed: toml::Value = toml::from_str(&saved).unwrap();
+    let entries = parsed["mods"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"].as_str(), Some("First Display"));
+    assert_ne!(entries[0]["sources"].as_array().unwrap().as_slice(), []);
+}
+
+#[test]
+fn catalog_display_name_advanced_input_precedes_aliases_and_context_rename_is_absent() {
+    struct DisplayRestore(bool);
+    impl Drop for DisplayRestore {
+        fn drop(&mut self) {
+            crate::app::mod_display_name::set_display_mod_names(self.0);
+        }
+    }
+    let _lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    let _display = DisplayRestore(crate::app::mod_display_name::display_mod_names());
+    let size = egui::vec2(1570.0, 1002.0);
+    let mut harness = catalog_scene(size, ThemePalette::Dark, "source-editor");
+    let mut found = false;
+    for _ in 0..12 {
+        let display = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| text_bounds(&shape.shape, "Display name"));
+        let aliases = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| text_bounds(&shape.shape, "Other TP2 or folder names"));
+        if let (Some(display), Some(aliases)) = (display, aliases) {
+            assert!(display.bottom() <= aliases.top());
+            source_categories_sheet_capture(&mut harness, "pr49-display-name-advanced");
+            found = true;
+            break;
+        }
+        source_categories_sheet_scroll(&mut harness, size, -120.0);
+    }
+    assert!(found, "Advanced exposes Display name above aliases");
+    {
+        let app = &mut harness.state_mut().app;
+        app.catalog_runtime
+            .dismiss_editor(&mut app.catalog_screen_state);
+    }
+    harness.run();
+    crate::app::mod_display_name::set_display_mod_names(true);
+    harness.run();
+    let name = harness
+        .state()
+        .app
+        .catalog_screen_state
+        .rows
+        .iter()
+        .find(|row| row.tp2 == "tdd")
+        .unwrap()
+        .display_label();
+    let pos = catalog_painted_text(&harness, &name).center();
+    harness.input_mut().events.extend([
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    harness.run();
+    assert!(
+        !harness
+            .output()
+            .shapes
+            .iter()
+            .any(|shape| text_bounds(&shape.shape, "Rename").is_some())
+    );
+    assert!(harness.state().app.rename_mod.is_none());
+    source_categories_sheet_capture(&mut harness, "pr49-catalog-right-click");
 }

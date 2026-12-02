@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Born2BSalty
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use tracing::{info, warn};
@@ -50,23 +51,47 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::remove_file(from)
 }
 
-const EXAMPLE_MOD_TP2: &str = "examplemod";
-
-fn mod_downloads_entry_is_example(entry: &toml::Value) -> bool {
-    entry
-        .get("tp2")
-        .and_then(toml::Value::as_str)
-        .is_some_and(|tp2| tp2.trim().eq_ignore_ascii_case(EXAMPLE_MOD_TP2))
-}
-
 fn mod_downloads_holds_user_content(table: &toml::Table) -> bool {
     table.iter().any(|(key, value)| match key.as_str() {
-        "format" => false,
-        "mods" => value
-            .as_array()
-            .is_none_or(|entries| !entries.iter().all(mod_downloads_entry_is_example)),
+        "format" => value.as_integer() != Some(2),
+        "mods" => value.as_array().is_none_or(|entries| !entries.is_empty()),
         _ => true,
     })
+}
+
+fn backup_placeholder(path: &Path) -> io::Result<()> {
+    let content = fs::read(path)?;
+    let mut index = 0u32;
+    loop {
+        let suffix = if index == 0 {
+            ".bak".to_string()
+        } else {
+            format!(".bak.{index}")
+        };
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let backup = PathBuf::from(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(&content).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = fs::remove_file(backup);
+                    return Err(error);
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                index = index
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("No unused backup path"))?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn compat_rules_holds_user_content(table: &toml::Table) -> bool {
@@ -111,7 +136,7 @@ fn relocate_user_file(config_dir: &Path, name: &str) -> Option<ConfigRelocation>
                 kept: to,
             });
         }
-        if let Err(err) = fs::remove_file(&to) {
+        if let Err(err) = backup_placeholder(&to).and_then(|()| fs::remove_file(&to)) {
             return Some(ConfigRelocation::Failed {
                 path: from,
                 error: err.to_string(),
@@ -228,6 +253,13 @@ mod tests {
 
     impl RelocateTestRoot {
         fn new(label: &str) -> Self {
+            Self::with_setup(label, |_| Ok(())).unwrap()
+        }
+
+        fn with_setup(
+            label: &str,
+            setup: impl FnOnce(&Path) -> std::io::Result<()>,
+        ) -> std::io::Result<Self> {
             use std::sync::atomic::{AtomicU64, Ordering};
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let id = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -235,10 +267,11 @@ mod tests {
                 "bio_config_folders_test_{}_{id}_{label}",
                 std::process::id()
             ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            crate::platform_defaults::set_config_dir_override(Some(path.clone()));
-            Self(path)
+            let guard = Self(path);
+            fs::create_dir_all(&guard.0)?;
+            crate::platform_defaults::set_config_dir_override(Some(guard.0.clone()));
+            setup(&guard.0)?;
+            Ok(guard)
         }
     }
 
@@ -247,6 +280,33 @@ mod tests {
             crate::platform_defaults::clear_config_dir_override_if(&self.0);
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn relocation_fixture_cleans_partial_setup_and_unwind() {
+        let failed_path = std::cell::RefCell::new(PathBuf::new());
+        let result = RelocateTestRoot::with_setup("setup_failure", |path| {
+            failed_path.replace(path.to_path_buf());
+            fs::write(path.join("partial"), "fixture")?;
+            Err(std::io::Error::other("controlled setup failure"))
+        });
+        assert!(result.is_err());
+        assert!(!failed_path.borrow().exists());
+        let unwind_path = std::cell::RefCell::new(PathBuf::new());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = RelocateTestRoot::with_setup("setup_unwind", |path| {
+                unwind_path.replace(path.to_path_buf());
+                fs::write(path.join("partial"), "fixture")?;
+                panic!("controlled setup unwind")
+            });
+        }));
+        assert!(result.is_err());
+        assert!(!unwind_path.borrow().exists());
+        let path = {
+            let root = RelocateTestRoot::new("normal_cleanup");
+            root.0.clone()
+        };
+        assert!(!path.exists());
     }
 
     #[test]
@@ -420,6 +480,83 @@ mod tests {
             renamed
         );
         assert!(root.0.join("mod_downloads_user.toml").is_file());
+    }
+
+    #[test]
+    fn active_example_entries_unknown_keys_and_invalid_toml_are_preserved() {
+        for (label, destination) in [
+            (
+                "edited_example",
+                "format = 2\n\n[[mods]]\nname = \"My pending source settings\"\ntp2 = \"examplemod\"\n\n[[mods.sources]]\nid = \"main\"\ntype = \"github\"\nurl = \"https://github.com/MyOwner/MyRepo\"\nrepo = \"MyOwner/MyRepo\"\nbranch = \"my-work\"\n",
+            ),
+            ("unknown_key", "format = 2\nmy_user_setting = true\n"),
+            ("malformed", "format = 2\n[[mods]\n"),
+            ("unsupported_format", "format = 3\n"),
+        ] {
+            let root = RelocateTestRoot::new(label);
+            let user_dir = root.0.join(CONFIG_USER_FOLDER);
+            fs::create_dir_all(&user_dir).unwrap();
+            let target = user_dir.join("mod_downloads_user.toml");
+            let source = root.0.join("mod_downloads_user.toml");
+            fs::write(&target, destination).unwrap();
+            fs::write(&source, CUSTOM_MOD_DOWNLOADS).unwrap();
+
+            let _ = relocate_config_files(&root.0);
+
+            assert_eq!(fs::read_to_string(&target).unwrap(), destination);
+            assert_eq!(fs::read_to_string(&source).unwrap(), CUSTOM_MOD_DOWNLOADS);
+            assert!(!user_dir.join("mod_downloads_user.toml.bak").exists());
+        }
+    }
+
+    #[test]
+    fn replaced_placeholder_has_an_exact_backup_and_migration_is_idempotent() {
+        let root = RelocateTestRoot::new("placeholder_backup");
+        let user_dir = root.0.join(CONFIG_USER_FOLDER);
+        fs::create_dir_all(&user_dir).unwrap();
+        let target = user_dir.join("mod_downloads_user.toml");
+        let source = root.0.join("mod_downloads_user.toml");
+        fs::write(&target, PLACEHOLDER_MOD_DOWNLOADS).unwrap();
+        fs::write(&source, CUSTOM_MOD_DOWNLOADS).unwrap();
+
+        let _ = relocate_config_files(&root.0);
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), CUSTOM_MOD_DOWNLOADS);
+        assert_eq!(
+            fs::read(user_dir.join("mod_downloads_user.toml.bak")).unwrap(),
+            PLACEHOLDER_MOD_DOWNLOADS.as_bytes()
+        );
+        assert!(!source.exists());
+        assert_eq!(relocate_config_files(&root.0).len(), 0);
+        assert!(!user_dir.join("mod_downloads_user.toml.bak.1").exists());
+    }
+
+    #[test]
+    fn placeholder_replacement_preserves_an_existing_backup() {
+        let root = RelocateTestRoot::new("backup_collision");
+        let user_dir = root.0.join(CONFIG_USER_FOLDER);
+        fs::create_dir_all(&user_dir).unwrap();
+        let target = user_dir.join("mod_downloads_user.toml");
+        let source = root.0.join("mod_downloads_user.toml");
+        fs::write(&target, PLACEHOLDER_MOD_DOWNLOADS).unwrap();
+        fs::write(&source, CUSTOM_MOD_DOWNLOADS).unwrap();
+        fs::write(
+            user_dir.join("mod_downloads_user.toml.bak"),
+            "previous backup",
+        )
+        .unwrap();
+
+        let _ = relocate_config_files(&root.0);
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), CUSTOM_MOD_DOWNLOADS);
+        assert_eq!(
+            fs::read_to_string(user_dir.join("mod_downloads_user.toml.bak")).unwrap(),
+            "previous backup"
+        );
+        assert_eq!(
+            fs::read(user_dir.join("mod_downloads_user.toml.bak.1")).unwrap(),
+            PLACEHOLDER_MOD_DOWNLOADS.as_bytes()
+        );
     }
 
     #[test]

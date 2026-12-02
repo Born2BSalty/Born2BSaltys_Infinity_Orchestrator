@@ -6,31 +6,30 @@
 
 format = 2
 
-[[mods]]
-name = "Example Mod"
-tp2 = "examplemod"
-categories = []
-
-  [[mods.sources]]
-  id = "main"
-  label = "Main Download"
-  type = "github"
-  url = "https://github.com/ExampleUser/ExampleMod"
-  repo = "ExampleUser/ExampleMod"
-  exact_github = []
-  commit = ""
-  tag = ""
-  branch = ""
-  release = ""
-  channel = ""
-  asset = ""
-  subdir_require = ""
-  aliases = []
-  config_files = []
-  pkg_windows = "wzp,zip"
-  pkg_linux = "lin,zip"
-  pkg_macos = "mac,zip"
-  default = true
+# [[mods]]
+# name = "Example Mod"
+# tp2 = "examplemod"
+# categories = []
+# aliases = []
+# config_files = []
+#   [[mods.sources]]
+#   id = "main"
+#   label = "Main Download"
+#   type = "github"
+#   url = "https://github.com/ExampleUser/ExampleMod"
+#   repo = "ExampleUser/ExampleMod"
+#   exact_github = []
+#   commit = ""
+#   tag = ""
+#   branch = ""
+#   release = ""
+#   channel = ""
+#   asset = ""
+#   subdir_require = ""
+#   pkg_windows = "wzp,rar,7z,zip"
+#   pkg_linux = "lin,rar,7z,zip"
+#   pkg_macos = "mac,rar,7z,zip"
+#   default = true
 
 # BIO download cheat sheet
 

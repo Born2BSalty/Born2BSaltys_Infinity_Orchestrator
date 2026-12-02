@@ -386,7 +386,9 @@ fn save_source_form(
         }
         return;
     }
-    if adding_new_mod && !require_open_modlist_for_new_mod(state) {
+    if (adding_new_mod || form.save_to == ModSourceEditDestination::ThisModlist)
+        && !require_open_modlist_for_source(state)
+    {
         return;
     }
     let full_text = super::source_form::source_form_save_text(&form);
@@ -528,7 +530,7 @@ fn apply_new_mod_tp2(form: &mut super::source_form::SourceForm) -> bool {
     true
 }
 
-fn require_open_modlist_for_new_mod(state: &mut WizardState) -> bool {
+fn require_open_modlist_for_source(state: &mut WizardState) -> bool {
     if mod_downloads::active_modlist_downloads_path().is_none() {
         if let Some(open_form) = state.step2.versions_ui.source_form.as_mut() {
             open_form.error = Some("Open a modlist first".to_string());
@@ -649,7 +651,15 @@ fn save_source_block_recording_history(
     saved_to: &str,
     replaced: Option<&mod_downloads::ModDownloadSource>,
 ) -> Result<(), String> {
-    save_source_block_with_category_history(state, request, destination, saved_to, replaced, None)
+    save_source_block_with_category_history(
+        state,
+        request,
+        destination,
+        saved_to,
+        replaced,
+        None,
+        None,
+    )
 }
 
 fn save_form_source_block_recording_history(
@@ -658,6 +668,11 @@ fn save_form_source_block_recording_history(
     form: &super::source_form::SourceForm,
     saved_to: &str,
 ) -> Result<(), String> {
+    let removal = if form.save_to == ModSourceEditDestination::GlobalDefault {
+        mod_downloads::capture_modlist_override_removal(request.tp2)
+    } else {
+        None
+    };
     let categories = form
         .categories_changed()
         .then_some(form.kept.categories.as_slice());
@@ -668,7 +683,14 @@ fn save_form_source_block_recording_history(
         saved_to,
         None,
         categories,
-    )
+        Some(form.name.as_str()),
+    )?;
+    if let Some(removal) = removal {
+        removal.remove().map_err(|error| {
+            format!("Saved to My default, but removing the modlist override failed: {error}")
+        })?;
+    }
+    Ok(())
 }
 
 fn save_source_block_with_category_history(
@@ -678,11 +700,12 @@ fn save_source_block_with_category_history(
     saved_to: &str,
     replaced: Option<&mod_downloads::ModDownloadSource>,
     categories: Option<&[String]>,
+    name: Option<&str>,
 ) -> Result<(), String> {
     let old_source = replaced
         .cloned()
         .or_else(|| read_replaced_user_source(request.tp2, request.source_id, destination));
-    if categories.is_some() {
+    if categories.is_some() || name.is_some() {
         mod_downloads::save_source_block_with_context(
             request.tp2,
             request.name,
@@ -693,6 +716,7 @@ fn save_source_block_with_category_history(
             mod_downloads::SourceBlockSaveContext {
                 global: destination == ModSourceEditDestination::GlobalDefault,
                 categories,
+                name,
             },
         )?;
     } else {
@@ -1432,9 +1456,10 @@ mod tests {
                 std::process::id(),
                 id
             ));
-            std::fs::create_dir_all(&path).unwrap();
-            crate::platform_defaults::set_config_dir_override(Some(path.clone()));
-            Self(path)
+            let guard = Self(path);
+            std::fs::create_dir_all(&guard.0).unwrap();
+            crate::platform_defaults::set_config_dir_override(Some(guard.0.clone()));
+            guard
         }
     }
 
@@ -1450,8 +1475,9 @@ mod tests {
     impl TargetDirGuard {
         fn create(label: &str) -> Self {
             let path = unique_tmp_dir(label);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
+            let guard = Self(path);
+            std::fs::create_dir_all(&guard.0).unwrap();
+            guard
         }
     }
 
@@ -1462,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn first_save_of_an_existing_mod_keeps_its_name() {
+    fn first_save_of_an_existing_mod_uses_its_form_name() {
         let _lock = AMBIENT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1506,25 +1532,492 @@ mod tests {
         );
 
         let written = std::fs::read_to_string(target_dir.join("mod_downloads_user.toml")).unwrap();
-        let own_name = crate::app::mod_downloads::load_mod_download_sources_from_texts(
-            crate::app::mod_downloads::default_mod_downloads_content(),
-            "",
-            "",
-        )
-        .mod_name("stratagems")
-        .expect("the catalog names stratagems");
-        assert!(
-            written.contains(&format!("name = \"{own_name}\"")),
-            "written file must keep the mod's own name:\n{written}"
-        );
-        assert!(
-            !written.contains("name = \"SCS Mod\""),
-            "written file must not take the form's name:\n{written}"
-        );
+        assert!(written.contains("name = \"SCS Mod\""), "{written}");
         assert!(
             !written.contains("name = \"Gibberlings3\""),
             "written file must not use the source label as the mod name:\n{written}"
         );
+    }
+
+    #[test]
+    fn destination_fixture_guards_cleanup_after_success_and_controlled_unwind() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for unwind in [false, true] {
+            let paths = std::cell::RefCell::new(None);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let config = SourceFormConfigDirGuard::new("destination_guard_unwind");
+                let target = TargetDirGuard::create("destination_guard_unwind_list");
+                *paths.borrow_mut() = Some((config.0.clone(), target.0.clone()));
+                std::fs::write(target.0.join("partial-output"), "fixture").unwrap();
+                assert!(!unwind, "controlled fixture unwind");
+            }));
+            assert_eq!(result.is_err(), unwind);
+            let (config, target) = paths.into_inner().unwrap();
+            assert!(!config.exists());
+            assert!(!target.exists());
+            assert_ne!(crate::platform_defaults::app_config_dir(), Some(config));
+        }
+    }
+
+    fn destination_text(name: &str, repo: &str) -> String {
+        format!(
+            "format = 2\n[[mods]]\nname = \"{name}\"\ntp2 = \"biodestination\"\n\n[[mods.sources]]\nid = \"main\"\nlabel = \"Maintainer\"\ntype = \"github\"\nrepo = \"{repo}\"\nurl = \"https://github.com/{repo}\"\ncommit = \"old-pin\"\n\n[[mods.sources]]\nid = \"mirror\"\ntype = \"url\"\nurl = \"https://example.invalid/{repo}.zip\"\n"
+        )
+    }
+
+    fn write_destination_user(text: &str) -> PathBuf {
+        let path = crate::app::mod_downloads::mod_downloads_user_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn destination_form(
+        user: &str,
+        list: &str,
+        save_to: ModSourceEditDestination,
+    ) -> crate::app::source_form::SourceForm {
+        let loaded =
+            crate::app::mod_downloads::load_mod_download_sources_from_texts("", user, list);
+        let sources = loaded.find_sources("biodestination");
+        let seed = sources
+            .iter()
+            .find(|source| source.source_id == "main")
+            .unwrap();
+        let mut form = crate::app::source_form::from_source(
+            seed,
+            crate::app::source_form::SourceFormIdentity::default(),
+            save_to,
+            "biodestination",
+        );
+        assert_eq!(form.name, "EEex test");
+        form.repo = "Edited/Repository".to_string();
+        form.follow = crate::app::source_form::Follow::Release;
+        form.release = "v3".to_string();
+        form.asset = crate::app::source_form::AssetPick::Named("payload.zip".to_string());
+        form.kept.source_default = true;
+        form.aliases_text = "destination-alias".to_string();
+        form.config_files = vec!["config/settings.ini".to_string()];
+        form.subdir_require = "required-folder".to_string();
+        form.pkg_windows = "zip,7z".to_string();
+        form.pkg_linux = "tar.gz,zip".to_string();
+        form.pkg_macos = "zip".to_string();
+        form.add_category("Edited category");
+        form
+    }
+
+    fn assert_destination_fields(saved: &str, name: &str) {
+        let loaded = crate::app::mod_downloads::load_mod_download_sources_from_texts("", saved, "");
+        assert!(loaded.error.is_none(), "{:?}", loaded.error);
+        assert_eq!(loaded.mod_name("biodestination").as_deref(), Some(name));
+        let main = loaded
+            .sources
+            .iter()
+            .find(|source| source.source_id == "main")
+            .unwrap();
+        assert_eq!(main.github.as_deref(), Some("Edited/Repository"));
+        assert_eq!(main.release.as_deref(), Some("v3"));
+        assert_eq!(main.asset.as_deref(), Some("payload.zip"));
+        assert!(main.source_default);
+        assert_eq!(main.aliases, ["destination-alias"]);
+        assert_eq!(main.config_files, ["config/settings.ini"]);
+        assert_eq!(main.subdir_require.as_deref(), Some("required-folder"));
+        assert_eq!(main.pkg_windows.as_deref(), Some("zip,7z"));
+        assert_eq!(main.pkg_linux.as_deref(), Some("tar.gz,zip"));
+        assert_eq!(main.pkg_macos.as_deref(), Some("zip"));
+        assert_eq!(main.categories, ["Edited category"]);
+    }
+
+    fn source_form_destination_case(save_to: ModSourceEditDestination, existing: bool) {
+        let _ambient_guard = AmbientGuard::acquire();
+        let _config = SourceFormConfigDirGuard::new("destination_matrix");
+        let target = TargetDirGuard::create("destination_matrix_list");
+        crate::app::mod_downloads::set_active_modlist_dir(Some(target.0.clone()));
+        let populated_user = destination_text("Global name", "Global/Repository");
+        let populated_list = destination_text("EEex test", "List/Repository");
+        let empty = "format = 2\n";
+        let global = save_to == ModSourceEditDestination::GlobalDefault;
+        let user = if global && !existing {
+            empty
+        } else {
+            &populated_user
+        };
+        let list = if !global && !existing {
+            empty
+        } else {
+            &populated_list
+        };
+        let user_path = write_destination_user(user);
+        let list_path = target.0.join("mod_downloads_user.toml");
+        std::fs::write(&list_path, list).unwrap();
+        let mut form = destination_form(&populated_user, &populated_list, save_to);
+        if !global {
+            form.name = "List edited display".to_string();
+        }
+        let name = form.name.clone();
+        let mut state = WizardState::default();
+        state.step2.versions_ui.source_form = Some(form);
+        super::save_source_form(&mut state, &mut None);
+        assert!(
+            state.step2.versions_ui.source_form.is_none(),
+            "{}",
+            state.step2.scan_status
+        );
+        let (saved_path, untouched_path, untouched) = if global {
+            (&user_path, &list_path, list)
+        } else {
+            (&list_path, &user_path, user)
+        };
+        let saved = std::fs::read_to_string(saved_path).unwrap();
+        assert_destination_fields(&saved, &name);
+        if global {
+            let remaining: toml::Value =
+                toml::from_str(&std::fs::read_to_string(untouched_path).unwrap()).unwrap();
+            assert_eq!(
+                remaining
+                    .get("mods")
+                    .and_then(toml::Value::as_array)
+                    .map_or(0, Vec::len),
+                0
+            );
+        } else {
+            assert_eq!(std::fs::read_to_string(untouched_path).unwrap(), untouched);
+        }
+        if existing {
+            let before: toml::Value = toml::from_str(if global { user } else { list }).unwrap();
+            let after: toml::Value = toml::from_str(&saved).unwrap();
+            assert_eq!(
+                before["mods"][0]["sources"][1],
+                after["mods"][0]["sources"][1]
+            );
+        }
+    }
+
+    #[test]
+    fn source_form_selected_destination_receives_name_and_source_fields() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for destination in [
+            ModSourceEditDestination::GlobalDefault,
+            ModSourceEditDestination::ThisModlist,
+        ] {
+            for existing in [false, true] {
+                source_form_destination_case(destination, existing);
+            }
+        }
+    }
+
+    fn clear_name_destination_case(
+        save_to: ModSourceEditDestination,
+        existing: bool,
+        user_named: bool,
+        input: &str,
+    ) {
+        let _ambient_guard = AmbientGuard::acquire();
+        let _config = SourceFormConfigDirGuard::new("clear_name_destination");
+        let target = TargetDirGuard::create("clear_name_destination_list");
+        crate::app::mod_downloads::set_active_modlist_dir(Some(target.0.clone()));
+        let global = save_to == ModSourceEditDestination::GlobalDefault;
+        let named = "format = 2\n[[mods]]\nname = \"Global fallback\"\ntp2 = \"tdd\"\n[[mods.sources]]\nid = \"main\"\ntype = \"url\"\nurl = \"https://example.invalid/global.zip\"\n";
+        let user = if global && !existing {
+            "format = 2\n".to_string()
+        } else if global || user_named {
+            named.to_string()
+        } else {
+            named.replace("name = \"Global fallback\"\n", "")
+        };
+        let user_path = write_destination_user(&user);
+        let list_path = target.0.join("mod_downloads_user.toml");
+        if global || existing {
+            std::fs::write(&list_path, named.replace("Global fallback", "List custom")).unwrap();
+        }
+        let seed = crate::app::mod_downloads::ModDownloadSource {
+            tp2: "tdd".to_string(),
+            name: "List custom".to_string(),
+            source_id: "main".to_string(),
+            source_label: "Source label".to_string(),
+            url: "https://example.invalid/edited.zip".to_string(),
+            ..crate::app::mod_downloads::ModDownloadSource::default()
+        };
+        let mut form = crate::app::source_form::from_source(
+            &seed,
+            crate::app::source_form::SourceFormIdentity::default(),
+            save_to,
+            "tdd",
+        );
+        form.name = input.to_string();
+        let mut state = WizardState::default();
+        state.step2.versions_ui.source_form = Some(form);
+        super::save_source_form(&mut state, &mut None);
+        assert!(
+            state.step2.versions_ui.source_form.is_none(),
+            "{}",
+            state.step2.scan_status
+        );
+        let saved = std::fs::read_to_string(if global { &user_path } else { &list_path }).unwrap();
+        let parsed: toml::Value = toml::from_str(&saved).unwrap();
+        let parents = parsed["mods"].as_array().unwrap();
+        let user_after = std::fs::read_to_string(&user_path).unwrap();
+        let list_after = std::fs::read_to_string(&list_path).unwrap();
+        let defaults = crate::app::mod_downloads::default_mod_downloads_content();
+        let expected =
+            crate::app::mod_downloads::load_mod_download_sources_from_texts(defaults, "", "")
+                .mod_name("tdd")
+                .unwrap();
+        assert!(
+            parents
+                .iter()
+                .all(|parent| parent["name"].as_str() == Some(expected.as_str()))
+        );
+        let loaded = crate::app::mod_downloads::load_mod_download_sources_from_texts(
+            defaults,
+            &user_after,
+            &list_after,
+        );
+        assert_eq!(loaded.mod_name("tdd"), Some(expected));
+        assert_eq!(
+            loaded.resolve_source("tdd", Some("main")).unwrap().url,
+            seed.url
+        );
+        if global {
+            let remaining: toml::Value = toml::from_str(&list_after).unwrap();
+            assert_eq!(
+                remaining
+                    .get("mods")
+                    .and_then(toml::Value::as_array)
+                    .map_or(0, Vec::len),
+                0
+            );
+        } else {
+            assert_eq!(user_after, user);
+        }
+    }
+
+    #[test]
+    fn clear_name_versions_saves_write_default_name_to_each_destination() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (destination, user_named) in [
+            (ModSourceEditDestination::GlobalDefault, false),
+            (ModSourceEditDestination::ThisModlist, false),
+            (ModSourceEditDestination::ThisModlist, true),
+        ] {
+            for existing in [false, true] {
+                for input in ["", "  "] {
+                    clear_name_destination_case(destination, existing, user_named, input);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn existing_source_form_without_selected_modlist_never_writes_global_data() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ambient_guard = AmbientGuard::acquire();
+        let config = SourceFormConfigDirGuard::new("destination_no_list");
+        crate::app::mod_downloads::set_active_modlist_dir(None);
+        let global = destination_text("Global name", "Global/Repository");
+        let list = destination_text("EEex test", "List/Repository");
+        let path = write_destination_user(&global);
+        let mut form = destination_form(&global, &list, ModSourceEditDestination::ThisModlist);
+        form.note = "Should not save".to_string();
+        let mut state = WizardState::default();
+        state.step2.versions_ui.source_form = Some(form);
+        super::save_source_form(&mut state, &mut None);
+        assert_eq!(
+            state
+                .step2
+                .versions_ui
+                .source_form
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref(),
+            Some("Open a modlist first")
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), global);
+        assert!(!config.0.join("mod_source_history.json").exists());
+    }
+
+    fn promotion_entries(text: &str) -> Vec<toml::Value> {
+        toml::from_str::<toml::Value>(text)
+            .unwrap()
+            .get("mods")
+            .and_then(toml::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn promotion_global_form_removes_all_matching_blocks_and_preserves_guide_and_other_mods() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ambient = AmbientGuard::acquire();
+        let _config = SourceFormConfigDirGuard::new("promotion_blocks");
+        let target = TargetDirGuard::create("promotion_blocks_list");
+        crate::app::mod_downloads::set_active_modlist_dir(Some(target.0.clone()));
+        let user = destination_text("Global name", "Global/Repository");
+        let guide = include_str!("../config/user_mod_downloads.toml").replace("\r\n", "\n");
+        let matching = destination_text("EEex test", "List/Repository")
+            .replace("format = 2\n", "")
+            .replace(
+                "tp2 = \"biodestination\"",
+                "tp2 = \"biodestination\"\naliases = [\"destination-alias\"]",
+            );
+        let alias = "\n[[mods]]\nname = \"Alias pin\"\ntp2 = \"setup-destination-alias.tp2\"\n[[mods.sources]]\nid = \"old-extra\"\ntype = \"url\"\nurl = \"https://example.invalid/old-extra.zip\"\n";
+        let other = "\n[[mods]]\nname = \"Other unchanged\"\ntp2 = \"bio-other\"\nconfig_files = [\"other.ini\"]\n[[mods.sources]]\nid = \"main\"\ntype = \"github\"\nrepo = \"Other/Repository\"\ncommit = \"retain-this-pin\"\n";
+        let list = format!("{guide}\n{matching}{alias}{other}");
+        let user_path = write_destination_user(&user);
+        let list_path = target.0.join("mod_downloads_user.toml");
+        std::fs::write(&list_path, &list).unwrap();
+        crate::app::mod_display_name::invalidate_names();
+        let expected_other = promotion_entries(&list).pop().unwrap();
+        let mut state = WizardState::default();
+        state.step2.versions_ui.source_form = Some(destination_form(
+            &user,
+            &list,
+            ModSourceEditDestination::GlobalDefault,
+        ));
+        super::save_source_form(&mut state, &mut None);
+        assert!(
+            state.step2.versions_ui.source_form.is_none(),
+            "{}",
+            state.step2.scan_status
+        );
+        let saved_user = std::fs::read_to_string(&user_path).unwrap();
+        assert_destination_fields(&saved_user, "EEex test");
+        let saved_list = std::fs::read_to_string(&list_path).unwrap();
+        assert!(saved_list.replace("\r\n", "\n").starts_with(&guide));
+        assert_eq!(promotion_entries(&saved_list), vec![expected_other]);
+        let loaded = crate::app::mod_downloads::load_mod_download_sources();
+        assert_eq!(
+            loaded.mod_name("biodestination").as_deref(),
+            Some("EEex test")
+        );
+        let sources = loaded.find_sources("biodestination");
+        assert_eq!(sources.len(), 2);
+        assert_eq!(
+            sources
+                .iter()
+                .find(|source| source.source_id == "main")
+                .unwrap()
+                .github
+                .as_deref(),
+            Some("Edited/Repository")
+        );
+        let form = destination_form(&user, &list, ModSourceEditDestination::GlobalDefault);
+        super::save_global_source_form(&mut state, &form).unwrap();
+        assert_eq!(std::fs::read_to_string(&list_path).unwrap(), saved_list);
+        std::fs::write(&list_path, format!("{guide}\n{matching}")).unwrap();
+        super::save_global_source_form(&mut state, &form).unwrap();
+        let guide_only = std::fs::read_to_string(&list_path).unwrap();
+        assert!(guide_only.replace("\r\n", "\n").starts_with(&guide));
+        assert_eq!(promotion_entries(&guide_only), []);
+    }
+
+    #[test]
+    fn promotion_global_failure_preserves_the_whole_list_and_cleanup_failure_is_visible() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ambient = AmbientGuard::acquire();
+        let _config = SourceFormConfigDirGuard::new("promotion_failures");
+        let target = TargetDirGuard::create("promotion_failure_list");
+        crate::app::mod_downloads::set_active_modlist_dir(Some(target.0.clone()));
+        let user = destination_text("Global name", "Global/Repository");
+        let list = destination_text("EEex test", "List/Repository");
+        let user_path = write_destination_user(&user);
+        let list_path = target.0.join("mod_downloads_user.toml");
+        std::fs::write(&list_path, &list).unwrap();
+        std::fs::remove_file(&user_path).unwrap();
+        std::fs::create_dir(&user_path).unwrap();
+        let mut state = WizardState::default();
+        state.step2.versions_ui.source_form = Some(destination_form(
+            &user,
+            &list,
+            ModSourceEditDestination::GlobalDefault,
+        ));
+        super::save_source_form(&mut state, &mut None);
+        assert!(
+            state
+                .step2
+                .versions_ui
+                .source_form
+                .as_ref()
+                .unwrap()
+                .error
+                .is_some()
+        );
+        assert_eq!(std::fs::read_to_string(&list_path).unwrap(), list);
+        std::fs::remove_dir(&user_path).unwrap();
+        std::fs::write(&user_path, &user).unwrap();
+        for malformed in [true, false] {
+            if malformed {
+                std::fs::write(&list_path, "format = 2\n[[mods]\nbroken = true\n").unwrap();
+            } else {
+                std::fs::remove_file(&list_path).unwrap();
+                std::fs::create_dir(&list_path).unwrap();
+            }
+            state.step2.versions_ui.source_form = Some(destination_form(
+                &user,
+                &list,
+                ModSourceEditDestination::GlobalDefault,
+            ));
+            super::save_source_form(&mut state, &mut None);
+            let error = state
+                .step2
+                .versions_ui
+                .source_form
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap();
+            assert!(error.contains("My default"), "{error}");
+            assert_destination_fields(&std::fs::read_to_string(&user_path).unwrap(), "EEex test");
+            if malformed {
+                assert_eq!(
+                    std::fs::read_to_string(&list_path).unwrap(),
+                    "format = 2\n[[mods]\nbroken = true\n"
+                );
+            } else {
+                assert!(list_path.is_dir());
+            }
+        }
+    }
+
+    #[test]
+    fn promotion_without_matching_list_data_does_not_create_or_change_list_files() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ambient = AmbientGuard::acquire();
+        let _config = SourceFormConfigDirGuard::new("promotion_noop");
+        let target = TargetDirGuard::create("promotion_noop_list");
+        let user = destination_text("Global name", "Global/Repository");
+        let list = destination_text("EEex test", "List/Repository");
+        write_destination_user(&user);
+        let path = target.0.join("mod_downloads_user.toml");
+        for active in [false, true] {
+            crate::app::mod_downloads::set_active_modlist_dir(active.then(|| target.0.clone()));
+            let mut state = WizardState::default();
+            let form = destination_form(&user, &list, ModSourceEditDestination::GlobalDefault);
+            super::save_global_source_form(&mut state, &form).unwrap();
+            assert!(!path.exists());
+        }
+        let unrelated = "format = 2\n\n# retain exact unrelated bytes\n[[mods]]\ntp2 = \"other-mod\"\nname = \"Other\"\n";
+        std::fs::write(&path, unrelated).unwrap();
+        let mut state = WizardState::default();
+        let form = destination_form(&user, &list, ModSourceEditDestination::GlobalDefault);
+        super::save_global_source_form(&mut state, &form).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), unrelated);
     }
 
     #[test]
@@ -2334,14 +2827,19 @@ mod tests {
         );
         let modlist_text =
             std::fs::read_to_string(target_guard.0.join("mod_downloads_user.toml")).unwrap();
-        assert!(
-            modlist_text.contains("tag = \"v2.0\""),
-            "the pick must land in the modlist file; got:\n{modlist_text}"
+        let saved = crate::app::mod_downloads::load_mod_download_sources_from_texts(
+            "",
+            &global_text,
+            &modlist_text,
         );
-        assert!(
-            !modlist_text.contains("branch = \"main\""),
-            "{modlist_text}"
-        );
+        assert!(saved.error.is_none(), "{:?}", saved.error);
+        let source = saved
+            .find_sources("widget")
+            .into_iter()
+            .find(|source| source.source_id == "primary")
+            .unwrap();
+        assert_eq!(source.tag.as_deref(), Some("v2.0"));
+        assert_eq!(source.branch, None);
         assert_eq!(std::fs::read_to_string(&global_path).unwrap(), global_text);
     }
 

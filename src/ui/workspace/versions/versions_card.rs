@@ -652,6 +652,12 @@ mod tests {
 
     impl CardConfigRoot {
         fn new() -> Self {
+            Self::with_setup(|_| Ok(())).unwrap()
+        }
+
+        fn with_setup(
+            setup: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+        ) -> std::io::Result<Self> {
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let root = std::env::temp_dir().join(format!(
@@ -659,9 +665,11 @@ mod tests {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            std::fs::create_dir_all(&root).unwrap();
-            crate::platform_defaults::set_config_dir_override(Some(root.clone()));
-            Self(root)
+            let guard = Self(root);
+            std::fs::create_dir_all(&guard.0)?;
+            crate::platform_defaults::set_config_dir_override(Some(guard.0.clone()));
+            setup(&guard.0)?;
+            Ok(guard)
         }
     }
 
@@ -670,6 +678,33 @@ mod tests {
             crate::platform_defaults::clear_config_dir_override_if(&self.0);
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn card_fixture_cleans_partial_setup_and_unwind() {
+        let failed_path = std::cell::RefCell::new(std::path::PathBuf::new());
+        let result = CardConfigRoot::with_setup(|path| {
+            failed_path.replace(path.to_path_buf());
+            std::fs::write(path.join("partial"), "fixture")?;
+            Err(std::io::Error::other("controlled setup failure"))
+        });
+        assert!(result.is_err());
+        assert!(!failed_path.borrow().exists());
+        let unwind_path = std::cell::RefCell::new(std::path::PathBuf::new());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = CardConfigRoot::with_setup(|path| {
+                unwind_path.replace(path.to_path_buf());
+                std::fs::write(path.join("partial"), "fixture")?;
+                panic!("controlled setup unwind")
+            });
+        }));
+        assert!(result.is_err());
+        assert!(!unwind_path.borrow().exists());
+        let path = {
+            let root = CardConfigRoot::new();
+            root.0.clone()
+        };
+        assert!(!path.exists());
     }
 
     fn rendered_card(tp2: &str) -> (f32, String) {

@@ -18,19 +18,26 @@ use crate::ui::step2::action_step2::Step2Action;
 const TP_FILE: &str = "setup-bio_rename_dialog_fixture.tp2";
 const TP2: &str = "bio_rename_dialog_fixture";
 
-struct NamesShown(Option<PathBuf>);
+struct NamesShown {
+    modlist: Option<PathBuf>,
+    names: bool,
+}
 
 impl NamesShown {
     fn on() -> Self {
+        let guard = Self {
+            modlist: active_modlist_dir(),
+            names: crate::app::mod_display_name::display_mod_names(),
+        };
         set_display_mod_names(true);
-        Self(active_modlist_dir())
+        guard
     }
 }
 
 impl Drop for NamesShown {
     fn drop(&mut self) {
-        set_display_mod_names(false);
-        set_active_modlist_dir(self.0.take());
+        set_display_mod_names(self.names);
+        set_active_modlist_dir(self.modlist.take());
         invalidate_names();
     }
 }
@@ -202,4 +209,36 @@ fn a_step2_rename_without_an_open_list_writes_nothing() {
     assert!(state.and_then(|state| state.error.as_deref()).is_some());
     assert_eq!(names_in(&mod_downloads_user_path()).len(), 0);
     assert_eq!(mod_display_label(TP_FILE), TP2);
+}
+
+#[test]
+fn a_step2_rename_is_cancelled_when_its_originating_list_changes() {
+    let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _names = NamesShown::on();
+    for clear_active in [false, true] {
+        let mut app = OrchestratorApp::new_isolated_for_test("rename-dialog-switch");
+        let first = open_list_under_isolated_config();
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        let first_text = format!("format = 2\n\n[[mods]]\nname = \"List A\"\ntp2 = \"{TP2}\"\n");
+        std::fs::write(&first, &first_text).unwrap();
+        app.open_rename_mod(TP_FILE, RenameTarget::ActiveModlist);
+        app.rename_mod.as_mut().unwrap().buffer = "Pending edit".to_string();
+        let second_dir = first.parent().unwrap().with_file_name("another-list");
+        std::fs::create_dir_all(&second_dir).unwrap();
+        let second = second_dir.join("mod_downloads_user.toml");
+        let second_text = format!("format = 2\n\n[[mods]]\nname = \"List B\"\ntp2 = \"{TP2}\"\n");
+        std::fs::write(&second, &second_text).unwrap();
+        set_active_modlist_dir((!clear_active).then_some(second_dir));
+        let mut harness = Harness::builder().build_state(
+            |ctx, app: &mut OrchestratorApp| app.render_rename_mod_dialog(ctx),
+            app,
+        );
+        harness.press_key(egui::Key::Enter);
+        harness.run();
+        assert!(harness.state().rename_mod.is_none());
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), first_text);
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), second_text);
+    }
 }

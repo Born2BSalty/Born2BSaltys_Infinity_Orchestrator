@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Born2BSalty
 
+use std::path::PathBuf;
+
 use eframe::egui;
 
 use crate::ui::orchestrator::widgets::{BtnOpts, InputOpts, redesign_btn, redesign_text_input};
@@ -22,6 +24,7 @@ pub(crate) struct RenameModState {
     pub(crate) tp2: String,
     pub(crate) buffer: String,
     pub(crate) target: RenameTarget,
+    pub(crate) origin_path: Option<PathBuf>,
     pub(crate) focus_pending: bool,
     pub(crate) error: Option<String>,
 }

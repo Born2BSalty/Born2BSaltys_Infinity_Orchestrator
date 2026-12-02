@@ -1600,9 +1600,14 @@ impl OrchestratorApp {
 fn save_mod_rename(state: &RenameModState) -> Result<(), String> {
     let target = match state.target {
         RenameTarget::UserFile => Some(crate::app::mod_downloads::mod_downloads_user_path()),
-        RenameTarget::ActiveModlist => crate::app::mod_downloads::active_modlist_downloads_path(),
+        RenameTarget::ActiveModlist => state.origin_path.clone(),
     }
     .ok_or_else(|| "Open a modlist first".to_string())?;
+    if state.target == RenameTarget::ActiveModlist
+        && Some(&target) != crate::app::mod_downloads::active_modlist_downloads_path().as_ref()
+    {
+        return Err("The active modlist changed; reopen Rename".to_string());
+    }
     crate::app::mod_rename::set_mod_name(&target, &state.tp2, &state.buffer)
 }
 
@@ -1631,12 +1636,21 @@ impl OrchestratorApp {
             tp2,
             buffer: current_name.unwrap_or_default(),
             target,
+            origin_path: (target == RenameTarget::ActiveModlist)
+                .then(crate::app::mod_downloads::active_modlist_downloads_path)
+                .flatten(),
             focus_pending: true,
             error: None,
         });
     }
 
     pub(crate) fn render_rename_mod_dialog(&mut self, ctx: &egui::Context) {
+        if self.rename_mod.as_ref().is_some_and(|state| {
+            state.target == RenameTarget::ActiveModlist
+                && state.origin_path != crate::app::mod_downloads::active_modlist_downloads_path()
+        }) {
+            self.rename_mod = None;
+        }
         let palette = self.theme_palette;
         let Some(state) = self.rename_mod.as_mut() else {
             return;

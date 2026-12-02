@@ -1102,6 +1102,8 @@ fn render_advanced(ui: &mut egui::Ui, palette: ThemePalette, form: &mut SourceFo
         return;
     }
     ui.add_space(12.0);
+    labeled_text_row(ui, palette, "Display name", &mut form.name, "mod name");
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
         let width = ((ui.available_width() - 12.0) / 2.0).max(120.0);
