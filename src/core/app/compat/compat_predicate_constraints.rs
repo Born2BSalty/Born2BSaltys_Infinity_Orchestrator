@@ -11,7 +11,7 @@ use crate::app::compat_mismatch_scan::{
 };
 use crate::app::state::{Step1State, Step2ModState, Step3ItemState};
 
-const ASSET: &str = "builtin_predicate_constraints.toml";
+const ASSET: &str = "default_step2_compat_rules.toml";
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -38,13 +38,13 @@ pub(in crate::app) struct ConstraintMetadata {
 #[serde(deny_unknown_fields)]
 struct ConstraintDocument {
     schema_version: u32,
+    #[serde(default, rename = "rules")]
+    _rules: Vec<toml::Value>,
     constraints: Vec<toml::Value>,
 }
 
 pub(in crate::app) fn builtin_metadata() -> ConstraintMetadata {
-    metadata_from_text(include_str!(
-        "../../config/builtin_predicate_constraints.toml"
-    ))
+    metadata_from_text(super::compat_rules::default_step2_rules_content())
 }
 
 pub(in crate::app) fn metadata_from_text(text: &str) -> ConstraintMetadata {

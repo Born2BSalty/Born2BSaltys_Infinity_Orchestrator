@@ -2,6 +2,9 @@
 // Copyright (c) 2026 Born2BSalty
 
 pub mod action_step2;
+mod categories_step2;
+#[cfg(test)]
+mod categories_step2_tests;
 #[path = "compat/compat_issue_text_step2.rs"]
 pub mod compat_issue_text_step2;
 #[path = "compat/compat_popup_nav_step2.rs"]
