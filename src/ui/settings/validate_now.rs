@@ -67,6 +67,7 @@ pub fn run_now(step1: &Step1State) -> ValidationReport {
     for (name, value) in &folder_fields {
         report.fields.insert(*name, check_path(name, value));
     }
+    refresh_working_folders(step1, &mut report);
 
     report.fields.insert(
         FIELD_WEIDU_BINARY,
@@ -94,6 +95,9 @@ pub fn run_now(step1: &Step1State) -> ValidationReport {
 
 #[must_use]
 pub fn run_for_field(step1: &Step1State, field: &'static str) -> PathStatus {
+    if let Some(reason) = working_folder_error(step1, field) {
+        return PathStatus::Error { reason };
+    }
     let value = match field {
         FIELD_BGEE_GAME_FOLDER => &step1.bgee_game_folder,
         FIELD_BG2EE_GAME_FOLDER => &step1.bg2ee_game_folder,
@@ -109,6 +113,62 @@ pub fn run_for_field(step1: &Step1State, field: &'static str) -> PathStatus {
         _ => return PathStatus::Empty,
     };
     check_path(field, value)
+}
+
+fn working_folder_conflicts(
+    step1: &Step1State,
+) -> Vec<crate::settings::working_folders::FolderConflict> {
+    crate::settings::working_folders::conflicts(
+        &step1.global_mods_folder,
+        &step1.mods_archive_folder,
+        &step1.mods_backup_folder,
+    )
+}
+
+fn working_folder_error(step1: &Step1State, field: &str) -> Option<String> {
+    let reasons = working_folder_conflicts(step1)
+        .into_iter()
+        .filter(|conflict| conflict.fields.contains(&field))
+        .map(|conflict| conflict.reason)
+        .collect::<Vec<_>>();
+    (!reasons.is_empty()).then(|| reasons.join(" "))
+}
+
+pub(crate) fn refresh_working_folders(step1: &Step1State, report: &mut ValidationReport) {
+    let conflicts = working_folder_conflicts(step1);
+    for (field, value) in [
+        (FIELD_GLOBAL_MODS_FOLDER, step1.global_mods_folder.as_str()),
+        (
+            FIELD_MODS_ARCHIVE_FOLDER,
+            step1.mods_archive_folder.as_str(),
+        ),
+        (FIELD_MODS_BACKUP_FOLDER, step1.mods_backup_folder.as_str()),
+    ] {
+        let reasons = conflicts
+            .iter()
+            .filter(|conflict| conflict.fields.contains(&field))
+            .map(|conflict| conflict.reason.as_str())
+            .collect::<Vec<_>>();
+        let status = if reasons.is_empty() {
+            check_path(field, value)
+        } else {
+            PathStatus::Error {
+                reason: reasons.join(" "),
+            }
+        };
+        report.fields.insert(field, status);
+    }
+    report.overall_ok = state_validation::settings_paths_ok(step1);
+    report.issue_count = report
+        .fields
+        .values()
+        .filter(|status| {
+            matches!(
+                status,
+                PathStatus::Warning { .. } | PathStatus::Error { .. }
+            )
+        })
+        .count();
 }
 
 fn check_path(field: &str, value: &str) -> PathStatus {

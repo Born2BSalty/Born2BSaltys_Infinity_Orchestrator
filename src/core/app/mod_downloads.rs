@@ -340,11 +340,14 @@ pub(crate) struct ModlistOverrideRemoval {
     tp2_names: BTreeSet<String>,
 }
 
-pub(crate) fn capture_modlist_override_removal(tp2: &str) -> Option<ModlistOverrideRemoval> {
+pub(crate) fn capture_modlist_override_removal(
+    tp2: &str,
+    incoming: &str,
+) -> Option<ModlistOverrideRemoval> {
     let path = active_modlist_downloads_path()?;
     Some(ModlistOverrideRemoval {
         path,
-        tp2_names: mod_identity_names(tp2),
+        tp2_names: source_identity_names(tp2, incoming),
     })
 }
 
@@ -364,7 +367,7 @@ fn mod_identity_names(tp2: &str) -> BTreeSet<String> {
     tp2_names
 }
 
-fn reset_mod_names(tp2: &str, source_block: &str) -> BTreeSet<String> {
+fn source_identity_names(tp2: &str, source_block: &str) -> BTreeSet<String> {
     let mut names = mod_identity_names(tp2);
     let key = normalize_mod_download_tp2(tp2);
     let Ok(parsed) = toml::from_str::<ModDownloadsFile>(source_block) else {
@@ -565,7 +568,7 @@ pub(crate) fn save_source_block_with_context(
         .map(|_| default_mod_name(&source_input.tp2));
     let reset_names = reset_name
         .as_ref()
-        .map(|_| reset_mod_names(&source_input.tp2, source_block));
+        .map(|_| source_identity_names(&source_input.tp2, source_block));
     let edited_name = reset_name.as_deref().or(edited_name);
     if !source_parent_exists(&content, &source_input.tp2, global) {
         if !source_input.has_mod_parent {
@@ -596,12 +599,7 @@ pub(crate) fn save_source_block_with_context(
         edited_name,
         source_block,
     );
-    let update_source = if reset_names.is_some() {
-        replace_source_preserving_parents
-    } else {
-        replace_or_append_source_block
-    };
-    let updated = update_source(
+    let updated = replace_or_append_source_block(
         &content,
         &source_input.tp2,
         &source_input.label,
@@ -1067,89 +1065,6 @@ fn replace_or_append_source_block(
     source_block: &str,
 ) -> String {
     let target = normalize_mod_download_tp2(tp2);
-    let source_block = source_block.trim();
-    let ranges = mod_block_ranges(content);
-
-    let first_match = ranges
-        .iter()
-        .find(|(start, end)| block_tp2_matches(&content[*start..*end], &target))
-        .copied();
-
-    let Some(first) = first_match else {
-        let mut updated = content.trim_end().to_string();
-        if !updated.is_empty() {
-            updated.push_str("\n\n");
-        }
-        updated.push_str(&template_mod_header(tp2, label));
-        updated.push_str("\n\n");
-        updated.push_str(&normalize_source_block_indent(source_block));
-        updated.push('\n');
-        return updated;
-    };
-
-    let first_block = &content[first.0..first.1];
-    let mut updated_first =
-        replace_or_append_source_in_mod_block(first_block, source_id, source_block);
-    if let Some(categories) = toml::from_str::<ModDownloadsFile>(content)
-        .ok()
-        .and_then(|parsed| {
-            parsed.mods.into_iter().rev().find_map(|parent| {
-                parent
-                    .source
-                    .tp2
-                    .as_deref()
-                    .is_some_and(|value| normalize_mod_download_tp2(value) == target)
-                    .then_some(parent.source.categories)
-                    .flatten()
-            })
-        })
-        && let Ok(mut document) = updated_first.parse::<toml_edit::DocumentMut>()
-        && let Some(parent) = document["mods"]
-            .as_array_of_tables_mut()
-            .and_then(|parents| parents.iter_mut().next())
-    {
-        let categories = categories.into_iter().collect::<toml_edit::Array>();
-        parent["categories"] = toml_edit::value(categories);
-        updated_first = document.to_string();
-    }
-
-    let preamble = if ranges.is_empty() {
-        ""
-    } else {
-        &content[..ranges[0].0]
-    };
-
-    let mut out = preamble.trim_end().to_string();
-    let mut first_written = false;
-    for &(start, end) in &ranges {
-        let block = &content[start..end];
-        let text = if !block_tp2_matches(block, &target) {
-            block.trim().to_string()
-        } else if !first_written {
-            first_written = true;
-            updated_first.trim().to_string()
-        } else {
-            continue;
-        };
-        if !out.is_empty() {
-            let t = out.trim_end_matches('\n').len();
-            out.truncate(t);
-            out.push_str("\n\n");
-        }
-        out.push_str(&text);
-    }
-
-    out.trim_end().to_string() + "\n"
-}
-
-fn replace_source_preserving_parents(
-    content: &str,
-    tp2: &str,
-    label: &str,
-    source_id: &str,
-    source_block: &str,
-) -> String {
-    let target = normalize_mod_download_tp2(tp2);
     let source_key = normalize_source_id(source_id);
     let ranges = mod_block_ranges(content);
     let parent = ranges
@@ -1170,13 +1085,88 @@ fn replace_source_preserving_parents(
         })
         .copied();
     let Some((start, end)) = parent else {
-        return replace_or_append_source_block(content, tp2, label, source_id, source_block);
+        return append_mod_block(
+            content,
+            &format!(
+                "{}\n\n{}",
+                template_mod_header(tp2, label),
+                normalize_source_block_indent(source_block.trim()),
+            ),
+        );
     };
     let block = &content[start..end];
     let updated_parent = replace_last_source_in_mod_block(block, source_id, source_block);
     let mut updated = content.to_string();
     updated.replace_range(start..end, &format!("{updated_parent}\n\n"));
-    updated
+    if source_block_has_default(source_block) {
+        let selected = source_block
+            .lines()
+            .find_map(source_id_from_line)
+            .map(|value| normalize_source_id(&value));
+        enforce_mod_default_source(updated, &target, selected.as_deref())
+    } else {
+        updated
+    }
+}
+
+fn enforce_mod_default_source(content: String, tp2: &str, source_id: Option<&str>) -> String {
+    let Ok(mut document) = content.parse::<toml_edit::DocumentMut>() else {
+        return content;
+    };
+    let Some(parents) = document
+        .get_mut("mods")
+        .and_then(toml_edit::Item::as_array_of_tables_mut)
+    else {
+        return content;
+    };
+    let mut selected = None;
+    for (parent_index, parent) in parents.iter().enumerate() {
+        if parent
+            .get("tp2")
+            .and_then(toml_edit::Item::as_str)
+            .is_none_or(|value| normalize_mod_download_tp2(value) != tp2)
+        {
+            continue;
+        }
+        if let Some(sources) = parent
+            .get("sources")
+            .and_then(toml_edit::Item::as_array_of_tables)
+        {
+            for (source_index, source) in sources.iter().enumerate() {
+                if source
+                    .get("id")
+                    .and_then(toml_edit::Item::as_str)
+                    .map(normalize_source_id)
+                    .as_deref()
+                    == source_id
+                {
+                    selected = Some((parent_index, source_index));
+                }
+            }
+        }
+    }
+    for (parent_index, parent) in parents.iter_mut().enumerate() {
+        if parent
+            .get("tp2")
+            .and_then(toml_edit::Item::as_str)
+            .is_none_or(|value| normalize_mod_download_tp2(value) != tp2)
+        {
+            continue;
+        }
+        if let Some(sources) = parent
+            .get_mut("sources")
+            .and_then(toml_edit::Item::as_array_of_tables_mut)
+        {
+            for (source_index, source) in sources.iter_mut().enumerate() {
+                if selected != Some((parent_index, source_index))
+                    && source.get("default").and_then(toml_edit::Item::as_bool) == Some(true)
+                {
+                    source.remove("default");
+                }
+            }
+        }
+    }
+    document.to_string()
 }
 
 fn replace_last_source_in_mod_block(
@@ -1189,20 +1179,17 @@ fn replace_last_source_in_mod_block(
         .into_iter()
         .rev()
         .find(|(start, end)| source_block_id_matches(&mod_block[*start..*end], &source_key));
-    let Some((start, end)) = source_range else {
-        return replace_or_append_source_in_mod_block(mod_block, source_id, source_block);
-    };
     let source_block = normalize_source_block_indent(source_block.trim());
-    let updated = format!(
+    let Some((start, end)) = source_range else {
+        return format!("{}\n\n{source_block}", mod_block.trim_end());
+    };
+    format!(
         "{}\n\n{source_block}\n\n{}",
         mod_block[..start].trim_end(),
         mod_block[end..].trim_start(),
-    );
-    if source_block_has_default(&source_block) {
-        enforce_single_default_source(updated.trim_end(), &source_key)
-    } else {
-        updated.trim_end().to_string()
-    }
+    )
+    .trim_end()
+    .to_string()
 }
 
 pub(crate) fn append_mod_block(content: &str, mod_block: &str) -> String {
@@ -1430,42 +1417,6 @@ fn block_tp2_matches(block: &str, target: &str) -> bool {
         .is_some_and(|value| normalize_mod_download_tp2(&value) == target)
 }
 
-fn replace_or_append_source_in_mod_block(
-    mod_block: &str,
-    source_id: &str,
-    source_block: &str,
-) -> String {
-    let target = normalize_source_id(source_id);
-    let source_block = normalize_source_block_indent(source_block);
-    let source_sets_default = source_block_has_default(&source_block);
-    for (start, end) in source_block_ranges(mod_block) {
-        if source_block_id_matches(&mod_block[start..end], &target) {
-            let mut updated = String::new();
-            updated.push_str(mod_block[..start].trim_end());
-            updated.push_str("\n\n");
-            updated.push_str(&source_block);
-            updated.push_str("\n\n");
-            updated.push_str(mod_block[end..].trim_start());
-            let updated = updated.trim_end().to_string();
-            return if source_sets_default {
-                enforce_single_default_source(&updated, &target)
-            } else {
-                updated
-            };
-        }
-    }
-    let mut updated = mod_block.trim_end().to_string();
-    if !updated.is_empty() {
-        updated.push_str("\n\n");
-    }
-    updated.push_str(&source_block);
-    if source_sets_default {
-        enforce_single_default_source(&updated, &target)
-    } else {
-        updated
-    }
-}
-
 fn source_block_id_matches(block: &str, target: &str) -> bool {
     block
         .lines()
@@ -1477,45 +1428,6 @@ fn source_block_has_default(block: &str) -> bool {
     block
         .lines()
         .any(|line| bool_value_from_assignment(line.trim(), "default").unwrap_or(false))
-}
-
-fn enforce_single_default_source(mod_block: &str, selected_source_id: &str) -> String {
-    let mut updated = String::new();
-    let mut cursor = 0usize;
-    let mut wrote_source = false;
-    for (start, end) in source_block_ranges(mod_block) {
-        updated.push_str(&mod_block[cursor..start]);
-        let source_block = &mod_block[start..end];
-        if wrote_source && !updated.ends_with("\n\n") {
-            if !updated.ends_with('\n') {
-                updated.push('\n');
-            }
-            updated.push('\n');
-        }
-        if source_block_id_matches(source_block, selected_source_id) {
-            updated.push_str(&normalize_source_block_indent(source_block));
-        } else {
-            updated.push_str(&normalize_source_block_indent(&remove_default_true_lines(
-                source_block,
-            )));
-        }
-        wrote_source = true;
-        cursor = end;
-    }
-    updated.push_str(&mod_block[cursor..]);
-    updated.trim_end().to_string()
-}
-
-fn remove_default_true_lines(block: &str) -> String {
-    let mut cleaned = block
-        .lines()
-        .filter(|line| !bool_value_from_assignment(line.trim(), "default").unwrap_or(false))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if block.ends_with('\n') {
-        cleaned.push('\n');
-    }
-    cleaned
 }
 
 fn normalize_source_block_indent(block: &str) -> String {
@@ -3204,14 +3116,14 @@ names.cdtweaks = \"My Tweaks\"
     }
 
     #[test]
-    fn save_dedup_replace_heals_doubled_file() {
+    fn save_preserves_duplicate_parents_and_replaces_last_effective_source() {
         let _lock = AMBIENT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _guard = AmbientGuard::acquire();
-        let _config_guard = ConfigDirGuard::new("save_dedup_replace");
+        let config_guard = ConfigDirGuard::new("save_dedup_replace");
 
-        let tmp_dir = unique_tmp_dir("save_dedup_replace");
+        let tmp_dir = config_guard.0.join("list");
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let tmp_path = tmp_dir.join("mod_downloads_user.toml");
         std::fs::write(&tmp_path, doubled_toml()).unwrap();
@@ -3231,8 +3143,8 @@ names.cdtweaks = \"My Tweaks\"
 
         assert_eq!(
             count_mod_blocks_for_tp2(&saved, "cdtweaks"),
-            1,
-            "save must collapse duplicate blocks into one; got:\n{saved}"
+            2,
+            "save must preserve duplicate parents; got:\n{saved}"
         );
         assert!(
             saved.contains("newcommit999"),
@@ -3243,8 +3155,8 @@ names.cdtweaks = \"My Tweaks\"
             "stale branch=master duplicate must be gone; got:\n{saved}"
         );
         assert!(
-            !saved.contains("commit = \"abc123\""),
-            "old commit pin must be gone; got:\n{saved}"
+            saved.contains("commit = \"abc123\""),
+            "untouched earlier source pin must remain; got:\n{saved}"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3289,14 +3201,14 @@ names.cdtweaks = \"My Tweaks\"
     }
 
     #[test]
-    fn save_dedup_other_mods_untouched() {
+    fn save_preserves_duplicate_and_unrelated_parents() {
         let _lock = AMBIENT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _guard = AmbientGuard::acquire();
-        let _config_guard = ConfigDirGuard::new("save_dedup_others");
+        let config_guard = ConfigDirGuard::new("save_dedup_others");
 
-        let tmp_dir = unique_tmp_dir("save_dedup_others");
+        let tmp_dir = config_guard.0.join("list");
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let tmp_path = tmp_dir.join("mod_downloads_user.toml");
 
@@ -3331,12 +3243,22 @@ names.cdtweaks = \"My Tweaks\"
 
         assert_eq!(
             count_mod_blocks_for_tp2(&saved, "cdtweaks"),
-            1,
-            "cdtweaks must have exactly one block after dedup; got:\n{saved}"
+            2,
+            "cdtweaks duplicate parents must both remain; got:\n{saved}"
         );
         assert!(
             saved.contains("tag = \"v18\""),
             "new tag pin must be present; got:\n{saved}"
+        );
+        assert!(saved.contains("commit = \"abc123\""));
+        let loaded = load_mod_download_sources_from_texts("", &saved, "");
+        assert_eq!(
+            loaded
+                .resolve_source("cdtweaks", Some("github"))
+                .unwrap()
+                .tag
+                .as_deref(),
+            Some("v18")
         );
 
         assert_eq!(
@@ -3828,5 +3750,93 @@ names.cdtweaks = \"My Tweaks\"
         let tiers = source_tiers_from_texts(NAMED_CATALOG, &named, &named);
         assert_eq!(tiers.tier_of("bionamed", "primary"), SourceTier::Default);
         assert_eq!(tiers.tier_of("bionamed", "mirror"), SourceTier::Default);
+    }
+
+    fn preserved_save_text() -> &'static str {
+        "format = 2\n[[mods]]\nname = \"First name\"\ntp2 = \"bionamed\"\nconfig_files = [\"first.ini\"]\n[[mods.sources]]\nid = \"primary\"\ntype = \"url\"\nurl = \"https://example.test/first.zip\"\ncommit = \"first-pin\"\n[[mods.sources]]\nid = \"mirror\"\ntype = \"url\"\nurl = \"https://example.test/mirror.zip\"\n\n[[mods]]\nname = \"Last name\"\ntp2 = \"bionamed\"\nconfig_files = [\"last.ini\"]\n[[mods.sources]]\nid = \"primary\"\ntype = \"url\"\nurl = \"https://example.test/last.zip\"\ncommit = \"last-pin\"\n[[mods.sources]]\nid = \"extra\"\ntype = \"url\"\nurl = \"https://example.test/extra.zip\"\ncommit = \"extra-pin\"\n\n[[mods]]\nname = \"Unrelated\"\ntp2 = \"bio-other\"\n[[mods.sources]]\nid = \"primary\"\ntype = \"url\"\nurl = \"https://example.test/other.zip\"\n"
+    }
+
+    fn preserving_save_case(global: bool, name: Option<&str>, source_id: &str) {
+        let _ambient = AmbientGuard::acquire();
+        let root = ConfigDirGuard::new("preserving_all_intents");
+        let user_path = mod_downloads_user_path();
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        let list_path = root.0.join("list/mod_downloads_user.toml");
+        std::fs::create_dir_all(list_path.parent().unwrap()).unwrap();
+        for path in [&user_path, &list_path] {
+            std::fs::write(path, preserved_save_text()).unwrap();
+        }
+        let mut source = clear_name_source("bionamed", &[]);
+        source.source_id = source_id.to_string();
+        save_source_block_with_context(
+            "bionamed",
+            &source.source_label,
+            source_id,
+            false,
+            &clear_name_source_block(&source),
+            (!global).then_some(list_path.as_path()),
+            SourceBlockSaveContext {
+                global,
+                categories: None,
+                name,
+            },
+        )
+        .unwrap();
+        let saved = std::fs::read_to_string(if global { &user_path } else { &list_path }).unwrap();
+        let after: toml::Value = toml::from_str(&saved).unwrap();
+        let before: toml::Value = toml::from_str(preserved_save_text()).unwrap();
+        assert_eq!(after["mods"].as_array().unwrap().len(), 3);
+        assert_eq!(after["mods"][2], before["mods"][2]);
+        assert_eq!(after["mods"][0]["sources"], before["mods"][0]["sources"]);
+        for index in [0, 1] {
+            assert_eq!(
+                after["mods"][index]["config_files"],
+                before["mods"][index]["config_files"]
+            );
+            assert_eq!(
+                after["mods"][index]["name"].as_str(),
+                name.or_else(|| before["mods"][index]["name"].as_str())
+            );
+        }
+        let parents = after["mods"].as_array().unwrap();
+        assert_eq!(
+            clear_name_parent_source(parents, "bionamed", "extra")["commit"].as_str(),
+            Some("extra-pin")
+        );
+        let loaded = load_mod_download_sources_from_texts("", &saved, "");
+        assert_eq!(
+            loaded
+                .resolve_source("bionamed", Some(source_id))
+                .unwrap()
+                .commit
+                .as_deref(),
+            Some("edited-pin")
+        );
+        let last = after["mods"][1]["sources"].as_array().unwrap();
+        assert_eq!(
+            last.iter()
+                .filter(|item| item["id"].as_str() == Some(source_id))
+                .count(),
+            1
+        );
+        assert_eq!(last.len(), if source_id == "primary" { 2 } else { 3 });
+        assert_eq!(
+            std::fs::read_to_string(if global { &list_path } else { &user_path }).unwrap(),
+            preserved_save_text()
+        );
+    }
+
+    #[test]
+    fn working_folders_repair_raw_and_nonblank_saves_preserve_duplicate_data() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for global in [false, true] {
+            for name in [None, Some("Requested name")] {
+                for source_id in ["primary", "new-source"] {
+                    preserving_save_case(global, name, source_id);
+                }
+            }
+        }
     }
 }

@@ -521,6 +521,9 @@ pub fn render_live(
     let inputs = LivePipelineInputs::from(orchestrator);
 
     arm_pipeline_once(orchestrator, &inputs);
+    if orchestrator.install_screen_state.pipeline_flags.armed() {
+        guard_pipeline_working_folders(orchestrator);
+    }
     kick_explicit_resolve_once(orchestrator);
     enter_manual_hold_once(orchestrator, &inputs);
     stage_and_kick_archive_skip_once(orchestrator, &inputs);
@@ -568,9 +571,19 @@ pub fn render_live(
     if back_clicked {
         return DownloadingOutcome::Cancel;
     }
-    if auto_build_driver::pipeline_reached_install(&orchestrator.wizard_state) {
+    if orchestrator
+        .install_screen_state
+        .pipeline_arm_error
+        .is_none()
+        && auto_build_driver::pipeline_reached_install(&orchestrator.wizard_state)
+    {
         rewrite_install_languages_once(orchestrator);
-        if !install_language_rewrite_failed(orchestrator) {
+        if orchestrator
+            .install_screen_state
+            .pipeline_arm_error
+            .is_none()
+            && !install_language_rewrite_failed(orchestrator)
+        {
             return DownloadingOutcome::Advance;
         }
     }
@@ -586,6 +599,9 @@ fn install_language_rewrite_route(orchestrator: &OrchestratorApp) -> bool {
 }
 
 fn rewrite_install_languages_once(orchestrator: &mut OrchestratorApp) {
+    if !guard_pipeline_working_folders(orchestrator) {
+        return;
+    }
     if orchestrator
         .install_screen_state
         .pipeline_flags
@@ -666,21 +682,132 @@ impl LivePipelineInputs {
     }
 }
 
+pub(crate) fn validate_pipeline_proposal(
+    orchestrator: &OrchestratorApp,
+    inputs: &LivePipelineInputs,
+) -> Result<(), String> {
+    validate_saved_working_folders(orchestrator)?;
+    crate::install_runtime::start_hooks::validate_proposed_destination_working_folders(
+        &orchestrator.wizard_state.step1,
+        &inputs.destination,
+        inputs.game,
+    )?;
+    if crate::install_runtime::auto_build_driver::is_share_code_consuming(inputs.workflow) {
+        let proposed = crate::app::modlist_share::project_import_step1(
+            &orchestrator.wizard_state.step1,
+            &inputs.code,
+        )?;
+        crate::install_runtime::start_hooks::validate_proposed_destination_working_folders(
+            &proposed,
+            &inputs.destination,
+            inputs.game,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_saved_working_folders(orchestrator: &OrchestratorApp) -> Result<(), String> {
+    if let Ok(settings) = orchestrator.settings_store.load() {
+        crate::settings::working_folders::validate(
+            &settings.step1.global_mods_folder,
+            &settings.step1.mods_archive_folder,
+            &settings.step1.mods_backup_folder,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_pipeline_working_folders(
+    orchestrator: &OrchestratorApp,
+) -> Result<(), String> {
+    validate_saved_working_folders(orchestrator)?;
+    crate::app::state_validation::validate_working_folders(&orchestrator.wizard_state.step1)?;
+    let inputs = LivePipelineInputs::from(orchestrator);
+    crate::install_runtime::start_hooks::validate_proposed_destination_working_folders(
+        &orchestrator.wizard_state.step1,
+        &inputs.destination,
+        inputs.game,
+    )
+}
+
+pub(crate) fn guard_pipeline_working_folders(orchestrator: &mut OrchestratorApp) -> bool {
+    if orchestrator
+        .install_screen_state
+        .pipeline_arm_error
+        .is_some()
+    {
+        return false;
+    }
+    match validate_pipeline_working_folders(orchestrator) {
+        Ok(()) => true,
+        Err(reason) => {
+            set_pipeline_arm_error(orchestrator, &reason);
+            orchestrator
+                .install_screen_state
+                .manual_downloads
+                .last_refusal = Some(reason);
+            false
+        }
+    }
+}
+
+fn guard_pipeline_destination(
+    orchestrator: &mut OrchestratorApp,
+    destination: &str,
+    game: crate::registry::model::Game,
+) -> bool {
+    if !guard_pipeline_working_folders(orchestrator) {
+        return false;
+    }
+    match crate::install_runtime::start_hooks::validate_proposed_destination_working_folders(
+        &orchestrator.wizard_state.step1,
+        destination,
+        game,
+    ) {
+        Ok(()) => true,
+        Err(reason) => {
+            set_pipeline_arm_error(orchestrator, &reason);
+            false
+        }
+    }
+}
+
 pub(crate) fn arm_pipeline_once(
     orchestrator: &mut crate::ui::orchestrator::orchestrator_app::OrchestratorApp,
     inputs: &LivePipelineInputs,
 ) {
-    use crate::install_runtime::destination_prep;
-    use std::sync::mpsc::TryRecvError;
+    arm_pipeline_once_with(
+        orchestrator,
+        inputs,
+        crate::install_runtime::destination_prep::spawn_prepare_destination_worker,
+    );
+}
 
+fn arm_pipeline_once_with(
+    orchestrator: &mut OrchestratorApp,
+    inputs: &LivePipelineInputs,
+    spawn: impl FnOnce(
+        PathBuf,
+        Option<crate::ui::install::state_install::DestChoice>,
+    ) -> crate::install_runtime::destination_prep::DestinationPrepWorker,
+) {
     let flow = install_destination_prep_flow(orchestrator.install_screen_state.pipeline_kind);
 
-    if orchestrator.install_screen_state.pipeline_flags.armed()
-        || orchestrator
-            .install_screen_state
-            .pipeline_arm_error
-            .is_some()
+    if orchestrator.install_screen_state.pipeline_flags.armed() {
+        guard_pipeline_working_folders(orchestrator);
+        return;
+    }
+    if orchestrator
+        .install_screen_state
+        .pipeline_arm_error
+        .is_some()
     {
+        return;
+    }
+
+    if let Err(reason) = validate_pipeline_proposal(orchestrator, inputs) {
+        orchestrator.abandon_install_destination_prep();
+        set_pipeline_arm_error(orchestrator, &reason);
         return;
     }
 
@@ -690,6 +817,33 @@ pub(crate) fn arm_pipeline_once(
         .skipped_manual_downloads
         .clear();
 
+    if orchestrator.install_destination_prep_rx.is_some() {
+        poll_pipeline_destination_prep(orchestrator, inputs, flow);
+        return;
+    }
+
+    let dest_path = std::path::PathBuf::from(inputs.destination.trim());
+    let token = orchestrator.next_destination_prep_token(flow, &inputs.destination, None);
+    orchestrator.install_destination_prep_rx = Some(PendingInstallDestinationPrep {
+        token,
+        destination: inputs.destination.clone(),
+        game: inputs.game,
+        workflow: inputs.workflow,
+        code: inputs.code.clone(),
+        worker: spawn(
+            dest_path,
+            orchestrator.install_screen_state.destination_choice,
+        ),
+    });
+    orchestrator.wizard_state.step2.scan_status =
+        "Auto Build: preparing target destination".to_string();
+}
+
+fn poll_pipeline_destination_prep(
+    orchestrator: &mut OrchestratorApp,
+    inputs: &LivePipelineInputs,
+    flow: DestinationPrepFlow,
+) {
     if let Some(pending) = orchestrator.install_destination_prep_rx.as_ref() {
         if !pending.matches_context(
             orchestrator.destination_prep_generation,
@@ -752,24 +906,7 @@ pub(crate) fn arm_pipeline_once(
                 );
             }
         }
-        return;
     }
-
-    let dest_path = std::path::PathBuf::from(inputs.destination.trim());
-    let token = orchestrator.next_destination_prep_token(flow, &inputs.destination, None);
-    orchestrator.install_destination_prep_rx = Some(PendingInstallDestinationPrep {
-        token,
-        destination: inputs.destination.clone(),
-        game: inputs.game,
-        workflow: inputs.workflow,
-        code: inputs.code.clone(),
-        worker: destination_prep::spawn_prepare_destination_worker(
-            dest_path,
-            orchestrator.install_screen_state.destination_choice,
-        ),
-    });
-    orchestrator.wizard_state.step2.scan_status =
-        "Auto Build: preparing target destination".to_string();
 }
 
 pub(crate) const fn install_destination_prep_flow(kind: PipelineKind) -> DestinationPrepFlow {
@@ -787,10 +924,17 @@ fn finish_pipeline_arm_after_destination_prep(
     use crate::install_runtime::auto_build_driver;
     use crate::install_runtime::install_modlist_registration;
 
-    orchestrator
+    if orchestrator
         .install_screen_state
-        .pipeline_flags
-        .set_armed(true);
+        .pipeline_arm_error
+        .is_some()
+    {
+        return;
+    }
+    if let Err(reason) = validate_pipeline_proposal(orchestrator, inputs) {
+        set_pipeline_arm_error(orchestrator, &reason);
+        return;
+    }
 
     let held_id = match orchestrator.install_screen_state.pipeline_kind {
         PipelineKind::Fork => orchestrator.active_install_modlist_id.clone(),
@@ -832,13 +976,7 @@ fn finish_pipeline_arm_after_destination_prep(
                 inputs.workflow,
                 &settings,
             );
-            let mods_archive_folder = orchestrator.settings_store.load().map_or_else(
-                |_| String::default(),
-                |settings| {
-                    let from: crate::app::state::Step1State = settings.step1.into();
-                    from.mods_archive_folder
-                },
-            );
+            let mods_archive_folder = orchestrator.wizard_state.step1.mods_archive_folder.clone();
             auto_build_driver::arm_download_archive_policy(
                 &mut orchestrator.wizard_state,
                 &mods_archive_folder,
@@ -847,6 +985,10 @@ fn finish_pipeline_arm_after_destination_prep(
                 orchestrator,
                 early_mint_result.as_ref().map(|(id, _)| id.as_str()),
             );
+            orchestrator
+                .install_screen_state
+                .pipeline_flags
+                .set_armed(true);
         }
         Err(err) => {
             if let Some((ref id, true)) = early_mint_result {
@@ -861,12 +1003,17 @@ fn finish_pipeline_arm_after_destination_prep(
     }
 }
 
-fn set_pipeline_arm_error(
+pub(crate) fn set_pipeline_arm_error(
     orchestrator: &mut crate::ui::orchestrator::orchestrator_app::OrchestratorApp,
     msg: &str,
 ) {
     orchestrator.install_screen_state.pipeline_arm_error = Some(msg.to_string());
     orchestrator.wizard_state.step2.scan_status = format!("Auto Build could not start: {msg}");
+    orchestrator.wizard_state.modlist_auto_build_active = false;
+    orchestrator
+        .wizard_state
+        .modlist_auto_build_waiting_for_install = false;
+    orchestrator.wizard_state.step5.start_install_requested = false;
     tracing::warn!(
         target = "orchestrator",
         "{msg} (Downloading stays navigable; surfaced on-screen)"
@@ -876,6 +1023,12 @@ fn set_pipeline_arm_error(
 pub(crate) fn kick_explicit_resolve_once(
     orchestrator: &mut crate::ui::orchestrator::orchestrator_app::OrchestratorApp,
 ) {
+    if !orchestrator.install_screen_state.pipeline_flags.armed() {
+        return;
+    }
+    if !guard_pipeline_working_folders(orchestrator) {
+        return;
+    }
     let flags = orchestrator.install_screen_state.pipeline_flags;
     if !flags.armed()
         || !orchestrator.wizard_state.modlist_auto_build_active
@@ -987,6 +1140,9 @@ fn enter_manual_hold_once_with_poll(
     poll: Duration,
 ) -> Option<std::sync::Arc<()>> {
     if !manual_hold_entry_ready(orchestrator) || !manual_hold_pending(orchestrator) {
+        return None;
+    }
+    if !guard_pipeline_working_folders(orchestrator) {
         return None;
     }
     let archive_dir = orchestrator
@@ -1104,6 +1260,36 @@ fn decompose_manual_store_name(store_name: &str, tp2_prefix: &str) -> (String, S
     )
 }
 
+fn guard_manual_placement(
+    orchestrator: &mut OrchestratorApp,
+    index: usize,
+    archive_dir: &Path,
+) -> bool {
+    if !guard_pipeline_working_folders(orchestrator) {
+        if let Some(reason) = orchestrator.install_screen_state.pipeline_arm_error.clone() {
+            set_manual_refusal(orchestrator, index, reason);
+        }
+        return false;
+    }
+    let mut placement = orchestrator.wizard_state.step1.clone();
+    placement.mods_archive_folder = archive_dir.to_string_lossy().into_owned();
+    let inputs = LivePipelineInputs::from(orchestrator);
+    let valid_placement = crate::app::state_validation::validate_working_folders(&placement)
+        .and_then(|()| {
+            crate::install_runtime::start_hooks::validate_proposed_destination_working_folders(
+                &placement,
+                &inputs.destination,
+                inputs.game,
+            )
+        });
+    if let Err(reason) = valid_placement {
+        set_pipeline_arm_error(orchestrator, &reason);
+        set_manual_refusal(orchestrator, index, reason);
+        return false;
+    }
+    true
+}
+
 fn apply_manual_match(
     orchestrator: &mut OrchestratorApp,
     index: usize,
@@ -1112,6 +1298,9 @@ fn apply_manual_match(
     result: ProbeMatch,
     expected: &[crate::registry::share_export::ArchiveMeta],
 ) -> bool {
+    if !guard_manual_placement(orchestrator, index, archive_dir) {
+        return false;
+    }
     let store_name = match result {
         ProbeMatch::Meta { store_name } | ProbeMatch::Tp2 { store_name } => store_name,
     };
@@ -1124,49 +1313,16 @@ fn apply_manual_match(
     else {
         return false;
     };
-    let target = archive_dir.join(&store_name);
-    let placed = if probe_path != target && target.exists() {
-        let wanted_sizes: HashSet<u64> = expected.iter().map(|meta| meta.size).collect();
-        let verified = manual_archive_probe::probe_archive(&target, &wanted_sizes)
-            .ok()
-            .and_then(|target_probe| {
-                manual_archive_probe::match_request(&target_probe, &request, expected).ok()
-            });
-        if verified.is_none() {
-            let file_name = probe_path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("file");
-            set_manual_refusal(
-                orchestrator,
-                index,
-                format!("{file_name}: a different file already sits at {store_name}"),
-            );
-            return false;
-        }
-        target
-    } else {
-        let already_handled = orchestrator
-            .install_screen_state
-            .manual_downloads
-            .handled
-            .iter()
-            .any(|path| path == probe_path);
-        let placement = if already_handled {
-            manual_archive_probe::copy_into_store(probe_path, archive_dir, &store_name)
-        } else {
-            manual_archive_probe::place_into_store(probe_path, archive_dir, &store_name)
-        };
-        match placement {
-            Ok(path) => path,
-            Err(err) => {
-                push_manual_unmatched(
-                    &mut orchestrator.install_screen_state.manual_downloads,
-                    format!("{store_name}: {err}"),
-                );
-                return false;
-            }
-        }
+    let Some(placed) = place_manual_archive(
+        orchestrator,
+        index,
+        probe_path,
+        archive_dir,
+        &store_name,
+        &request,
+        expected,
+    ) else {
+        return false;
     };
     orchestrator
         .install_screen_state
@@ -1210,6 +1366,65 @@ fn apply_manual_match(
     true
 }
 
+fn place_manual_archive(
+    orchestrator: &mut OrchestratorApp,
+    index: usize,
+    probe_path: &Path,
+    archive_dir: &Path,
+    store_name: &str,
+    request: &ManualDownloadRequest,
+    expected: &[crate::registry::share_export::ArchiveMeta],
+) -> Option<PathBuf> {
+    if !guard_manual_placement(orchestrator, index, archive_dir) {
+        return None;
+    }
+    let target = archive_dir.join(store_name);
+    let placed = if probe_path != target && target.exists() {
+        let wanted_sizes: HashSet<u64> = expected.iter().map(|meta| meta.size).collect();
+        let verified = manual_archive_probe::probe_archive(&target, &wanted_sizes)
+            .ok()
+            .and_then(|target_probe| {
+                manual_archive_probe::match_request(&target_probe, request, expected).ok()
+            });
+        if verified.is_none() {
+            let file_name = probe_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("file");
+            set_manual_refusal(
+                orchestrator,
+                index,
+                format!("{file_name}: a different file already sits at {store_name}"),
+            );
+            return None;
+        }
+        target
+    } else {
+        let already_handled = orchestrator
+            .install_screen_state
+            .manual_downloads
+            .handled
+            .iter()
+            .any(|path| path == probe_path);
+        let placement = if already_handled {
+            manual_archive_probe::copy_into_store(probe_path, archive_dir, store_name)
+        } else {
+            manual_archive_probe::place_into_store(probe_path, archive_dir, store_name)
+        };
+        match placement {
+            Ok(path) => path,
+            Err(err) => {
+                push_manual_unmatched(
+                    &mut orchestrator.install_screen_state.manual_downloads,
+                    format!("{store_name}: {err}"),
+                );
+                return None;
+            }
+        }
+    };
+    Some(placed)
+}
+
 fn find_manual_match(
     orchestrator: &OrchestratorApp,
     probe: &ArchiveProbe,
@@ -1238,6 +1453,9 @@ fn find_manual_match(
 }
 
 fn handle_manual_candidate(orchestrator: &mut OrchestratorApp, probe: &ArchiveProbe) {
+    if !guard_pipeline_working_folders(orchestrator) {
+        return;
+    }
     if orchestrator
         .install_screen_state
         .manual_downloads
@@ -1301,6 +1519,13 @@ fn probe_matches_baseline(orchestrator: &OrchestratorApp, probe: &ArchiveProbe) 
 }
 
 pub(crate) fn drain_manual_download_events(orchestrator: &mut OrchestratorApp) {
+    if orchestrator.manual_download_rx.is_none() {
+        return;
+    }
+    if !guard_pipeline_working_folders(orchestrator) {
+        orchestrator.manual_download_rx = None;
+        return;
+    }
     loop {
         let event = match orchestrator.manual_download_rx.as_ref() {
             Some(rx) => rx.try_recv(),
@@ -1342,6 +1567,20 @@ fn set_manual_refusal(orchestrator: &mut OrchestratorApp, index: usize, reason: 
 }
 
 pub(super) fn pick_manual_file(orchestrator: &mut OrchestratorApp, index: usize) {
+    pick_manual_file_with(orchestrator, index, || rfd::FileDialog::new().pick_file());
+}
+
+fn pick_manual_file_with(
+    orchestrator: &mut OrchestratorApp,
+    index: usize,
+    choose: impl FnOnce() -> Option<PathBuf>,
+) {
+    if !guard_pipeline_working_folders(orchestrator) {
+        if let Some(reason) = orchestrator.install_screen_state.pipeline_arm_error.clone() {
+            set_manual_refusal(orchestrator, index, reason);
+        }
+        return;
+    }
     if orchestrator
         .wizard_state
         .step1
@@ -1356,7 +1595,7 @@ pub(super) fn pick_manual_file(orchestrator: &mut OrchestratorApp, index: usize)
         );
         return;
     }
-    let Some(path) = rfd::FileDialog::new().pick_file() else {
+    let Some(path) = choose() else {
         return;
     };
     let expected = orchestrator
@@ -1431,6 +1670,9 @@ pub(super) fn open_manual_page(orchestrator: &mut OrchestratorApp, index: usize)
 }
 
 fn confirm_continue_without(orchestrator: &mut OrchestratorApp) {
+    if !guard_pipeline_working_folders(orchestrator) {
+        return;
+    }
     let labels: Vec<String> = orchestrator
         .install_screen_state
         .manual_downloads
@@ -1525,6 +1767,12 @@ pub(super) fn render_manual_confirm_dialog(
 fn install_empty_asset_clean_finish(
     orchestrator: &mut OrchestratorApp,
 ) -> Option<DownloadingOutcome> {
+    if !orchestrator.install_screen_state.pipeline_flags.armed() {
+        return None;
+    }
+    if !guard_pipeline_working_folders(orchestrator) {
+        return None;
+    }
     if orchestrator
         .install_screen_state
         .manual_downloads
@@ -1612,6 +1860,12 @@ fn install_empty_asset_clean_finish(
 }
 
 fn gate_pre_step5_blocker_once(orchestrator: &mut OrchestratorApp) {
+    if !orchestrator.install_screen_state.pipeline_flags.armed() {
+        return;
+    }
+    if !guard_pipeline_working_folders(orchestrator) {
+        return;
+    }
     if orchestrator
         .install_screen_state
         .manual_downloads
@@ -1718,6 +1972,11 @@ pub(crate) fn stage_and_kick_archive_skip_once(
     orchestrator: &mut OrchestratorApp,
     inputs: &LivePipelineInputs,
 ) {
+    if !orchestrator.install_screen_state.pipeline_flags.armed()
+        || !guard_pipeline_destination(orchestrator, &inputs.destination, inputs.game)
+    {
+        return;
+    }
     if cache_check_ready(orchestrator, inputs) && !manual_hold_pending(orchestrator) {
         orchestrator
             .install_screen_state
@@ -1810,6 +2069,12 @@ pub(crate) fn stage_and_kick_archive_skip_once(
 pub(crate) fn kick_streaming_downloader_once(orchestrator: &mut OrchestratorApp) {
     use crate::install_runtime::auto_build_driver;
 
+    if !orchestrator.install_screen_state.pipeline_flags.armed() {
+        return;
+    }
+    if !guard_pipeline_working_folders(orchestrator) {
+        return;
+    }
     if orchestrator.install_screen_state.pipeline_flags.armed()
         && orchestrator
             .install_screen_state
@@ -1825,15 +2090,17 @@ pub(crate) fn kick_streaming_downloader_once(orchestrator: &mut OrchestratorApp)
             .pipeline_flags
             .archive_skip_completed()
     {
-        orchestrator
-            .wizard_state
-            .modlist_auto_build_waiting_for_install = true;
-        orchestrator
-            .install_screen_state
-            .pipeline_flags
-            .set_download_phase_started(true);
         let mut skip_indices = orchestrator.install_screen_state.skip_indices.clone();
-        mark_empty_url_assets_as_cache_hits(orchestrator, &mut skip_indices);
+        skip_indices.extend(
+            orchestrator
+                .wizard_state
+                .step2
+                .update_selected_update_assets
+                .iter()
+                .enumerate()
+                .filter(|(_, asset)| asset.asset_url.trim().is_empty())
+                .map(|(index, _)| index),
+        );
         match app_step2_update_download::start_step2_update_download_scoped(
             &mut orchestrator.wizard_state,
             &mut orchestrator.step2_update_download_rx,
@@ -1841,23 +2108,45 @@ pub(crate) fn kick_streaming_downloader_once(orchestrator: &mut OrchestratorApp)
             &skip_indices,
             DownloadOrigin::InstallPipeline,
         ) {
-            Ok(()) => tracing::info!(
-                target = "orchestrator",
-                "parallel streaming downloader spawned for {} asset(s); \
-                 bypasses {} skipped index/indices",
+            Ok(()) => {
+                mark_empty_url_assets_as_cache_hits(orchestrator, &mut skip_indices);
                 orchestrator
                     .wizard_state
-                    .step2
-                    .update_selected_update_assets
-                    .len(),
-                skip_indices.len()
-            ),
+                    .modlist_auto_build_waiting_for_install = true;
+                orchestrator
+                    .install_screen_state
+                    .pipeline_flags
+                    .set_download_phase_started(true);
+                tracing::info!(
+                    target = "orchestrator",
+                    "parallel streaming downloader spawned for {} asset(s); \
+                 bypasses {} skipped index/indices",
+                    orchestrator
+                        .wizard_state
+                        .step2
+                        .update_selected_update_assets
+                        .len(),
+                    skip_indices.len()
+                );
+            }
             Err(DownloadRefusal::NothingToDownload) => {
+                mark_empty_url_assets_as_cache_hits(orchestrator, &mut skip_indices);
+                orchestrator
+                    .wizard_state
+                    .modlist_auto_build_waiting_for_install = true;
+                orchestrator
+                    .install_screen_state
+                    .pipeline_flags
+                    .set_download_phase_started(true);
                 tracing::info!(
                     target = "orchestrator",
                     "every asset is already on disk; finishing the download stage at once"
                 );
                 orchestrator.after_download_finished();
+            }
+            Err(DownloadRefusal::InvalidWorkingFolders) => {
+                let reason = orchestrator.wizard_state.step2.scan_status.clone();
+                set_pipeline_arm_error(orchestrator, &reason);
             }
             Err(refusal) => tracing::warn!(
                 target = "orchestrator",
@@ -1915,6 +2204,12 @@ pub(crate) fn verify_downloaded_archives_once(
     orchestrator: &mut OrchestratorApp,
     destination: &str,
 ) {
+    if !orchestrator.install_screen_state.pipeline_flags.armed() {
+        return;
+    }
+    if !guard_pipeline_working_folders(orchestrator) {
+        return;
+    }
     if !orchestrator
         .install_screen_state
         .pipeline_flags
@@ -1971,6 +2266,15 @@ pub(crate) fn ingest_downloaded_archives_once(
     orchestrator: &mut crate::ui::orchestrator::orchestrator_app::OrchestratorApp,
     destination: &str,
 ) {
+    if !orchestrator.install_screen_state.pipeline_flags.armed() {
+        return;
+    }
+    let game = crate::registry::model::Game::from_legacy_string(
+        &orchestrator.wizard_state.step1.game_install,
+    );
+    if !guard_pipeline_destination(orchestrator, destination, game) {
+        return;
+    }
     let flags = orchestrator.install_screen_state.pipeline_flags;
     let destination_empty = destination.is_empty();
     let download_running = orchestrator
@@ -2652,6 +2956,740 @@ fn box_frame(palette: ThemePalette) -> egui::Frame {
 
 #[cfg(test)]
 mod tests {
+    struct WorkingGalleryApp {
+        app: OrchestratorApp,
+        owner: crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot,
+        _ambient_lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl std::ops::Deref for WorkingGalleryApp {
+        type Target = OrchestratorApp;
+
+        fn deref(&self) -> &Self::Target {
+            &self.app
+        }
+    }
+
+    impl std::ops::DerefMut for WorkingGalleryApp {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.app
+        }
+    }
+
+    fn working_gallery_app(tag: &str) -> WorkingGalleryApp {
+        let ambient_lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owner =
+            crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot::new(tag);
+        let mut app = owner.app();
+        let root = owner.root.clone();
+        let step1 = &mut app.wizard_state.step1;
+        step1.global_mods_folder = root.join("global").to_string_lossy().into_owned();
+        step1.mods_folder = root.join("effective").to_string_lossy().into_owned();
+        step1.mods_archive_folder = root.join("archives").to_string_lossy().into_owned();
+        step1.mods_backup_folder = root.join("backup").to_string_lossy().into_owned();
+        app.install_screen_state.destination =
+            root.join("destination").to_string_lossy().into_owned();
+        let code = claim_route_share_code("Guarded list");
+        app.install_screen_state.parsed_preview =
+            Some(crate::app::modlist_share::preview_modlist_share_code(&code).unwrap());
+        app.install_screen_state.import_code = code;
+        app.install_screen_state.preview_cached = true;
+        WorkingGalleryApp {
+            app,
+            owner,
+            _ambient_lock: ambient_lock,
+        }
+    }
+
+    fn working_gallery_saved_settings(app: &OrchestratorApp) {
+        app.settings_store
+            .save(&crate::settings::model::AppSettings {
+                step1: app.wizard_state.step1.clone().into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn working_folders_gallery_arm_refuses_clear_and_backup_before_dispatch() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        use crate::ui::install::state_install::DestChoice;
+        for choice in [DestChoice::Clear, DestChoice::Backup] {
+            for conflict in 0..6 {
+                let mut app = working_gallery_app("working-gallery-arm-refused");
+                working_gallery_saved_settings(&app);
+                working_gallery_sentinel(&app, "destination/keep.bin");
+                let proposed_mods = Path::new(&app.install_screen_state.destination).join("mods");
+                match conflict {
+                    0 => {
+                        app.wizard_state.step1.global_mods_folder =
+                            app.wizard_state.step1.mods_archive_folder.clone();
+                    }
+                    1 => {
+                        app.wizard_state.step1.global_mods_folder =
+                            Path::new(&app.wizard_state.step1.mods_archive_folder)
+                                .join("nested")
+                                .to_string_lossy()
+                                .into_owned();
+                    }
+                    2 => {
+                        app.wizard_state.step1.mods_archive_folder =
+                            proposed_mods.to_string_lossy().into_owned();
+                    }
+                    3 => {
+                        app.wizard_state.step1.mods_archive_folder =
+                            proposed_mods.join("archive").to_string_lossy().into_owned();
+                    }
+                    4 => {
+                        app.wizard_state.step1.mods_backup_folder =
+                            proposed_mods.to_string_lossy().into_owned();
+                    }
+                    _ => {
+                        app.wizard_state.step1.mods_backup_folder =
+                            proposed_mods.join("backup").to_string_lossy().into_owned();
+                    }
+                }
+                app.install_screen_state.destination_choice = Some(choice);
+                let inputs = LivePipelineInputs::from(&app);
+                let before = app.owner.snapshot();
+                let generation = app.destination_prep_generation;
+                let mut calls = 0;
+
+                arm_pipeline_once_with(&mut app, &inputs, |_, _| {
+                    calls += 1;
+                    CallerRoot::completed_worker()
+                });
+
+                assert_eq!(calls, 0);
+                assert_eq!(app.destination_prep_generation, generation);
+                assert!(app.install_destination_prep_rx.is_none());
+                assert!(app.install_screen_state.pipeline_arm_error.is_some());
+                assert!(!app.install_screen_state.pipeline_flags.armed());
+                assert_eq!(app.owner.snapshot(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn working_folders_gallery_arm_valid_siblings_reach_injected_prep_dispatch() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        use crate::ui::install::state_install::DestChoice;
+        for choice in [DestChoice::Clear, DestChoice::Backup] {
+            let mut app = working_gallery_app("working-gallery-arm-valid");
+            working_gallery_sentinel(&app, "destination/keep.bin");
+            app.install_screen_state.destination_choice = Some(choice);
+            let inputs = LivePipelineInputs::from(&app);
+            let before = app.owner.snapshot();
+            let mut calls = 0;
+
+            arm_pipeline_once_with(&mut app, &inputs, |path, selected| {
+                assert_eq!(path, PathBuf::from(&inputs.destination));
+                assert_eq!(selected, Some(choice));
+                calls += 1;
+                CallerRoot::completed_worker()
+            });
+
+            assert_eq!(calls, 1);
+            assert!(app.install_screen_state.pipeline_arm_error.is_none());
+            assert!(app.install_destination_prep_rx.is_some());
+            assert_eq!(app.owner.snapshot(), before);
+        }
+    }
+
+    fn working_gallery_conflict(app: &mut OrchestratorApp) {
+        app.wizard_state.step1.mods_archive_folder =
+            app.wizard_state.step1.global_mods_folder.clone();
+    }
+
+    fn working_gallery_armed(app: &mut OrchestratorApp) {
+        app.install_screen_state.pipeline_flags.set_armed(true);
+        app.wizard_state.modlist_auto_build_active = true;
+        app.wizard_state.step2.update_selected_check_running = false;
+    }
+
+    fn working_gallery_sentinel(app: &OrchestratorApp, name: &str) -> PathBuf {
+        let path = app.settings_store.path().parent().unwrap().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, name.as_bytes()).unwrap();
+        path
+    }
+
+    #[test]
+    fn working_folders_gallery_finish_refuses_draft_before_owner_and_import_writes() {
+        let mut app = working_gallery_app("working-gallery-finish-draft");
+        working_gallery_saved_settings(&app);
+        let destination = app.install_screen_state.destination.clone();
+        app.registry
+            .entries
+            .push(entry_at("GUARDOWNER", "Owner", &destination));
+        app.registry_store.save(&app.registry).unwrap();
+        let registry_before = std::fs::read(app.registry_store.path()).unwrap();
+        let owner = crate::registry::store_workspace::modlist_data_dir("GUARDOWNER");
+        std::fs::create_dir_all(&owner).unwrap();
+        let workspace = owner.join("workspace.json");
+        std::fs::write(&workspace, b"owned workspace bytes").unwrap();
+        let config = working_gallery_sentinel(&app, "import-sentinel.toml");
+        let ambient_before = crate::app::mod_downloads::active_modlist_dir();
+        working_gallery_conflict(&mut app);
+        let draft_before = app.wizard_state.step1.mods_archive_folder.clone();
+        let inputs = LivePipelineInputs::from(&app);
+        let before = app.owner.snapshot();
+
+        finish_pipeline_arm_after_destination_prep(&mut app, &inputs);
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(!app.install_screen_state.pipeline_flags.armed());
+        assert_eq!(app.wizard_state.step1.mods_archive_folder, draft_before);
+        assert_eq!(
+            std::fs::read(app.registry_store.path()).unwrap(),
+            registry_before
+        );
+        assert_eq!(std::fs::read(workspace).unwrap(), b"owned workspace bytes");
+        assert_eq!(std::fs::read(config).unwrap(), b"import-sentinel.toml");
+        assert_eq!(
+            crate::app::mod_downloads::active_modlist_dir(),
+            ambient_before
+        );
+        assert!(app.registry.find("GUARDOWNER").is_some());
+        assert!(app.active_install_modlist_id.is_none());
+        assert!(app.pending_replaced_entry.is_none());
+        assert!(!Path::new(&destination).exists());
+        assert_eq!(app.owner.snapshot(), before);
+    }
+
+    #[test]
+    fn working_folders_gallery_finish_refuses_invalid_saved_context_before_derivation() {
+        let mut app = working_gallery_app("working-gallery-finish-saved");
+        let mut saved = crate::settings::model::AppSettings {
+            step1: app.wizard_state.step1.clone().into(),
+            ..Default::default()
+        };
+        saved
+            .step1
+            .mods_backup_folder
+            .clone_from(&saved.step1.mods_archive_folder);
+        std::fs::write(
+            app.settings_store.path(),
+            serde_json::to_vec(&saved).unwrap(),
+        )
+        .unwrap();
+        let saved_before = std::fs::read(app.settings_store.path()).unwrap();
+        let inputs = LivePipelineInputs::from(&app);
+
+        finish_pipeline_arm_after_destination_prep(&mut app, &inputs);
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(!app.install_screen_state.pipeline_flags.armed());
+        assert_eq!(
+            app.registry.entries,
+            [] as [crate::registry::model::ModlistEntry; 0]
+        );
+        assert!(app.active_install_modlist_id.is_none());
+        assert!(!Path::new(&inputs.destination).exists());
+        assert_eq!(
+            std::fs::read(app.settings_store.path()).unwrap(),
+            saved_before
+        );
+    }
+
+    #[test]
+    fn working_folders_gallery_finish_preserves_valid_unsaved_archive() {
+        let mut app = working_gallery_app("working-gallery-finish-valid-draft");
+        working_gallery_saved_settings(&app);
+        let saved_before = std::fs::read(app.settings_store.path()).unwrap();
+        let archive = app
+            .settings_store
+            .path()
+            .parent()
+            .unwrap()
+            .join("draft-archive")
+            .to_string_lossy()
+            .into_owned();
+        app.wizard_state
+            .step1
+            .mods_archive_folder
+            .clone_from(&archive);
+        let inputs = LivePipelineInputs::from(&app);
+
+        finish_pipeline_arm_after_destination_prep(&mut app, &inputs);
+
+        assert_eq!(app.install_screen_state.pipeline_arm_error, None);
+        assert!(app.install_screen_state.pipeline_flags.armed());
+        assert_eq!(app.wizard_state.step1.mods_archive_folder, archive);
+        assert_eq!(
+            std::fs::read(app.settings_store.path()).unwrap(),
+            saved_before
+        );
+        assert!(Path::new(&inputs.destination).join("mods").is_dir());
+    }
+
+    #[test]
+    fn working_folders_gallery_matching_prep_completion_rechecks_edited_paths() {
+        use crate::install_runtime::destination_prep::{
+            DestinationPrepReport, DestinationPrepWorker, SkipReason,
+        };
+        let mut app = working_gallery_app("working-gallery-prep-edited");
+        let inputs = LivePipelineInputs::from(&app);
+        let flow = install_destination_prep_flow(PipelineKind::Install);
+        let token = app.next_destination_prep_token(flow, &inputs.destination, None);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(Ok(DestinationPrepReport::Skipped {
+                reason: SkipReason::Continue,
+            }))
+            .unwrap();
+        let worker =
+            DestinationPrepWorker::from_parts_for_test(receiver, std::thread::spawn(|| {}));
+        app.install_destination_prep_rx = Some(PendingInstallDestinationPrep {
+            token,
+            destination: inputs.destination.clone(),
+            game: inputs.game,
+            workflow: inputs.workflow,
+            code: inputs.code.clone(),
+            worker,
+        });
+        working_gallery_conflict(&mut app);
+
+        arm_pipeline_once(&mut app, &inputs);
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(app.install_destination_prep_rx.is_none());
+        assert!(!app.install_screen_state.pipeline_flags.armed());
+        assert_eq!(
+            app.registry.entries,
+            [] as [crate::registry::model::ModlistEntry; 0]
+        );
+        assert!(!Path::new(&inputs.destination).exists());
+        drop(app);
+    }
+
+    #[test]
+    fn working_folders_gallery_stage_refuses_before_copy_cache_or_skip_worker() {
+        let mut app = working_gallery_app("working-gallery-stage");
+        working_gallery_armed(&mut app);
+        let asset = test_asset("mod", "");
+        let filename = crate::app::app_step2_update_download::archive_file_name(&asset);
+        let stored = archive_store::stored_filename(&filename, "fixture-hash");
+        working_gallery_sentinel(&app, &format!("archives/{stored}"));
+        let cache = working_gallery_sentinel(&app, "archives/.bio-archive-hashcache.json");
+        let index = working_gallery_sentinel(&app, "archives/.bio-archive-index.json");
+        std::fs::write(
+            &index,
+            serde_json::to_vec(
+                &serde_json::json!({"archives": {(filename.clone()): ["fixture-hash"]}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let lock = working_gallery_sentinel(&app, "destination/.bio-install-lock.json");
+        std::fs::write(
+            lock,
+            serde_json::to_vec(
+                &serde_json::json!({"resolved": {(filename.clone()): "fixture-hash"}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        app.wizard_state.step2.update_selected_update_assets = vec![asset];
+        app.wizard_state.step1.global_mods_folder =
+            app.wizard_state.step1.mods_archive_folder.clone();
+        let inputs = LivePipelineInputs::from(&app);
+        let before = app.owner.snapshot();
+
+        stage_and_kick_archive_skip_once(&mut app, &inputs);
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(!app.install_screen_state.pipeline_flags.archives_staged());
+        assert!(app.archive_skip_rx.is_none());
+        assert_eq!(
+            std::fs::read(cache).unwrap(),
+            b"archives/.bio-archive-hashcache.json"
+        );
+        assert_eq!(app.owner.snapshot(), before);
+        assert!(
+            !Path::new(&app.wizard_state.step1.mods_archive_folder)
+                .join(filename)
+                .exists()
+        );
+        drop(app);
+    }
+
+    #[test]
+    fn working_folders_gallery_explicit_resolve_refuses_before_worker_and_flag() {
+        let mut app = working_gallery_app("working-gallery-explicit");
+        working_gallery_armed(&mut app);
+        working_gallery_conflict(&mut app);
+
+        kick_explicit_resolve_once(&mut app);
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(
+            !app.install_screen_state
+                .pipeline_flags
+                .explicit_resolve_started()
+        );
+        assert!(app.step2_update_check_rx.is_none());
+        drop(app);
+    }
+
+    #[test]
+    fn working_folders_gallery_manual_hold_refuses_before_watcher_and_rows() {
+        let mut app = working_gallery_app("working-gallery-manual-hold");
+        working_gallery_armed(&mut app);
+        app.install_screen_state
+            .pipeline_flags
+            .set_explicit_resolve_started(true);
+        app.wizard_state.step2.update_selected_manual_downloads = vec![manual_request("mod")];
+        working_gallery_conflict(&mut app);
+        let inputs = LivePipelineInputs::from(&app);
+
+        enter_manual_hold_once(&mut app, &inputs);
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(app.manual_download_rx.is_none());
+        assert_eq!(
+            app.install_screen_state.manual_downloads.rows,
+            [] as [ManualDownloadRow; 0]
+        );
+        assert_eq!(app.install_screen_state.manual_downloads.watched_folder, "");
+        drop(app);
+    }
+
+    fn working_gallery_manual_row(app: &mut OrchestratorApp) {
+        let request = manual_request("mod");
+        app.install_screen_state.manual_downloads.rows = vec![manual_row_from_request(&request)];
+        app.wizard_state.step2.update_selected_manual_downloads = vec![request];
+    }
+
+    #[test]
+    fn working_folders_gallery_manual_apply_refuses_move_and_copy_after_path_edit() {
+        for handled in [false, true] {
+            let mut app = working_gallery_app("working-gallery-manual-apply");
+            working_gallery_manual_row(&mut app);
+            working_gallery_armed(&mut app);
+            let selected = working_gallery_sentinel(&app, "picked.zip");
+            if handled {
+                app.install_screen_state
+                    .manual_downloads
+                    .handled
+                    .push(selected.clone());
+            }
+            working_gallery_conflict(&mut app);
+            let archive = PathBuf::from(&app.wizard_state.step1.mods_archive_folder);
+
+            assert!(!apply_manual_match(
+                &mut app,
+                0,
+                &selected,
+                &archive,
+                ProbeMatch::Tp2 {
+                    store_name: "mod__manual__v1.zip".to_string()
+                },
+                &[]
+            ));
+
+            assert_eq!(std::fs::read(selected).unwrap(), b"picked.zip");
+            assert!(!archive.join("mod__manual__v1.zip").exists());
+            assert!(
+                app.install_screen_state
+                    .manual_downloads
+                    .last_refusal
+                    .is_some()
+            );
+            assert_eq!(
+                app.wizard_state.step2.update_selected_downloaded_sources,
+                [] as [String; 0]
+            );
+            assert_eq!(
+                app.wizard_state.step2.update_selected_update_assets,
+                [] as [Step2UpdateAsset; 0]
+            );
+            drop(app);
+        }
+    }
+
+    #[test]
+    fn working_folders_gallery_queued_manual_candidate_refuses_after_path_edit() {
+        let mut app = working_gallery_app("working-gallery-manual-queued");
+        working_gallery_manual_row(&mut app);
+        working_gallery_armed(&mut app);
+        let selected = working_gallery_sentinel(&app, "picked.zip");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(WatchEvent::Candidate(ArchiveProbe {
+                path: selected.clone(),
+                file_name: "picked.zip".to_string(),
+                size: 10,
+                hash: None,
+                tp2_names: vec!["setup-mod.tp2".to_string()],
+                format: crate::install_runtime::manual_archive_probe::ProbeFormat::Zip,
+            }))
+            .unwrap();
+        app.manual_download_rx = Some(receiver);
+        working_gallery_conflict(&mut app);
+
+        drain_manual_download_events(&mut app);
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(app.manual_download_rx.is_none());
+        assert_eq!(std::fs::read(selected).unwrap(), b"picked.zip");
+        assert_eq!(
+            app.wizard_state.step2.update_selected_downloaded_sources,
+            [] as [String; 0]
+        );
+        assert_eq!(
+            app.install_screen_state.manual_downloads.handled,
+            [] as [PathBuf; 0]
+        );
+        drop(app);
+    }
+
+    #[test]
+    fn working_folders_gallery_picker_refuses_before_chooser_dispatch() {
+        let mut app = working_gallery_app("working-gallery-picker");
+        working_gallery_manual_row(&mut app);
+        working_gallery_armed(&mut app);
+        let selected = working_gallery_sentinel(&app, "picked.zip");
+        working_gallery_conflict(&mut app);
+        let before = app.owner.snapshot();
+        let mut calls = 0;
+
+        pick_manual_file_with(&mut app, 0, || {
+            calls += 1;
+            Some(selected)
+        });
+
+        assert_eq!(calls, 0);
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(
+            app.install_screen_state
+                .manual_downloads
+                .last_refusal
+                .is_some()
+        );
+        assert_eq!(app.owner.snapshot(), before);
+    }
+
+    #[test]
+    fn working_folders_gallery_picker_valid_siblings_accept_injected_selection() {
+        use std::io::Write;
+        let mut app = working_gallery_app("working-gallery-picker-valid");
+        working_gallery_manual_row(&mut app);
+        working_gallery_armed(&mut app);
+        let selected = app.owner.root.join("picked.zip");
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&selected).unwrap());
+        archive
+            .start_file(
+                "mod/setup-mod.tp2",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        archive
+            .write_all(b"BACKUP ~mod/backup~ AUTHOR ~fixture~")
+            .unwrap();
+        archive.finish().unwrap();
+        let original = std::fs::read(&selected).unwrap();
+        let mut calls = 0;
+
+        pick_manual_file_with(&mut app, 0, || {
+            calls += 1;
+            Some(selected.clone())
+        });
+
+        assert_eq!(calls, 1);
+        assert!(app.install_screen_state.pipeline_arm_error.is_none());
+        assert_eq!(
+            app.install_screen_state.manual_downloads.rows[0].status,
+            ManualRowStatus::Found
+        );
+        assert_eq!(
+            app.wizard_state.step2.update_selected_update_assets.len(),
+            1
+        );
+        let stored = &app.install_screen_state.manual_downloads.handled[0];
+        assert_eq!(std::fs::read(stored).unwrap(), original);
+        assert!(!selected.exists());
+        drop(app);
+    }
+
+    #[test]
+    fn working_folders_gallery_manual_apply_rechecks_actual_placement_root() {
+        let mut app = working_gallery_app("working-gallery-manual-placement");
+        working_gallery_manual_row(&mut app);
+        working_gallery_armed(&mut app);
+        let selected = working_gallery_sentinel(&app, "picked.zip");
+        let supplied_archive = PathBuf::from(&app.wizard_state.step1.global_mods_folder);
+        let before = app.owner.snapshot();
+
+        assert!(!apply_manual_match(
+            &mut app,
+            0,
+            &selected,
+            &supplied_archive,
+            ProbeMatch::Tp2 {
+                store_name: "mod__manual__v1.zip".to_string()
+            },
+            &[]
+        ));
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert_eq!(app.owner.snapshot(), before);
+        assert_eq!(
+            app.wizard_state.step2.update_selected_downloaded_sources,
+            [] as [String; 0]
+        );
+        drop(app);
+    }
+
+    fn working_gallery_downloaded(app: &mut OrchestratorApp) -> PathBuf {
+        working_gallery_armed(app);
+        app.install_screen_state
+            .pipeline_flags
+            .set_download_phase_started(true);
+        let asset = test_asset("mod", "");
+        let filename = crate::app::app_step2_update_download::archive_file_name(&asset);
+        let archive = Path::new(&app.wizard_state.step1.mods_archive_folder).join(&filename);
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, b"wrong hash").unwrap();
+        app.wizard_state.step2.update_selected_downloaded_sources =
+            vec![format!("mod -> {}", archive.display())];
+        app.wizard_state.step2.update_selected_update_assets = vec![asset.clone()];
+        app.install_screen_state.pre_skip_assets = vec![asset];
+        app.install_screen_state.expected_archive_meta =
+            vec![crate::registry::share_export::ArchiveMeta {
+                name: filename,
+                size: 10,
+                hash: "0000000000000000000000000000000000000000000000000000000000000000"
+                    .to_string(),
+            }];
+        archive
+    }
+
+    #[test]
+    fn working_folders_gallery_verify_refuses_before_mismatch_deletion() {
+        let mut app = working_gallery_app("working-gallery-verify");
+        let archive = working_gallery_downloaded(&mut app);
+        app.wizard_state.step1.mods_backup_folder =
+            app.wizard_state.step1.mods_archive_folder.clone();
+        let destination = app.install_screen_state.destination.clone();
+
+        verify_downloaded_archives_once(&mut app, &destination);
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(!app.install_screen_state.pipeline_flags.archives_verified());
+        assert_eq!(std::fs::read(archive).unwrap(), b"wrong hash");
+        assert_eq!(
+            app.wizard_state.step2.update_selected_failed_sources,
+            [] as [String; 0]
+        );
+        drop(app);
+    }
+
+    #[test]
+    fn working_folders_gallery_ingest_refuses_before_index_lock_and_archive_writes() {
+        let mut app = working_gallery_app("working-gallery-ingest");
+        let archive = working_gallery_downloaded(&mut app);
+        let index = working_gallery_sentinel(&app, "archives/.bio-archive-index.json");
+        let cache = working_gallery_sentinel(&app, "archives/.bio-archive-hashcache.json");
+        app.wizard_state.step1.mods_backup_folder =
+            app.wizard_state.step1.mods_archive_folder.clone();
+        let destination = app.install_screen_state.destination.clone();
+
+        ingest_downloaded_archives_once(&mut app, &destination);
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(!app.install_screen_state.pipeline_flags.archives_ingested());
+        assert_eq!(std::fs::read(archive).unwrap(), b"wrong hash");
+        assert_eq!(
+            std::fs::read(index).unwrap(),
+            b"archives/.bio-archive-index.json"
+        );
+        assert_eq!(
+            std::fs::read(cache).unwrap(),
+            b"archives/.bio-archive-hashcache.json"
+        );
+        assert!(!Path::new(&destination).exists());
+        drop(app);
+    }
+
+    #[test]
+    fn working_folders_gallery_downloader_refusal_stops_same_frame_followups() {
+        let mut app = working_gallery_app("working-gallery-downloader");
+        working_gallery_armed(&mut app);
+        app.install_screen_state
+            .pipeline_flags
+            .set_archive_skip_completed(true);
+        app.wizard_state.step2.update_selected_update_assets = vec![test_asset("mod", "")];
+        working_gallery_conflict(&mut app);
+        let destination = app.install_screen_state.destination.clone();
+        let current_step = app.wizard_state.current_step;
+
+        kick_streaming_downloader_once(&mut app);
+        verify_downloaded_archives_once(&mut app, &destination);
+        ingest_downloaded_archives_once(&mut app, &destination);
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(
+            !app.install_screen_state
+                .pipeline_flags
+                .download_phase_started()
+        );
+        assert!(!app.install_screen_state.pipeline_flags.archives_verified());
+        assert!(!app.install_screen_state.pipeline_flags.archives_ingested());
+        assert!(app.step2_update_download_rx.is_none());
+        assert!(app.step2_update_extract_rx.is_none());
+        assert!(!app.wizard_state.modlist_auto_build_waiting_for_install);
+        assert_eq!(
+            app.wizard_state.step2.update_selected_downloaded_sources,
+            [] as [String; 0]
+        );
+        assert_eq!(app.wizard_state.current_step, current_step);
+        assert!(!app.wizard_state.step5.start_install_requested);
+        drop(app);
+    }
+
+    #[test]
+    fn working_folders_gallery_resumed_render_refuses_old_completion_flags() {
+        let mut app = working_gallery_app("working-gallery-resumed-render");
+        working_gallery_armed(&mut app);
+        app.install_screen_state
+            .pipeline_flags
+            .set_explicit_resolve_started(true);
+        app.install_screen_state
+            .pipeline_flags
+            .set_archive_skip_completed(true);
+        app.install_screen_state
+            .pipeline_flags
+            .set_download_phase_started(true);
+        app.install_screen_state
+            .pipeline_flags
+            .set_archives_verified(true);
+        app.install_screen_state
+            .pipeline_flags
+            .set_archives_ingested(true);
+        app.install_screen_state.manual_downloads.continue_without = true;
+        working_gallery_conflict(&mut app);
+        let step = app.wizard_state.current_step;
+        let before = app.owner.snapshot();
+        let context = egui::Context::default();
+        crate::ui::shared::redesign_fonts::install_redesign_fonts(&context);
+        let mut outcome = DownloadingOutcome::Advance;
+
+        let _output = context.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                outcome = render_live(ui, &mut app, DownloadScreenCopy::INSTALL);
+            });
+        });
+
+        assert_eq!(outcome, DownloadingOutcome::Stay);
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert_eq!(app.wizard_state.current_step, step);
+        assert!(!app.wizard_state.step5.start_install_requested);
+        assert!(app.step2_update_extract_rx.is_none());
+        assert_eq!(app.owner.snapshot(), before);
+    }
 
     struct AmbientGuard(Option<std::path::PathBuf>);
 
@@ -3909,24 +4947,23 @@ mod tests {
         let _ambient_lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ambient_guard = AmbientGuard::acquire();
-        let dest = ClaimRouteDestGuard::new("noprev-refused");
-        let dest_s = dest.as_string();
-        let mut app =
-            crate::ui::orchestrator::orchestrator_app::OrchestratorApp::new_isolated_for_test(
+        let root =
+            crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot::new(
                 "claim-noprev-refused",
             );
+        let dest_s = root.root.join("destination").to_string_lossy().into_owned();
+        let mut app = root.app();
         assert_eq!(app.wizard_state.step1.bgee_game_folder.len(), 0);
         assert_eq!(app.wizard_state.step1.bg2ee_game_folder.len(), 0);
         assert_eq!(app.wizard_state.step1.eet_pre_dir.len(), 0);
         assert_eq!(app.wizard_state.step1.eet_new_dir.len(), 0);
-        assert_eq!(app.wizard_state.step1.mods_folder.len(), 0);
 
         app.registry
             .entries
             .push(entry_at("OLD", "OLD name", &dest_s));
         app.install_screen_state.destination = dest_s.clone();
         app.install_screen_state.parsed_preview = None;
+        app.install_screen_state.import_code = claim_route_share_code("No preview");
         app.install_screen_state.destination_choice =
             Some(crate::ui::install::state_install::DestChoice::Clear);
         app.install_screen_state.pipeline_kind = PipelineKind::Install;
@@ -4750,17 +5787,21 @@ mod tests {
 
     #[test]
     fn ingest_waits_for_manual_hold() {
-        let root = ManualDlTempRoot::new("ingest-waits");
-        let destination = root.path.join("dest").to_string_lossy().into_owned();
-        let mut app =
-            crate::ui::orchestrator::orchestrator_app::OrchestratorApp::new_isolated_for_test(
-                "manualdl-ingest-waits",
-            );
+        let mut app = working_gallery_app("manualdl-ingest-waits");
+        working_gallery_armed(&mut app);
+        let destination = app.install_screen_state.destination.clone();
+        let asset = test_asset("Ascension", "");
+        let archive = Path::new(&app.wizard_state.step1.mods_archive_folder).join(
+            crate::app::app_step2_update_download::archive_file_name(&asset),
+        );
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, b"owned archive").unwrap();
+        app.wizard_state.step2.update_selected_update_assets = vec![asset];
         app.install_screen_state
             .pipeline_flags
             .set_download_phase_started(true);
         app.wizard_state.step2.update_selected_downloaded_sources =
-            vec!["Ascension -> C:/archives/Ascension.zip".to_string()];
+            vec![format!("Ascension -> {}", archive.display())];
         app.install_screen_state.manual_downloads.rows = vec![ManualDownloadRow {
             tp_file: String::new(),
             label: "Ascension".to_string(),
@@ -4781,6 +5822,7 @@ mod tests {
             app.install_screen_state.pipeline_flags.archives_ingested(),
             "ingest proceeds once every manual row is found"
         );
+        drop(app);
     }
 
     #[test]

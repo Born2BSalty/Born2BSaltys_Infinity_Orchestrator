@@ -59,10 +59,20 @@ pub fn render_live(ui: &mut egui::Ui, orchestrator: &mut OrchestratorApp) -> For
 
     if fork_empty_asset_finish(orchestrator) {
         finish_fork_download(orchestrator);
-        return ForkDownloadOutcome::Import;
+        if orchestrator
+            .install_screen_state
+            .pipeline_arm_error
+            .is_none()
+        {
+            return ForkDownloadOutcome::Import;
+        }
     }
 
     if orchestrator.install_screen_state.pipeline_flags.armed()
+        && orchestrator
+            .install_screen_state
+            .pipeline_arm_error
+            .is_none()
         && orchestrator
             .install_screen_state
             .pipeline_flags
@@ -112,6 +122,11 @@ pub fn render_live(ui: &mut egui::Ui, orchestrator: &mut OrchestratorApp) -> For
 
 fn fork_pipeline_tick(orchestrator: &mut OrchestratorApp, inputs: &LivePipelineInputs) {
     stage_downloading::arm_pipeline_once(orchestrator, inputs);
+    if !orchestrator.install_screen_state.pipeline_flags.armed()
+        || !stage_downloading::guard_pipeline_working_folders(orchestrator)
+    {
+        return;
+    }
     kick_explicit_resolve_once(orchestrator);
     enter_manual_hold_once(orchestrator, inputs);
     stage_and_kick_archive_skip_once(orchestrator, inputs);
@@ -121,6 +136,9 @@ fn fork_pipeline_tick(orchestrator: &mut OrchestratorApp, inputs: &LivePipelineI
 }
 
 fn fork_empty_asset_finish(orchestrator: &OrchestratorApp) -> bool {
+    if stage_downloading::validate_pipeline_working_folders(orchestrator).is_err() {
+        return false;
+    }
     let manual = &orchestrator.install_screen_state.manual_downloads;
     let flags = orchestrator.install_screen_state.pipeline_flags;
     let step2 = &orchestrator.wizard_state.step2;
@@ -143,6 +161,9 @@ fn fork_empty_asset_finish(orchestrator: &OrchestratorApp) -> bool {
 }
 
 fn finish_fork_download(orchestrator: &mut OrchestratorApp) {
+    if !stage_downloading::guard_pipeline_working_folders(orchestrator) {
+        return;
+    }
     orchestrator.wizard_state.modlist_auto_build_active = false;
     orchestrator
         .wizard_state
@@ -166,6 +187,9 @@ fn finish_fork_download(orchestrator: &mut OrchestratorApp) {
 }
 
 pub(super) fn fork_extract_complete(orchestrator: &OrchestratorApp) -> bool {
+    if stage_downloading::validate_pipeline_working_folders(orchestrator).is_err() {
+        return false;
+    }
     let flags = orchestrator.install_screen_state.pipeline_flags;
     let step2 = &orchestrator.wizard_state.step2;
     let archives_observed = step2.update_selected_extracted_sources.len()
@@ -226,6 +250,9 @@ pub(super) fn fork_extract_complete(orchestrator: &OrchestratorApp) -> bool {
 }
 
 fn persist_fork_resume_workspace_state(orchestrator: &mut OrchestratorApp) {
+    if !stage_downloading::guard_pipeline_working_folders(orchestrator) {
+        return;
+    }
     let Some(id) = orchestrator.active_install_modlist_id.clone() else {
         return;
     };
@@ -279,6 +306,75 @@ fn persist_fork_resume_workspace_state(orchestrator: &mut OrchestratorApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn working_folders_fork_resume_rejects_old_completion_flags_and_persistence() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("fork-resume-refused");
+        let mut app = root.app();
+        app.install_screen_state.destination =
+            root.root.join("destination").to_string_lossy().into_owned();
+        app.install_screen_state.pipeline_kind =
+            crate::ui::install::state_install::PipelineKind::Fork;
+        let flags = &mut app.install_screen_state.pipeline_flags;
+        flags.set_armed(true);
+        flags.set_explicit_resolve_started(true);
+        flags.set_archive_skip_completed(true);
+        flags.set_download_phase_started(true);
+        flags.set_archives_verified(true);
+        flags.set_archives_ingested(true);
+        app.wizard_state.modlist_auto_build_active = true;
+        app.wizard_state.modlist_auto_build_waiting_for_install = true;
+        app.wizard_state.step2.pending_saved_log_download = true;
+        app.active_install_modlist_id = Some("RESUMEFORK01".to_string());
+        let store = WorkspaceStore::new_for_id("RESUMEFORK01");
+        store
+            .save(&crate::registry::workspace_model::ModlistWorkspaceState::default())
+            .unwrap();
+        let before = root.snapshot();
+        let step = app.wizard_state.current_step;
+        app.wizard_state.step1.mods_backup_folder =
+            app.wizard_state.step1.mods_archive_folder.clone();
+        let inputs = fork_inputs(app.install_screen_state.destination.clone());
+
+        assert!(!fork_extract_complete(&app));
+        fork_pipeline_tick(&mut app, &inputs);
+        finish_fork_download(&mut app);
+        persist_fork_resume_workspace_state(&mut app);
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(app.wizard_state.step2.pending_saved_log_download);
+        assert_eq!(app.wizard_state.current_step, step);
+        assert!(!fork_extract_complete(&app));
+        assert!(app.step2_update_extract_rx.is_none());
+        assert!(app.archive_skip_rx.is_none());
+        assert_eq!(root.snapshot(), before);
+    }
+
+    #[test]
+    fn working_folders_fork_resume_direct_finish_refuses_without_tick() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("fork-finish-refused");
+        let mut app = root.app();
+        app.active_install_modlist_id = Some("RESUMEFORK02".to_string());
+        app.wizard_state.step2.pending_saved_log_download = true;
+        app.wizard_state.step1.mods_backup_folder =
+            app.wizard_state.step1.mods_archive_folder.clone();
+        let before = root.snapshot();
+
+        finish_fork_download(&mut app);
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(app.wizard_state.step2.pending_saved_log_download);
+        assert!(app.workspace_state.is_empty());
+        assert_eq!(root.snapshot(), before);
+    }
 
     #[test]
     fn fork_copy_is_spec_5_3_verbatim() {

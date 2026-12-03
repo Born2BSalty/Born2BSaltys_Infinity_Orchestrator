@@ -24,6 +24,178 @@ pub enum InstallButtonVariant {
     Reinstall,
 }
 
+#[cfg(test)]
+pub mod working_folder_test_support {
+    use std::path::{Path, PathBuf};
+
+    pub(crate) struct CallerRoot {
+        pub(crate) root: PathBuf,
+        ambient: Option<PathBuf>,
+        owned: bool,
+        previous_config: Option<PathBuf>,
+    }
+
+    impl CallerRoot {
+        pub(crate) fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let mut fixture = Self {
+                root: std::env::temp_dir().join(format!(
+                    "bio_working_caller_{tag}_{}_{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                )),
+                ambient: crate::app::mod_downloads::active_modlist_dir(),
+                owned: false,
+                previous_config: crate::platform_defaults::app_config_dir(),
+            };
+            assert!(!fixture.root.exists());
+            std::fs::create_dir(&fixture.root).expect("caller root");
+            fixture.owned = true;
+            crate::platform_defaults::set_config_dir_override(Some(fixture.root.join("config")));
+            crate::app::mod_downloads::set_active_modlist_dir(None);
+            fixture
+        }
+
+        pub(crate) fn step1(&self) -> crate::app::state::Step1State {
+            crate::app::state::Step1State {
+                global_mods_folder: self.root.join("Global").to_string_lossy().into_owned(),
+                mods_archive_folder: self.root.join("Archive").to_string_lossy().into_owned(),
+                mods_backup_folder: self.root.join("Backup").to_string_lossy().into_owned(),
+                mods_folder: self.root.join("mods").to_string_lossy().into_owned(),
+                ..Default::default()
+            }
+        }
+
+        pub(crate) fn app(&self) -> crate::ui::orchestrator::OrchestratorApp {
+            let mut app = crate::ui::orchestrator::OrchestratorApp::new(false);
+            app.wizard_state.step1 = self.step1();
+            app.registry = crate::registry::model::ModlistRegistry::default();
+            app.registry_store = crate::registry::store::RegistryStore::new_with_path(
+                self.root.join("registry.json"),
+            );
+            app.settings_store = crate::settings::store::SettingsStore::new_with_path(
+                self.root.join("settings.json"),
+            );
+            app.bio_settings_last_saved.step1 = app.wizard_state.step1.clone().into();
+            app
+        }
+
+        pub(crate) fn save_raw_settings(app: &crate::ui::orchestrator::OrchestratorApp) {
+            let settings = crate::settings::model::AppSettings {
+                step1: app.wizard_state.step1.clone().into(),
+                ..Default::default()
+            };
+            std::fs::write(
+                app.settings_store.path(),
+                serde_json::to_vec(&settings).expect("settings"),
+            )
+            .expect("raw persisted fixture");
+        }
+
+        pub(crate) fn snapshot(&self) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+            fn walk(root: &Path, path: &Path, entries: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+                for entry in std::fs::read_dir(path).expect("fixture inventory") {
+                    let entry = entry.expect("fixture entry");
+                    let path = entry.path();
+                    let relative = path.strip_prefix(root).expect("owned entry").to_path_buf();
+                    if path.is_dir() {
+                        entries.push((relative, None));
+                        walk(root, &path, entries);
+                    } else {
+                        entries.push((relative, Some(std::fs::read(path).expect("fixture bytes"))));
+                    }
+                }
+            }
+            let mut entries = Vec::new();
+            walk(&self.root, &self.root, &mut entries);
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            entries
+        }
+
+        pub(crate) fn completed_worker() -> super::super::destination_prep::DestinationPrepWorker {
+            use super::super::destination_prep::{
+                DestinationPrepReport, DestinationPrepWorker, SkipReason,
+            };
+            let (sender, receiver) = std::sync::mpsc::channel();
+            sender
+                .send(Ok(DestinationPrepReport::Skipped {
+                    reason: SkipReason::Continue,
+                }))
+                .expect("completed fixture response");
+            DestinationPrepWorker::from_parts_for_test(receiver, std::thread::spawn(|| {}))
+        }
+    }
+
+    impl Drop for CallerRoot {
+        fn drop(&mut self) {
+            let config = self.root.join("config");
+            if crate::platform_defaults::app_config_dir().as_ref() == Some(&config) {
+                crate::platform_defaults::clear_config_dir_override_if(&config);
+                if crate::platform_defaults::app_config_dir() != self.previous_config {
+                    crate::platform_defaults::set_config_dir_override(self.previous_config.take());
+                }
+            }
+            crate::app::mod_downloads::set_active_modlist_dir(self.ambient.take());
+            if self.owned {
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+    }
+
+    #[test]
+    fn working_folders_caller_fixture_cleans_success_error_and_unwind() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous_config = crate::platform_defaults::app_config_dir();
+        let previous_ambient = crate::app::mod_downloads::active_modlist_dir();
+        let normal = {
+            let fixture = CallerRoot::new("normal");
+            let mut app = fixture.app();
+            CallerRoot::save_raw_settings(&app);
+            app.wizard_state.step5.last_status_text = "fixture".to_string();
+            let path = fixture.root.clone();
+            drop(app);
+            path
+        };
+        assert!(!normal.exists());
+        assert_eq!(crate::platform_defaults::app_config_dir(), previous_config);
+        assert_eq!(
+            crate::app::mod_downloads::active_modlist_dir(),
+            previous_ambient
+        );
+        let mut failed_path = None;
+        let result = (|| -> std::io::Result<()> {
+            let fixture = CallerRoot::new("error");
+            failed_path = Some(fixture.root.clone());
+            std::fs::write(fixture.root.join("blocked"), b"owned")?;
+            std::fs::create_dir(fixture.root.join("blocked/child"))
+        })();
+        assert!(result.is_err());
+        assert!(!failed_path.expect("failed path").exists());
+        assert_eq!(crate::platform_defaults::app_config_dir(), previous_config);
+        assert_eq!(
+            crate::app::mod_downloads::active_modlist_dir(),
+            previous_ambient
+        );
+        let mut unwind_path = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let fixture = CallerRoot::new("unwind");
+            let _app = fixture.app();
+            unwind_path = Some(fixture.root.clone());
+            panic!("controlled owned caller unwind");
+        }));
+        assert!(result.is_err());
+        assert!(!unwind_path.expect("unwind path").exists());
+        assert_eq!(crate::platform_defaults::app_config_dir(), previous_config);
+        assert_eq!(
+            crate::app::mod_downloads::active_modlist_dir(),
+            previous_ambient
+        );
+    }
+}
+
 impl InstallButtonVariant {
     #[must_use]
     pub const fn from_step5(state: &WizardState, reinstall: bool) -> Self {
@@ -146,6 +318,109 @@ fn global_mods_folder_override(ctx: &InstallStartCtx<'_>) -> Option<String> {
     (!folder.is_empty()).then(|| folder.to_string())
 }
 
+pub(crate) fn validate_proposed_destination_working_folders(
+    step1: &crate::app::state::Step1State,
+    destination: &str,
+    game: crate::registry::model::Game,
+) -> Result<(), String> {
+    let derived = crate::install_runtime::per_install_dirs::resolve(destination, game);
+    crate::app::state_validation::validate_proposed_working_folders(step1, &derived.mods_folder)
+}
+
+pub(crate) fn validate_start_working_folders(
+    modlist_id: &str,
+    wizard_state: &WizardState,
+    registry: &ModlistRegistry,
+    ctx: &InstallStartCtx<'_>,
+) -> Result<(), String> {
+    crate::settings::working_folders::validate(
+        &ctx.settings.global_mods_folder,
+        &ctx.settings.mods_archive_folder,
+        &ctx.settings.mods_backup_folder,
+    )?;
+    let entry = registry
+        .find(modlist_id)
+        .ok_or_else(|| format!("modlist {modlist_id} not in registry at install start"))?;
+    validate_proposed_destination_working_folders(
+        &wizard_state.step1,
+        &entry.destination_folder,
+        entry.game,
+    )?;
+    if let Some(mods) = global_mods_folder_override(ctx) {
+        crate::app::state_validation::validate_proposed_working_folders(
+            &wizard_state.step1,
+            std::path::Path::new(&mods),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod working_folder_source_caller_tests {
+    use super::working_folder_test_support::CallerRoot;
+    use super::*;
+    use crate::registry::model::{Game, ModlistEntry};
+
+    #[test]
+    fn working_folders_start_hook_checks_selected_global_and_created_mods_before_effects() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for conflict in 0..2 {
+            let root = CallerRoot::new("selected-source");
+            let mut state = WizardState {
+                step1: root.step1(),
+                ..Default::default()
+            };
+            let settings: Step1Settings = root.step1().into();
+            state.step1.global_mods_folder =
+                root.root.join("DraftGlobal").to_string_lossy().into_owned();
+            if conflict == 0 {
+                state.step1.mods_archive_folder = root
+                    .root
+                    .join("Global/nested")
+                    .to_string_lossy()
+                    .into_owned();
+            } else {
+                state.step1.mods_backup_folder =
+                    root.root.join("mods/nested").to_string_lossy().into_owned();
+            }
+            let mut registry = ModlistRegistry::default();
+            registry.entries.push(ModlistEntry {
+                id: "WFSOURCE0001".to_string(),
+                game: Game::BGEE,
+                destination_folder: root.root.to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+            let store = RegistryStore::new_with_path(root.root.join("registry.json"));
+            let files = root.snapshot();
+            let before = serde_json::to_value(&registry).expect("registry");
+            let state_before = state.step1.clone();
+            let result = on_install_start(
+                "WFSOURCE0001",
+                InstallButtonVariant::Install,
+                InstallWorkflow::FreshCreate,
+                &mut state,
+                &mut registry,
+                &store,
+                &InstallStartCtx {
+                    settings: &settings,
+                    mods_source: ModsSource::GlobalModsFolder,
+                },
+            );
+            assert!(
+                result
+                    .expect_err("selected or created Mods conflict")
+                    .contains("must be separate")
+            );
+            assert_eq!(state.step1, state_before);
+            assert_eq!(serde_json::to_value(&registry).expect("registry"), before);
+            assert!(crate::app::mod_downloads::active_modlist_dir().is_none());
+            assert_eq!(root.snapshot(), files);
+        }
+    }
+}
+
 pub fn on_install_start(
     modlist_id: &str,
     variant: InstallButtonVariant,
@@ -155,6 +430,7 @@ pub fn on_install_start(
     store: &RegistryStore,
     ctx: &InstallStartCtx<'_>,
 ) -> Result<(), String> {
+    validate_start_working_folders(modlist_id, wizard_state, registry, ctx)?;
     flag_policies::apply_flags(&mut wizard_state.step1, workflow, ctx.settings);
 
     write_install_start_artifacts(modlist_id, wizard_state, registry, store)?;
@@ -674,5 +950,136 @@ mod tests {
                 .expect("the file is written into the created destination"),
             stored
         );
+    }
+    struct WorkingHookRoot(std::path::PathBuf);
+
+    impl WorkingHookRoot {
+        fn new() -> Self {
+            let root = Self(std::env::temp_dir().join(format!(
+                "bio_working_start_hook_{}_{}",
+                std::process::id(),
+                TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            )));
+            crate::platform_defaults::set_config_dir_override(Some(root.0.join("config")));
+            root
+        }
+
+        fn settings(&self) -> Step1Settings {
+            Step1Settings {
+                global_mods_folder: self.0.join("Global").to_string_lossy().into_owned(),
+                mods_archive_folder: self.0.join("Archive").to_string_lossy().into_owned(),
+                mods_backup_folder: self.0.join("Backup").to_string_lossy().into_owned(),
+                ..Step1Settings::default()
+            }
+        }
+
+        fn state(&self) -> WizardState {
+            let settings = self.settings();
+            let mut state = WizardState::default();
+            state.step1.global_mods_folder = settings.global_mods_folder;
+            state.step1.mods_archive_folder = settings.mods_archive_folder;
+            state.step1.mods_backup_folder = settings.mods_backup_folder;
+            state.step1.mods_folder = self
+                .0
+                .join("stale-workspace")
+                .to_string_lossy()
+                .into_owned();
+            state
+        }
+    }
+
+    impl Drop for WorkingHookRoot {
+        fn drop(&mut self) {
+            crate::platform_defaults::clear_config_dir_override_if(&self.0.join("config"));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn working_folders_start_hook_rejects_context_draft_and_prospective_overlap_before_artifacts() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ambient = AmbientGuard::acquire();
+        let root = WorkingHookRoot::new();
+        for scenario in 0..3 {
+            let mut settings = root.settings();
+            let mut state = root.state();
+            let mut registry = ModlistRegistry::default();
+            let destination = root.0.join("Installation");
+            registry.entries.push(ModlistEntry {
+                id: "WORKING00001".to_string(),
+                game: Game::BGEE,
+                destination_folder: destination.to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+            match scenario {
+                0 => settings
+                    .mods_archive_folder
+                    .clone_from(&settings.global_mods_folder),
+                1 => state
+                    .step1
+                    .global_mods_folder
+                    .clone_from(&state.step1.mods_backup_folder),
+                _ => {
+                    state.step1.mods_archive_folder = destination
+                        .join("mods/inside")
+                        .to_string_lossy()
+                        .into_owned();
+                }
+            }
+            let before_state = state.step1.clone();
+            let before_registry = serde_json::to_value(&registry).unwrap();
+            let before_ambient = crate::app::mod_downloads::active_modlist_dir();
+            let store = RegistryStore::new_with_path(root.0.join("registry.json"));
+            let ctx = InstallStartCtx {
+                settings: &settings,
+                mods_source: ModsSource::InstallationFolder,
+            };
+            let error = on_install_start(
+                "WORKING00001",
+                InstallButtonVariant::Install,
+                InstallWorkflow::FreshCreate,
+                &mut state,
+                &mut registry,
+                &store,
+                &ctx,
+            )
+            .unwrap_err();
+            assert!(error.contains("must be separate"));
+            assert_eq!(state.step1, before_state);
+            assert_eq!(serde_json::to_value(&registry).unwrap(), before_registry);
+            assert_eq!(
+                crate::app::mod_downloads::active_modlist_dir(),
+                before_ambient
+            );
+            assert!(!root.0.exists());
+        }
+    }
+
+    #[test]
+    fn working_folders_start_hook_validates_prospective_folder_instead_of_stale_workspace() {
+        let root = WorkingHookRoot::new();
+        let settings = root.settings();
+        let mut state = root.state();
+        state
+            .step1
+            .mods_folder
+            .clone_from(&state.step1.mods_archive_folder);
+        let mut registry = ModlistRegistry::default();
+        registry.entries.push(ModlistEntry {
+            id: "WORKING00002".to_string(),
+            game: Game::BGEE,
+            destination_folder: root.0.join("Installation").to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        for mods_source in [ModsSource::InstallationFolder, ModsSource::GlobalModsFolder] {
+            let ctx = InstallStartCtx {
+                settings: &settings,
+                mods_source,
+            };
+            validate_start_working_folders("WORKING00002", &state, &registry, &ctx).unwrap();
+            assert!(!root.0.exists());
+        }
     }
 }

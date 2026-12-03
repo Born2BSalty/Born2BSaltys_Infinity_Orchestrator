@@ -145,6 +145,38 @@ fn render_load_draft_delete_confirm(orchestrator: &mut OrchestratorApp, ctx: &eg
     }
 }
 
+fn refuse_invalid_scratch_start(
+    orchestrator: &mut OrchestratorApp,
+    destination: &str,
+    game: Game,
+) -> bool {
+    let validation = (|| {
+        if let Ok(settings) = orchestrator.settings_store.load() {
+            crate::settings::working_folders::validate(
+                &settings.step1.global_mods_folder,
+                &settings.step1.mods_archive_folder,
+                &settings.step1.mods_backup_folder,
+            )?;
+        }
+        crate::install_runtime::start_hooks::validate_proposed_destination_working_folders(
+            &orchestrator.wizard_state.step1,
+            destination,
+            game,
+        )
+    })();
+    let Err(error) = validation else {
+        return false;
+    };
+    let message = format!("Create could not start: {error}");
+    orchestrator
+        .wizard_state
+        .step5
+        .last_status_text
+        .clone_from(&message);
+    orchestrator.notification_manager.error(message);
+    true
+}
+
 fn start_scratch(orchestrator: &mut OrchestratorApp) {
     if orchestrator.create_destination_prep_rx.is_some() {
         warn!(
@@ -175,6 +207,10 @@ fn start_scratch(orchestrator: &mut OrchestratorApp) {
             d.to_string()
         }
     };
+
+    if refuse_invalid_scratch_start(orchestrator, &dest, game) {
+        return;
+    }
 
     let choice = orchestrator.create_screen_state.destination_choice;
     if destination_choice_requires_worker(choice) {
@@ -311,6 +347,10 @@ fn scratch_claim(
 }
 
 fn finish_start_scratch(orchestrator: &mut OrchestratorApp, name: &str, game: Game, dest: &str) {
+    if refuse_invalid_scratch_start(orchestrator, dest, game) {
+        return;
+    }
+
     let mut held = match scratch_claim(orchestrator, dest) {
         Ok(h) => h,
         Err(msg) => {
@@ -419,6 +459,233 @@ fn create_scratch_mods_folder(destination: &str, game: Game) -> Result<String, S
 
 const fn destination_choice_requires_worker(choice: Option<DestChoice>) -> bool {
     matches!(choice, Some(DestChoice::Clear | DestChoice::Backup))
+}
+
+#[cfg(test)]
+mod working_folder_caller_tests {
+    use super::*;
+    use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+    use crate::registry::model::ModlistEntry;
+
+    fn setup(root: &CallerRoot, choice: DestChoice) -> OrchestratorApp {
+        let mut app = root.app();
+        app.nav = NavDestination::Create;
+        app.create_screen_state.modlist_name = "Working Scratch".to_string();
+        app.create_screen_state.game = Game::BGEE;
+        app.create_screen_state.destination = root
+            .root
+            .join("Installation")
+            .to_string_lossy()
+            .into_owned();
+        app.create_screen_state.destination_choice = Some(choice);
+        std::fs::create_dir(&app.create_screen_state.destination).expect("owned destination");
+        std::fs::write(
+            root.root.join("Installation/sentinel"),
+            b"preserved scratch",
+        )
+        .expect("sentinel");
+        app.registry.entries.push(ModlistEntry {
+            id: "WFSCRATCH001".to_string(),
+            name: "Existing owner".to_string(),
+            game: Game::BGEE,
+            destination_folder: app.create_screen_state.destination.clone(),
+            ..Default::default()
+        });
+        app.registry_store
+            .save(&app.registry)
+            .expect("registry fixture");
+        let owner = crate::registry::store_workspace::modlist_data_dir("WFSCRATCH001");
+        assert!(owner.starts_with(&root.root));
+        std::fs::create_dir_all(&owner).expect("owner data");
+        std::fs::write(owner.join("sentinel"), b"preserved owner").expect("owner sentinel");
+        CallerRoot::save_raw_settings(&app);
+        app
+    }
+
+    #[test]
+    fn working_folders_scratch_start_guards_destructive_prep_and_direct_owner_replacement() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for choice in [DestChoice::Clear, DestChoice::Backup] {
+            for conflict in 0..4 {
+                let root = CallerRoot::new("scratch-start");
+                let mut app = setup(&root, choice);
+                match conflict {
+                    0 => {
+                        let mut saved = app.settings_store.load().expect("settings");
+                        saved
+                            .step1
+                            .global_mods_folder
+                            .clone_from(&saved.step1.mods_backup_folder);
+                        std::fs::write(
+                            app.settings_store.path(),
+                            serde_json::to_vec(&saved).expect("settings"),
+                        )
+                        .expect("invalid persisted fixture");
+                    }
+                    1 => app
+                        .wizard_state
+                        .step1
+                        .global_mods_folder
+                        .clone_from(&app.wizard_state.step1.mods_archive_folder),
+                    2 => {
+                        app.wizard_state.step1.mods_archive_folder = root
+                            .root
+                            .join("Installation/mods")
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                    _ => {
+                        app.wizard_state.step1.mods_backup_folder = root
+                            .root
+                            .join("Installation/mods/nested")
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                }
+                let files = root.snapshot();
+                let registry = serde_json::to_value(&app.registry).expect("registry");
+                let ambient = crate::app::mod_downloads::active_modlist_dir();
+                let generation = app.destination_prep_generation;
+                start_scratch(&mut app);
+                let destination = app.create_screen_state.destination.clone();
+                finish_start_scratch(&mut app, "Working Scratch", Game::BGEE, &destination);
+                assert!(app.create_destination_prep_rx.is_none());
+                assert_eq!(app.destination_prep_generation, generation);
+                assert_eq!(app.create_screen_state.destination_choice, Some(choice));
+                assert!(
+                    app.wizard_state
+                        .step5
+                        .last_status_text
+                        .contains("must be separate")
+                );
+                assert!(app.workspace_state.is_empty());
+                assert_eq!(app.nav, NavDestination::Create);
+                assert_eq!(
+                    serde_json::to_value(&app.registry).expect("registry"),
+                    registry
+                );
+                assert_eq!(crate::app::mod_downloads::active_modlist_dir(), ambient);
+                assert_eq!(root.snapshot(), files);
+            }
+        }
+    }
+
+    #[test]
+    fn working_folders_scratch_start_rechecks_paths_after_completed_prep() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("scratch-resume");
+        let mut app = setup(&root, DestChoice::Backup);
+        let destination = app.create_screen_state.destination.clone();
+        let token =
+            app.next_destination_prep_token(DestinationPrepFlow::CreateScratch, &destination, None);
+        app.create_destination_prep_rx = Some(PendingCreateStart {
+            token,
+            name: "Working Scratch".to_string(),
+            destination,
+            game: Game::BGEE,
+            worker: CallerRoot::completed_worker(),
+        });
+        app.wizard_state.step1.mods_archive_folder = root
+            .root
+            .join("Installation/mods/nested")
+            .to_string_lossy()
+            .into_owned();
+        let files = root.snapshot();
+        let registry = serde_json::to_value(&app.registry).expect("registry");
+        poll_create_destination_prep(&mut app);
+        assert!(app.create_destination_prep_rx.is_none());
+        assert!(
+            app.wizard_state
+                .step5
+                .last_status_text
+                .contains("must be separate")
+        );
+        assert_eq!(
+            app.create_screen_state.destination_choice,
+            Some(DestChoice::Backup)
+        );
+        assert_eq!(app.nav, NavDestination::Create);
+        assert_eq!(
+            serde_json::to_value(&app.registry).expect("registry"),
+            registry
+        );
+        assert_eq!(root.snapshot(), files);
+    }
+
+    #[test]
+    fn working_folders_scratch_start_valid_siblings_reach_owned_prep_worker() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for choice in [DestChoice::Clear, DestChoice::Backup] {
+            let root = CallerRoot::new("scratch-valid");
+            let mut app = setup(&root, choice);
+            start_scratch(&mut app);
+            assert!(
+                app.create_destination_prep_rx
+                    .as_ref()
+                    .expect("actual worker")
+                    .worker
+                    .rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("bounded prep")
+                    .is_ok()
+            );
+            let pending = app
+                .create_destination_prep_rx
+                .take()
+                .expect("completed worker");
+            app.complete_destination_prep_worker(pending.worker);
+            assert!(!root.root.join("Installation/sentinel").exists());
+            assert!(app.registry.find("WFSCRATCH001").is_some());
+            assert_eq!(app.registry.entries.len(), 1);
+        }
+    }
+
+    #[test]
+    fn working_folders_scratch_start_accepts_valid_draft_global_and_archive_edit() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("scratch-draft-source");
+        let mut app = setup(&root, DestChoice::Backup);
+        app.wizard_state.step1.global_mods_folder =
+            root.root.join("A").to_string_lossy().into_owned();
+        app.wizard_state.step1.mods_archive_folder =
+            root.root.join("B").to_string_lossy().into_owned();
+        CallerRoot::save_raw_settings(&app);
+        let saved = std::fs::read(app.settings_store.path()).expect("saved settings");
+        app.wizard_state.step1.global_mods_folder =
+            root.root.join("C").to_string_lossy().into_owned();
+        app.wizard_state.step1.mods_archive_folder =
+            root.root.join("A").to_string_lossy().into_owned();
+        let draft = app.wizard_state.step1.clone();
+        start_scratch(&mut app);
+        assert!(
+            app.create_destination_prep_rx
+                .as_ref()
+                .expect("valid draft reaches worker")
+                .worker
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("bounded prep")
+                .is_ok()
+        );
+        let pending = app
+            .create_destination_prep_rx
+            .take()
+            .expect("completed worker");
+        app.complete_destination_prep_worker(pending.worker);
+        assert_eq!(app.wizard_state.step1, draft);
+        assert_eq!(
+            std::fs::read(app.settings_store.path()).expect("saved settings"),
+            saved
+        );
+    }
 }
 
 #[cfg(test)]

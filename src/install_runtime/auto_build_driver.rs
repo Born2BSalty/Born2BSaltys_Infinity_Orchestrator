@@ -26,6 +26,25 @@ pub fn prepare_install_dirs_and_maybe_import(
     workflow: InstallWorkflow,
     share_code: &str,
 ) -> Result<PrepOutcome, String> {
+    crate::install_runtime::start_hooks::validate_proposed_destination_working_folders(
+        &wizard_state.step1,
+        destination,
+        game,
+    )?;
+    if is_share_code_consuming(workflow) {
+        if share_code.trim().is_empty() {
+            return Err("share-code-consuming workflow has no share code to import".to_string());
+        }
+        let proposed = crate::app::modlist_share::project_import_step1(
+            &wizard_state.step1,
+            share_code.trim(),
+        )?;
+        crate::install_runtime::start_hooks::validate_proposed_destination_working_folders(
+            &proposed,
+            destination,
+            game,
+        )?;
+    }
     let dirs =
         per_install_dirs::derive_per_install_dirs(&mut wizard_state.step1, destination, game)
             .map_err(|err| format!("per-install directory derivation failed: {err}"))?;
@@ -33,10 +52,6 @@ pub fn prepare_install_dirs_and_maybe_import(
     if !is_share_code_consuming(workflow) {
         return Ok(PrepOutcome::DirsOnly { dirs });
     }
-    if share_code.trim().is_empty() {
-        return Err("share-code-consuming workflow has no share code to import".to_string());
-    }
-
     let pending_install_choice = wizard_state.pending_install_choice.clone();
     let pending_install_source = wizard_state.pending_install_source.clone();
     let import_result = import_modlist_share_code(wizard_state, share_code.trim());
@@ -47,6 +62,135 @@ pub fn prepare_install_dirs_and_maybe_import(
     arm_explicit_reproduce(wizard_state);
 
     Ok(PrepOutcome::PipelineArmed { dirs })
+}
+
+#[cfg(test)]
+mod working_folder_caller_tests {
+    use super::*;
+    use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+
+    fn code() -> String {
+        crate::app::modlist_share::encode_share_payload_text(&serde_json::json!({
+            "format_version": 1, "game_install": "BGEE", "install_mode": "start_from_scratch",
+            "weidu_logs": { "bgee": "~MOD/MOD.TP2~ #0 #0 // Fixture component" },
+            "source_overrides": { "mod_downloads_user_toml": "format = 2\n" },
+            "installed_refs": { "mod_installed_refs_toml": "format_version = 1\n" },
+            "mod_configs": { "files": [{ "tp2": "mod", "source_id": "fixture", "relative_path": "fixture.ini", "base64_data": "b3duZWQ=" }] }
+        }).to_string()).expect("effect-bearing share code")
+    }
+
+    #[test]
+    fn working_folders_auto_build_refuses_before_directories_and_effect_bearing_import() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for workflow in [
+            InstallWorkflow::FreshCreate,
+            InstallWorkflow::PasteAndInstall,
+            InstallWorkflow::ForkAndModify,
+            InstallWorkflow::Reinstall,
+        ] {
+            for conflict in 0..3 {
+                let root = CallerRoot::new("auto-build-refusal");
+                let mut state = WizardState {
+                    step1: root.step1(),
+                    ..Default::default()
+                };
+                let destination = root.root.join("Installation");
+                std::fs::create_dir(&destination).expect("owned destination");
+                std::fs::write(destination.join("sentinel"), b"preserved prep").expect("sentinel");
+                match conflict {
+                    0 => state
+                        .step1
+                        .global_mods_folder
+                        .clone_from(&state.step1.mods_archive_folder),
+                    1 => {
+                        state.step1.mods_archive_folder = destination
+                            .join("mods/inside")
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                    _ => {
+                        state.step1.mods_backup_folder =
+                            destination.join("mods").to_string_lossy().into_owned();
+                    }
+                }
+                let active = root.root.join("active");
+                std::fs::create_dir(&active).expect("active fixture");
+                crate::app::mod_downloads::set_active_modlist_dir(Some(active.clone()));
+                let before = state.step1.clone();
+                let files = root.snapshot();
+                let result = prepare_install_dirs_and_maybe_import(
+                    &mut state,
+                    &destination.to_string_lossy(),
+                    Game::BGEE,
+                    workflow,
+                    &code(),
+                );
+                assert!(
+                    result
+                        .expect_err("caller refusal")
+                        .contains("must be separate")
+                );
+                assert_eq!(state.step1, before);
+                assert!(!state.modlist_auto_build_active);
+                assert!(!state.reproduce_exact);
+                assert_eq!(
+                    crate::app::mod_downloads::active_modlist_dir(),
+                    Some(active)
+                );
+                assert_eq!(root.snapshot(), files);
+            }
+        }
+    }
+
+    #[test]
+    fn working_folders_auto_build_valid_common_parent_keeps_draft_archive_and_imports() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("auto-build-valid");
+        let mut state = WizardState {
+            step1: root.step1(),
+            ..Default::default()
+        };
+        state.step1.mods_archive_folder = root
+            .root
+            .join("DraftArchive")
+            .to_string_lossy()
+            .into_owned();
+        state
+            .step1
+            .mods_folder
+            .clone_from(&state.step1.mods_archive_folder);
+        let archive = state.step1.mods_archive_folder.clone();
+        let active = root.root.join("active");
+        std::fs::create_dir(&active).expect("active fixture");
+        crate::app::mod_downloads::set_active_modlist_dir(Some(active.clone()));
+        state.pending_install_choice = Some("fixture-choice".to_string());
+        state.pending_install_source = Some("fixture-source".to_string());
+        let result = prepare_install_dirs_and_maybe_import(
+            &mut state,
+            &root.root.to_string_lossy(),
+            Game::BGEE,
+            InstallWorkflow::PasteAndInstall,
+            &code(),
+        )
+        .expect("valid common-parent proposal");
+        assert!(matches!(result, PrepOutcome::PipelineArmed { .. }));
+        assert!(root.root.join("mods").is_dir());
+        assert_eq!(state.step1.mods_archive_folder, archive);
+        assert!(state.modlist_auto_build_active);
+        assert_eq!(
+            state.pending_install_choice.as_deref(),
+            Some("fixture-choice")
+        );
+        assert_eq!(
+            state.pending_install_source.as_deref(),
+            Some("fixture-source")
+        );
+        assert!(active.join("mod_downloads_user.toml").is_file());
+    }
 }
 
 #[must_use]

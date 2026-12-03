@@ -51,6 +51,12 @@ impl SettingsStore {
     }
 
     pub fn save(&self, settings: &AppSettings) -> Result<()> {
+        super::working_folders::validate(
+            &settings.step1.global_mods_folder,
+            &settings.step1.mods_archive_folder,
+            &settings.step1.mods_backup_folder,
+        )
+        .map_err(anyhow::Error::msg)?;
         let raw =
             serde_json::to_string_pretty(settings).context("failed serializing settings json")?;
         if let Some(parent) = self.path.parent()
@@ -137,5 +143,96 @@ mod tests {
             "name `{name}` has timestamp suffix"
         );
         let _ = std::fs::remove_file(&new_path);
+    }
+
+    struct WorkingStoreRoot(PathBuf);
+
+    impl WorkingStoreRoot {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!(
+                "bio_working_store_{}_{}",
+                std::process::id(),
+                C.fetch_add(1, Ordering::Relaxed)
+            )))
+        }
+
+        fn settings(&self) -> AppSettings {
+            let mut settings = AppSettings::default();
+            settings.step1.global_mods_folder = self.0.join("Mods").to_string_lossy().into_owned();
+            settings.step1.mods_archive_folder =
+                self.0.join("Archive").to_string_lossy().into_owned();
+            settings.step1.mods_backup_folder =
+                self.0.join("Backup").to_string_lossy().into_owned();
+            settings
+        }
+    }
+
+    impl Drop for WorkingStoreRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn working_folders_store_blocks_invalid_before_io_and_preserves_last_good_file() {
+        let root = WorkingStoreRoot::new();
+        let path = root.0.join("settings/bio_settings.json");
+        let store = SettingsStore::new_with_path(&path);
+        let valid = root.settings();
+        let mut invalid = valid.clone();
+        invalid
+            .step1
+            .mods_archive_folder
+            .clone_from(&invalid.step1.global_mods_folder);
+        assert!(
+            store
+                .save(&invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("must be separate")
+        );
+        assert!(!root.0.exists());
+        store.save(&valid).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for nested in [false, true] {
+            invalid.step1.mods_backup_folder = if nested {
+                Path::new(&valid.step1.mods_archive_folder)
+                    .join("inside")
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                valid.step1.mods_archive_folder.clone()
+            };
+            invalid
+                .step1
+                .global_mods_folder
+                .clone_from(&valid.step1.global_mods_folder);
+            invalid
+                .step1
+                .mods_archive_folder
+                .clone_from(&valid.step1.mods_archive_folder);
+            assert!(store.save(&invalid).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(!path.with_extension("json.tmp").exists());
+        }
+        assert_eq!(store.load().unwrap(), valid);
+    }
+
+    #[test]
+    fn working_folders_store_load_keeps_invalid_configuration_repairable() {
+        let root = WorkingStoreRoot::new();
+        let path = root.0.join("settings.json");
+        let mut settings = root.settings();
+        settings
+            .step1
+            .mods_backup_folder
+            .clone_from(&settings.step1.mods_archive_folder);
+        std::fs::create_dir_all(&root.0).unwrap();
+        let raw = serde_json::to_string(&settings).unwrap();
+        std::fs::write(&path, &raw).unwrap();
+        let store = SettingsStore::new_with_path(&path);
+        assert_eq!(store.load().unwrap(), settings);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), raw);
+        assert!(store.save(&settings).is_err());
     }
 }

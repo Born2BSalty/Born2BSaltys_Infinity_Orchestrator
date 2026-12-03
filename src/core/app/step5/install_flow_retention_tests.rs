@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,6 +12,42 @@ const CHILD_ROOT: &str = "BIO_RETENTION_TEST_ROOT";
 const CHILD_CASE: &str = "BIO_RETENTION_TEST_CASE";
 const CURRENT_ID: &str = "retention_current";
 
+struct RetentionRoot {
+    path: PathBuf,
+    created: bool,
+}
+
+impl Drop for RetentionRoot {
+    fn drop(&mut self) {
+        if self.created {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn with_retention_root(
+    case: &str,
+    scenario: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mut root = RetentionRoot {
+        path: std::env::temp_dir().join(format!(
+            "bio_retention_{}_{nonce}_{case}",
+            std::process::id()
+        )),
+        created: false,
+    };
+    fs::create_dir(&root.path)?;
+    root.created = true;
+    scenario(&root.path)?;
+    fs::remove_dir_all(&root.path)?;
+    root.created = false;
+    Ok(())
+}
+
 fn isolated(case: &str, scenario: fn()) {
     if std::env::var(CHILD_CASE).as_deref() == Ok(case) {
         let root = PathBuf::from(std::env::var_os(CHILD_ROOT).expect("sandbox root"));
@@ -23,44 +59,38 @@ fn isolated(case: &str, scenario: fn()) {
         scenario();
         return;
     }
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "bio_retention_{}_{nonce}_{case}",
-        std::process::id()
-    ));
-    fs::create_dir(&root).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("app::step5::install_flow::retention_tests::{case}"),
-            "--nocapture",
-        ])
-        .env(CHILD_ROOT, &root)
-        .env(CHILD_CASE, case)
-        .current_dir(&root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let finished = child
-        .wait_timeout(Duration::from_secs(30))
-        .unwrap()
-        .is_some();
-    if !finished {
-        child.kill().unwrap();
-        child.wait().unwrap();
-    }
-    let output = child.wait_with_output().unwrap();
-    fs::remove_dir_all(&root).unwrap();
-    assert!(
-        finished && output.status.success(),
-        "{case}:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    with_retention_root(case, |root| {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("app::step5::install_flow::retention_tests::{case}"),
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, root)
+            .env(CHILD_CASE, case)
+            .current_dir(root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let finished = child
+            .wait_timeout(Duration::from_secs(30))
+            .unwrap()
+            .is_some();
+        if !finished {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            finished && output.status.success(),
+            "{case}:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    })
+    .unwrap();
 }
 
 fn fixture() -> WizardState {
@@ -111,6 +141,14 @@ fn fixture() -> WizardState {
     ] {
         path.clone_from(&missing);
     }
+    for (path, name) in [
+        (&mut step1.mods_folder, "missing_mods"),
+        (&mut step1.global_mods_folder, "missing_global_mods"),
+        (&mut step1.mods_archive_folder, "missing_archive"),
+        (&mut step1.mods_backup_folder, "missing_backup"),
+    ] {
+        *path = root.join(name).to_string_lossy().into_owned();
+    }
     step1.game_install = "BGEE".to_string();
     step1.generate_directory = root.join("target_game").to_string_lossy().into_owned();
     step1.generate_directory_enabled = false;
@@ -156,6 +194,44 @@ fn assert_report(state: &WizardState, expected: &str) {
 fn begin_attempt(state: &mut WizardState) {
     let id = begin_new_run(&mut state.step5);
     basic_install_report::begin(state, &id);
+}
+
+#[test]
+fn working_folders_retention_fixture_normal_cleanup() {
+    let mut created = None;
+    with_retention_root("fixture_normal", |root| {
+        created = Some(root.to_path_buf());
+        fs::write(root.join("sentinel"), "owned output")
+    })
+    .unwrap();
+    assert!(!created.expect("fixture path").exists());
+}
+
+#[test]
+fn working_folders_retention_fixture_setup_error_cleanup() {
+    let mut created = None;
+    let result = with_retention_root("fixture_setup_error", |root| {
+        created = Some(root.to_path_buf());
+        fs::write(root.join("sentinel"), "partial setup")?;
+        Err(std::io::Error::other("controlled setup error"))
+    });
+    assert_eq!(result.unwrap_err().to_string(), "controlled setup error");
+    assert!(!created.expect("fixture path").exists());
+}
+
+#[test]
+fn working_folders_retention_fixture_unwind_cleanup() {
+    let mut created = None;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_retention_root("fixture_unwind", |root| {
+            created = Some(root.to_path_buf());
+            fs::write(root.join("sentinel"), "before unwind")?;
+            panic!("controlled retention fixture unwind");
+        })
+        .unwrap();
+    }));
+    assert!(result.is_err());
+    assert!(!created.expect("fixture path").exists());
 }
 
 #[test]

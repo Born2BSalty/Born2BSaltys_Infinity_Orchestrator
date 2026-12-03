@@ -784,6 +784,16 @@ impl OrchestratorApp {
     }
 
     fn poll_step2_channels(&mut self) {
+        if ((self.nav == NavDestination::Install
+            && self.install_screen_state.pipeline_flags.armed())
+            || self.archive_skip_rx.is_some()
+            || self.install_screen_state.manual_downloads.extract_deferred)
+            && !crate::ui::install::stage_downloading::guard_pipeline_working_folders(self)
+        {
+            self.archive_skip_rx = None;
+            self.manual_download_rx = None;
+            return;
+        }
         let seed_watch = AddedModSeedWatch {
             scan_live: self.step2_scan_rx.is_some(),
             log_apply_pending: self.wizard_state.step2.pending_saved_log_apply,
@@ -823,12 +833,7 @@ impl OrchestratorApp {
             &mut self.release_list_rx,
         );
         crate::app::github_forks_list::poll_forks_sheet(&mut self.wizard_state, &mut self.forks_rx);
-        Self::drain_archive_skip_events(
-            &mut self.wizard_state,
-            &mut self.archive_skip_rx,
-            &mut self.install_screen_state,
-            &self.hash_progress,
-        );
+        self.drain_archive_skip_events();
         if self.nav == crate::ui::orchestrator::nav_destination::NavDestination::Install {
             crate::ui::install::stage_downloading::drain_manual_download_events(self);
         }
@@ -888,6 +893,9 @@ impl OrchestratorApp {
     }
 
     fn start_pipeline_extract(&mut self) {
+        if !crate::ui::install::stage_downloading::guard_pipeline_working_folders(self) {
+            return;
+        }
         let install_ctx_refs_path = self.install_ctx_refs_path();
         let started = app_step2_update_extract::start_step2_update_extract(
             &mut self.wizard_state,
@@ -906,6 +914,9 @@ impl OrchestratorApp {
         {
             return;
         }
+        if !crate::ui::install::stage_downloading::guard_pipeline_working_folders(self) {
+            return;
+        }
         self.install_screen_state.manual_downloads.extract_deferred = false;
         self.wizard_state.step2.update_selected_extract_running = false;
         self.start_pipeline_extract();
@@ -918,6 +929,12 @@ impl OrchestratorApp {
     }
 
     pub(crate) fn after_download_finished(&mut self) {
+        if self.wizard_state.step2.update_selected_download_origin
+            == DownloadOrigin::InstallPipeline
+            && !crate::ui::install::stage_downloading::guard_pipeline_working_folders(self)
+        {
+            return;
+        }
         match self.wizard_state.step2.update_selected_download_origin {
             DownloadOrigin::InstallPipeline
                 if self
@@ -953,17 +970,24 @@ impl OrchestratorApp {
         }
     }
 
-    fn drain_archive_skip_events(
-        wizard_state: &mut WizardState,
-        archive_skip_rx: &mut Option<
-            Receiver<crate::install_runtime::archive_skip_async::ArchiveSkipEvent>,
-        >,
-        install_screen_state: &mut crate::ui::install::state_install::InstallScreenState,
-        hash_progress: &Arc<std::sync::Mutex<Option<(usize, usize)>>>,
-    ) {
+    fn drain_archive_skip_events(&mut self) {
         use crate::install_runtime::archive_skip_async::ArchiveSkipEvent;
         use std::sync::mpsc::TryRecvError;
 
+        if self.archive_skip_rx.is_none() {
+            return;
+        }
+        if !crate::ui::install::stage_downloading::guard_pipeline_working_folders(self) {
+            self.archive_skip_rx = None;
+            return;
+        }
+        let Self {
+            wizard_state,
+            archive_skip_rx,
+            install_screen_state,
+            hash_progress,
+            ..
+        } = self;
         let Some(rx) = archive_skip_rx.as_ref() else {
             return;
         };
@@ -1765,6 +1789,131 @@ fn next_debounce_due_in(app: &OrchestratorApp) -> Option<std::time::Duration> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn working_folders_gallery_callback_skip_finished_and_disconnect_refuse_before_render() {
+        use crate::install_runtime::archive_skip::SkipSummary;
+        use crate::install_runtime::archive_skip_async::ArchiveSkipEvent;
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for queued in [false, true] {
+            let root = CallerRoot::new("callback-skip-refused");
+            let mut app = root.app();
+            app.install_screen_state.pipeline_flags.set_armed(true);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            if queued {
+                sender
+                    .send(ArchiveSkipEvent::AssetHashed {
+                        index: 0,
+                        was_skipped: true,
+                        label: "mod".to_string(),
+                        dest_display: Some(root.root.join("Archive/mod.zip").display().to_string()),
+                    })
+                    .unwrap();
+                sender
+                    .send(ArchiveSkipEvent::Finished {
+                        summary: SkipSummary::default(),
+                        skipped_indices: vec![0],
+                    })
+                    .unwrap();
+            }
+            drop(sender);
+            app.archive_skip_rx = Some(receiver);
+            app.wizard_state.step1.mods_backup_folder =
+                app.wizard_state.step1.mods_archive_folder.clone();
+            let before = root.snapshot();
+
+            app.drain_archive_skip_events();
+
+            assert!(app.install_screen_state.pipeline_arm_error.is_some());
+            assert!(app.archive_skip_rx.is_none());
+            assert!(
+                !app.install_screen_state
+                    .pipeline_flags
+                    .archive_skip_completed()
+            );
+            assert!(app.install_screen_state.skip_indices.is_empty());
+            assert!(app.install_screen_state.hashed_indices.is_empty());
+            assert_eq!(
+                app.wizard_state.step2.update_selected_downloaded_sources,
+                [] as [String; 0]
+            );
+            assert_eq!(root.snapshot(), before);
+        }
+    }
+
+    #[test]
+    fn working_folders_gallery_callback_queued_download_finished_refuses_extract() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("callback-download-refused");
+        let mut app = root.app();
+        app.install_screen_state.pipeline_flags.set_armed(true);
+        app.wizard_state.step2.update_selected_download_origin = DownloadOrigin::InstallPipeline;
+        app.step2_update_download_rx = Some(finished_download_channel());
+        app.wizard_state.step1.mods_backup_folder =
+            app.wizard_state.step1.mods_archive_folder.clone();
+        let before = root.snapshot();
+
+        app.poll_step2_channels();
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(app.step2_update_download_rx.is_none());
+        assert!(app.step2_update_extract_rx.is_none());
+        assert!(!app.install_screen_state.manual_downloads.extract_deferred);
+        assert!(!app.wizard_state.step2.update_selected_extract_running);
+        assert_eq!(root.snapshot(), before);
+    }
+
+    #[test]
+    fn working_folders_gallery_callback_direct_finish_refuses_manual_defer() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("callback-direct-refused");
+        let mut app = root.app();
+        app.wizard_state.step2.update_selected_download_origin = DownloadOrigin::InstallPipeline;
+        app.install_screen_state.manual_downloads.rows = vec![waiting_manual_row()];
+        app.wizard_state.step1.mods_backup_folder =
+            app.wizard_state.step1.mods_archive_folder.clone();
+        let before = root.snapshot();
+
+        app.after_download_finished();
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(!app.install_screen_state.manual_downloads.extract_deferred);
+        assert!(!app.wizard_state.step2.update_selected_extract_running);
+        assert!(app.step2_update_extract_rx.is_none());
+        assert_eq!(root.snapshot(), before);
+    }
+
+    #[test]
+    fn working_folders_gallery_callback_deferred_extract_rechecks_edited_paths() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("callback-deferred-refused");
+        let mut app = root.app();
+        app.install_screen_state.pipeline_flags.set_armed(true);
+        app.install_screen_state.manual_downloads.extract_deferred = true;
+        app.wizard_state.step2.update_selected_download_origin = DownloadOrigin::InstallPipeline;
+        app.wizard_state.step1.mods_backup_folder =
+            app.wizard_state.step1.mods_archive_folder.clone();
+        let before = root.snapshot();
+
+        app.start_deferred_extract_once();
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(app.install_screen_state.manual_downloads.extract_deferred);
+        assert!(app.step2_update_extract_rx.is_none());
+        assert!(!app.wizard_state.step2.update_selected_extract_running);
+        assert_eq!(root.snapshot(), before);
+    }
     use super::*;
     use std::sync::mpsc::TryRecvError;
 
@@ -1840,6 +1989,44 @@ mod tests {
             .map_or_else(|_| String::new(), |s| s.general.user_name);
         assert_eq!(real_after, real_before);
         assert_ne!(real_after, probe);
+    }
+
+    #[test]
+    fn working_folders_autosave_and_exit_flush_retain_last_good_settings_until_corrected() {
+        let mut app = OrchestratorApp::new_isolated_for_test("working_folders_persistence");
+        let root = app
+            .isolated_test_config_root
+            .as_ref()
+            .unwrap()
+            .join("working");
+        app.wizard_state.step1.global_mods_folder =
+            root.join("Mods").to_string_lossy().into_owned();
+        app.wizard_state.step1.mods_archive_folder =
+            root.join("Archive").to_string_lossy().into_owned();
+        app.wizard_state.step1.mods_backup_folder =
+            root.join("Backup").to_string_lossy().into_owned();
+        app.flush_all_now();
+        let good = std::fs::read(app.settings_store.path()).unwrap();
+        let last_saved = app.bio_settings_last_saved.clone();
+        app.wizard_state
+            .step1
+            .mods_archive_folder
+            .clone_from(&app.wizard_state.step1.global_mods_folder);
+        let now = Instant::now();
+        app.tick_bio_settings(now);
+        app.tick_bio_settings(now + Duration::from_secs(2));
+        app.flush_all_now();
+        assert_eq!(std::fs::read(app.settings_store.path()).unwrap(), good);
+        assert_eq!(app.bio_settings_last_saved, last_saved);
+        app.wizard_state.step1.mods_archive_folder =
+            root.join("FixedArchive").to_string_lossy().into_owned();
+        app.tick_bio_settings(now + Duration::from_secs(4));
+        assert_eq!(
+            app.settings_store.load().unwrap().step1.mods_archive_folder,
+            app.wizard_state.step1.mods_archive_folder
+        );
+        assert_ne!(std::fs::read(app.settings_store.path()).unwrap(), good);
+        assert!(!root.exists());
     }
 
     #[test]

@@ -177,7 +177,53 @@ fn clipped_pane(ui: &mut egui::Ui, rect: egui::Rect, add: impl FnOnce(&mut egui:
     ui.allocate_rect(rect, egui::Sense::hover());
 }
 
+fn validate_workspace_start(
+    orchestrator: &OrchestratorApp,
+    modlist_id: &str,
+) -> Result<(), String> {
+    if let Ok(settings) = orchestrator.settings_store.load() {
+        crate::settings::working_folders::validate(
+            &settings.step1.global_mods_folder,
+            &settings.step1.mods_archive_folder,
+            &settings.step1.mods_backup_folder,
+        )?;
+    }
+    let settings: crate::settings::model::Step1Settings =
+        orchestrator.wizard_state.step1.clone().into();
+    let mods_source = orchestrator.workspace_state.get(modlist_id).map_or_else(
+        crate::registry::workspace_model::ModsSource::default,
+        |workspace| workspace.mods_source,
+    );
+    start_hooks::validate_start_working_folders(
+        modlist_id,
+        &orchestrator.wizard_state,
+        &orchestrator.registry,
+        &start_hooks::InstallStartCtx {
+            settings: &settings,
+            mods_source,
+        },
+    )
+}
+
+fn refuse_invalid_workspace_start(orchestrator: &mut OrchestratorApp, modlist_id: &str) -> bool {
+    let Err(error) = validate_workspace_start(orchestrator, modlist_id) else {
+        return false;
+    };
+    let message = format!("Install could not start: {error}");
+    orchestrator
+        .wizard_state
+        .step5
+        .last_status_text
+        .clone_from(&message);
+    orchestrator.notification_manager.error(message);
+    true
+}
+
 fn handle_start_install(orchestrator: &mut OrchestratorApp, modlist_id: &str) -> bool {
+    if refuse_invalid_workspace_start(orchestrator, modlist_id) {
+        return false;
+    }
+
     if orchestrator.mod_language_rescan_required {
         orchestrator.wizard_state.step2.scan_status =
             "Language changed — rescan mods before installing".to_string();
@@ -213,6 +259,10 @@ fn handle_start_install(orchestrator: &mut OrchestratorApp, modlist_id: &str) ->
 }
 
 fn start_workspace_install(orchestrator: &mut OrchestratorApp, modlist_id: &str) -> bool {
+    if refuse_invalid_workspace_start(orchestrator, modlist_id) {
+        return false;
+    }
+
     if orchestrator.mod_language_rescan_required {
         orchestrator.wizard_state.step2.scan_status =
             "Language changed — rescan mods before installing".to_string();
@@ -284,6 +334,10 @@ fn start_workspace_install(orchestrator: &mut OrchestratorApp, modlist_id: &str)
 fn start_pending_destination_prep(orchestrator: &mut OrchestratorApp, modlist_id: &str) -> bool {
     use crate::install_runtime::destination_prep;
 
+    if refuse_invalid_workspace_start(orchestrator, modlist_id) {
+        return true;
+    }
+
     if orchestrator.workspace_destination_prep_rx.is_some() {
         return true;
     }
@@ -340,6 +394,10 @@ fn poll_pending_destination_prep(orchestrator: &mut OrchestratorApp) {
                 return;
             }
             orchestrator.wizard_state.step5.prep_running = false;
+            if refuse_invalid_workspace_start(orchestrator, &id) {
+                orchestrator.complete_destination_prep_worker(pending.worker);
+                return;
+            }
             tracing::info!(
                 target = "orchestrator",
                 "Step 5 fresh-Install: destination prep applied for \
@@ -438,4 +496,258 @@ fn clear_pending_destination_prep(orchestrator: &mut OrchestratorApp, modlist_id
     orchestrator
         .persistence_cycle
         .mark_workspace_dirty(modlist_id, std::time::Instant::now());
+}
+
+#[cfg(test)]
+mod working_folder_caller_tests {
+    use super::*;
+    use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+    use crate::registry::model::{Game, ModlistEntry};
+    use crate::registry::workspace_model::ModlistWorkspaceState;
+    use crate::ui::install::state_install::DestChoice;
+
+    const ID: &str = "WFSTART00001";
+
+    fn setup(root: &CallerRoot, choice: DestChoice) -> OrchestratorApp {
+        let mut app = root.app();
+        let destination = root.root.join("Installation");
+        std::fs::create_dir(&destination).expect("owned destination");
+        std::fs::write(destination.join("sentinel"), b"preserved destination").expect("sentinel");
+        app.registry.entries.push(ModlistEntry {
+            id: ID.to_string(),
+            game: Game::BGEE,
+            destination_folder: destination.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        app.registry_store
+            .save(&app.registry)
+            .expect("registry fixture");
+        app.workspace_state.insert(
+            ID.to_string(),
+            ModlistWorkspaceState {
+                pending_destination_prep: Some(choice),
+                ..Default::default()
+            },
+        );
+        app.workspace_view.loaded_workspace_id = Some(ID.to_string());
+        app.nav = NavDestination::Workspace {
+            modlist_id: Some(ID.to_string()),
+        };
+        CallerRoot::save_raw_settings(&app);
+        app
+    }
+
+    #[test]
+    fn working_folders_workspace_start_guards_button_direct_prep_and_direct_start() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for choice in [DestChoice::Clear, DestChoice::Backup] {
+            for conflict in 0..4 {
+                let root = CallerRoot::new("workspace-start");
+                let mut app = setup(&root, choice);
+                match conflict {
+                    0 => {
+                        let mut saved = app.settings_store.load().expect("saved settings");
+                        saved
+                            .step1
+                            .global_mods_folder
+                            .clone_from(&saved.step1.mods_archive_folder);
+                        std::fs::write(
+                            app.settings_store.path(),
+                            serde_json::to_vec(&saved).expect("settings"),
+                        )
+                        .expect("persist invalid settings");
+                    }
+                    1 => app
+                        .wizard_state
+                        .step1
+                        .global_mods_folder
+                        .clone_from(&app.wizard_state.step1.mods_backup_folder),
+                    2 => {
+                        app.wizard_state.step1.mods_archive_folder = root
+                            .root
+                            .join("Installation/mods/nested")
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                    _ => {
+                        app.wizard_state.step1.mods_backup_folder = root
+                            .root
+                            .join("Installation/mods")
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                }
+                let files = root.snapshot();
+                let generation = app.destination_prep_generation;
+                let registry = serde_json::to_value(&app.registry).expect("registry");
+                assert!(!handle_start_install(&mut app, ID));
+                assert!(start_pending_destination_prep(&mut app, ID));
+                assert!(!start_workspace_install(&mut app, ID));
+                assert!(app.workspace_destination_prep_rx.is_none());
+                assert_eq!(app.destination_prep_generation, generation);
+                assert!(!app.wizard_state.step5.prep_running);
+                assert!(!app.wizard_state.step5.start_install_requested);
+                assert!(!app.workspace_step5.install_clicked);
+                assert!(
+                    app.wizard_state
+                        .step5
+                        .last_status_text
+                        .contains("must be separate")
+                );
+                assert_eq!(
+                    app.workspace_state[ID].pending_destination_prep,
+                    Some(choice)
+                );
+                assert_eq!(
+                    serde_json::to_value(&app.registry).expect("registry"),
+                    registry
+                );
+                assert_eq!(root.snapshot(), files);
+            }
+        }
+    }
+
+    #[test]
+    fn working_folders_workspace_start_rechecks_paths_after_completed_prep() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("workspace-resume");
+        let mut app = setup(&root, DestChoice::Backup);
+        let destination = app
+            .registry
+            .find(ID)
+            .expect("entry")
+            .destination_folder
+            .clone();
+        let token = app.next_destination_prep_token(
+            DestinationPrepFlow::WorkspaceStep5,
+            &destination,
+            Some(ID.to_string()),
+        );
+        app.workspace_destination_prep_rx = Some(PendingWorkspaceDestinationPrep {
+            token,
+            modlist_id: ID.to_string(),
+            worker: CallerRoot::completed_worker(),
+        });
+        app.wizard_state.step5.prep_running = true;
+        app.wizard_state.step1.mods_backup_folder = root
+            .root
+            .join("Installation/mods/nested")
+            .to_string_lossy()
+            .into_owned();
+        let files = root.snapshot();
+        poll_pending_destination_prep(&mut app);
+        assert!(app.workspace_destination_prep_rx.is_none());
+        assert!(!app.wizard_state.step5.prep_running);
+        assert!(!app.wizard_state.step5.start_install_requested);
+        assert_eq!(
+            app.workspace_state[ID].pending_destination_prep,
+            Some(DestChoice::Backup)
+        );
+        assert!(
+            app.wizard_state
+                .step5
+                .last_status_text
+                .contains("must be separate")
+        );
+        assert_eq!(root.snapshot(), files);
+    }
+
+    #[test]
+    fn working_folders_workspace_start_valid_siblings_reach_owned_prep_worker() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for choice in [DestChoice::Clear, DestChoice::Backup] {
+            let root = CallerRoot::new("workspace-valid");
+            let mut app = setup(&root, choice);
+            assert!(start_pending_destination_prep(&mut app, ID));
+            let report = app
+                .workspace_destination_prep_rx
+                .as_ref()
+                .expect("actual worker")
+                .worker
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("bounded prep")
+                .expect("valid prep");
+            let pending = app
+                .workspace_destination_prep_rx
+                .take()
+                .expect("completed worker");
+            app.complete_destination_prep_worker(pending.worker);
+            match report {
+                crate::install_runtime::destination_prep::DestinationPrepReport::Cleaned {
+                    children_removed,
+                } => {
+                    assert_eq!(choice, DestChoice::Clear);
+                    assert_eq!(children_removed, 1);
+                }
+                crate::install_runtime::destination_prep::DestinationPrepReport::BackedUp {
+                    backup_path,
+                } => {
+                    assert_eq!(choice, DestChoice::Backup);
+                    assert!(backup_path.starts_with(&root.root));
+                    assert_eq!(
+                        std::fs::read(backup_path.join("sentinel")).expect("backup"),
+                        b"preserved destination"
+                    );
+                }
+                other @ crate::install_runtime::destination_prep::DestinationPrepReport::Skipped {
+                    ..
+                } => panic!("unexpected prep {other:?}"),
+            }
+            assert!(!root.root.join("Installation/sentinel").exists());
+            assert!(app.wizard_state.step5.prep_running);
+        }
+    }
+
+    #[test]
+    fn working_folders_workspace_start_uses_valid_draft_global_instead_of_saved_global() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("workspace-draft-source");
+        let mut app = setup(&root, DestChoice::Backup);
+        app.workspace_state
+            .get_mut(ID)
+            .expect("workspace")
+            .mods_source = crate::registry::workspace_model::ModsSource::GlobalModsFolder;
+        app.wizard_state.step1.global_mods_folder =
+            root.root.join("A").to_string_lossy().into_owned();
+        app.wizard_state.step1.mods_archive_folder =
+            root.root.join("B").to_string_lossy().into_owned();
+        CallerRoot::save_raw_settings(&app);
+        let saved = std::fs::read(app.settings_store.path()).expect("saved settings");
+        app.wizard_state.step1.global_mods_folder =
+            root.root.join("C").to_string_lossy().into_owned();
+        app.wizard_state.step1.mods_archive_folder =
+            root.root.join("A").to_string_lossy().into_owned();
+        let draft = app.wizard_state.step1.clone();
+        assert!(!handle_start_install(&mut app, ID));
+        assert!(
+            app.workspace_destination_prep_rx
+                .as_ref()
+                .expect("valid draft reaches worker")
+                .worker
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("bounded prep")
+                .is_ok()
+        );
+        let pending = app
+            .workspace_destination_prep_rx
+            .take()
+            .expect("completed worker");
+        app.complete_destination_prep_worker(pending.worker);
+        assert!(app.workspace_step5.install_clicked);
+        assert_eq!(app.wizard_state.step1, draft);
+        assert_eq!(
+            std::fs::read(app.settings_store.path()).expect("saved settings"),
+            saved
+        );
+    }
 }

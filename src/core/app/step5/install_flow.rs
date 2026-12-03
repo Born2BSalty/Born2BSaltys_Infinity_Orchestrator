@@ -235,6 +235,12 @@ pub fn prepare_start_request(
     state: &mut WizardState,
     term: &mut EmbeddedTerminal,
 ) -> Option<(PendingInstallStart, bool)> {
+    if let Err(reason) = crate::app::state_validation::validate_working_folders(&state.step1) {
+        state.step5.start_install_requested = false;
+        state.step5.last_status_text.clone_from(&reason);
+        term.append_marker(&reason);
+        return None;
+    }
     state.step5.start_install_requested = false;
     state.step5.cancel_requested = false;
     state.step5.prep_running = false;
@@ -418,6 +424,14 @@ pub fn start_install_process(
     term: &mut EmbeddedTerminal,
     pending: PendingInstallStart,
 ) {
+    if let Err(reason) = crate::app::state_validation::validate_working_folders(&state.step1)
+        .and_then(|()| crate::app::state_validation::validate_working_folders(&pending.step1))
+    {
+        state.step5.prep_running = false;
+        state.step5.last_status_text.clone_from(&reason);
+        term.append_marker(&reason);
+        return;
+    }
     let PendingInstallStart {
         program,
         args,
@@ -628,6 +642,97 @@ mod tests {
             !crate::ui::workspace::step5::success_banner::clean_exit(&state),
             "after a new attempt starts, nav-away reset must not see stale success"
         );
+    }
+    struct WorkingFlowRoot(PathBuf);
+
+    impl WorkingFlowRoot {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = Self(std::env::temp_dir().join(format!(
+                "bio_working_install_flow_{}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            )));
+            crate::platform_defaults::set_config_dir_override(Some(root.0.join("config")));
+            root
+        }
+
+        fn state(&self) -> WizardState {
+            let mut state = WizardState::default();
+            state.step1.global_mods_folder = self.0.join("Global").to_string_lossy().into_owned();
+            state.step1.mods_folder = self.0.join("Workspace").to_string_lossy().into_owned();
+            state.step1.mods_archive_folder = self.0.join("Archive").to_string_lossy().into_owned();
+            state.step1.mods_backup_folder = self.0.join("Backup").to_string_lossy().into_owned();
+            state
+        }
+    }
+
+    impl Drop for WorkingFlowRoot {
+        fn drop(&mut self) {
+            crate::platform_defaults::clear_config_dir_override_if(&self.0.join("config"));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn working_folders_install_prepare_blocks_before_capture_or_artifact_changes() {
+        let root = WorkingFlowRoot::new();
+        for effective in [false, true] {
+            let mut state = root.state();
+            if effective {
+                state
+                    .step1
+                    .mods_folder
+                    .clone_from(&state.step1.mods_archive_folder);
+            } else {
+                state.step1.global_mods_folder =
+                    root.0.join("Backup/inside").to_string_lossy().into_owned();
+            }
+            state.step5.prep_ran = true;
+            state.step5.prep_used_backup = true;
+            state.step5.start_install_requested = true;
+            let mut terminal = EmbeddedTerminal::new().unwrap();
+            assert!(prepare_start_request(&mut state, &mut terminal).is_none());
+            assert!(!state.step5.start_install_requested);
+            assert!(state.step5.prep_ran);
+            assert!(state.step5.prep_used_backup);
+            assert!(state.step5.last_status_text.contains("must be separate"));
+            assert!(terminal.output_text().contains("must be separate"));
+            assert!(state.step5.diagnostics_run_id.is_none());
+            assert!(!root.0.exists());
+        }
+    }
+
+    #[test]
+    fn working_folders_install_launch_rechecks_current_and_pending_paths() {
+        let root = WorkingFlowRoot::new();
+        for invalid_pending in [false, true] {
+            let mut current = root.state();
+            let mut captured = root.state();
+            let invalid = if invalid_pending {
+                &mut captured
+            } else {
+                &mut current
+            };
+            invalid
+                .step1
+                .mods_folder
+                .clone_from(&invalid.step1.mods_backup_folder);
+            let program = root
+                .0
+                .join("never-executed.exe")
+                .to_string_lossy()
+                .into_owned();
+            let pending = PendingInstallStart::new(&captured, program, Vec::new(), false, false);
+            let mut terminal = EmbeddedTerminal::new().unwrap();
+            start_install_process(&mut current, &mut terminal, pending);
+            assert!(current.step5.last_status_text.contains("must be separate"));
+            assert!(current.step5.diagnostics_run_id.is_none());
+            assert!(current.step5.active_run_id.is_none());
+            assert!(!current.step5.prep_running);
+            assert!(terminal.output_text().contains("must be separate"));
+            assert!(!root.0.exists());
+        }
     }
 }
 

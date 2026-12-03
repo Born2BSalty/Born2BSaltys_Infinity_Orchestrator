@@ -136,14 +136,11 @@ impl CatalogDestination {
                 return Err(format!("{label} must be a folder"));
             }
         }
-        let roots = [&self.mods_root, &self.archives, &self.backup_root]
-            .map(|root| crate::app::app_step2_update_download::destination_key(root));
-        if roots[0] == roots[1] || roots[0] == roots[2] || roots[1] == roots[2] {
-            return Err(
-                "Choose separate Mods, Archive and Backup folders in Settings / Paths".to_string(),
-            );
-        }
-        Ok(())
+        crate::settings::working_folders::validate_paths([
+            &self.mods_root,
+            &self.archives,
+            &self.backup_root,
+        ])
     }
 }
 

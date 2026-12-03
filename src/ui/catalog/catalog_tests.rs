@@ -155,9 +155,18 @@ impl FixtureRoot {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&root).unwrap();
-        crate::platform_defaults::set_config_dir_override(Some(root.join("config")));
-        Self(root)
+        Self::try_setup(root, |_| Ok(())).unwrap()
+    }
+
+    fn try_setup(
+        root: PathBuf,
+        setup: impl FnOnce(&Self) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
+        let guard = Self(root);
+        std::fs::create_dir_all(&guard.0)?;
+        setup(&guard)?;
+        crate::platform_defaults::set_config_dir_override(Some(guard.join("config")));
+        Ok(guard)
     }
 
     fn join(&self, name: &str) -> PathBuf {
@@ -6688,4 +6697,87 @@ fn catalog_display_name_advanced_input_precedes_aliases_and_context_rename_is_ab
     );
     assert!(harness.state().app.rename_mod.is_none());
     source_categories_sheet_capture(&mut harness, "pr49-catalog-right-click");
+}
+
+#[test]
+fn working_folders_repair_catalog_fixture_cleans_success_error_and_unwind() {
+    let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let owner = FixtureRoot::new();
+    let normal_path = owner.join("normal");
+    let normal = FixtureRoot::try_setup(normal_path.clone(), |root| {
+        std::fs::write(root.join("marker"), b"normal")
+    })
+    .unwrap();
+    assert!(normal.join("marker").exists());
+    drop(normal);
+    assert!(!normal_path.exists());
+    crate::platform_defaults::set_config_dir_override(Some(owner.join("config")));
+    let error_path = owner.join("error");
+    let failed = FixtureRoot::try_setup(error_path.clone(), |root| {
+        std::fs::write(root.join("marker"), b"partial")?;
+        Err(std::io::Error::other("controlled setup error"))
+    });
+    assert!(failed.is_err());
+    assert!(!error_path.exists());
+    assert_eq!(
+        crate::platform_defaults::app_config_dir(),
+        Some(owner.join("config"))
+    );
+    let unwind_path = owner.join("unwind");
+    let unwound = std::panic::catch_unwind(|| {
+        let _root = FixtureRoot::try_setup(unwind_path.clone(), |root| {
+            std::fs::write(root.join("marker"), b"partial")?;
+            panic!("controlled Catalog setup unwind");
+        });
+    });
+    assert!(unwound.is_err());
+    assert!(!unwind_path.exists());
+    assert_eq!(
+        crate::platform_defaults::app_config_dir(),
+        Some(owner.join("config"))
+    );
+}
+
+#[test]
+fn working_folders_catalog_destination_rejects_all_equal_and_nested_pairs() {
+    let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = FixtureRoot::new();
+    let siblings = [root.join("Mods"), root.join("Archive"), root.join("backup")];
+    for pair in [(0, 1), (0, 2), (1, 2)] {
+        for nested in [false, true] {
+            for reverse in [false, true] {
+                let mut paths = siblings.clone();
+                let (parent, child) = if reverse { (pair.1, pair.0) } else { pair };
+                paths[child] = if nested {
+                    paths[parent].join("inside")
+                } else {
+                    paths[parent].clone()
+                };
+                let destination = CatalogDestination {
+                    mods_root: paths[0].clone(),
+                    archives: paths[1].clone(),
+                    backup_root: paths[2].clone(),
+                };
+                assert!(
+                    destination
+                        .validate()
+                        .unwrap_err()
+                        .contains("must be separate")
+                );
+            }
+        }
+    }
+    let destination = CatalogDestination {
+        mods_root: siblings[0].clone(),
+        archives: siblings[1].clone(),
+        backup_root: siblings[2].clone(),
+    };
+    destination.validate().unwrap();
+    for path in siblings {
+        assert!(!path.exists());
+    }
 }

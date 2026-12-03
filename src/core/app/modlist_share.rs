@@ -370,17 +370,93 @@ pub(crate) fn preview_modlist_share_code(code: &str) -> Result<ModlistSharePrevi
     share_preview(&decode_share_payload(code)?)
 }
 
+pub(crate) fn project_import_step1(
+    step1: &crate::app::state::Step1State,
+    code: &str,
+) -> Result<crate::app::state::Step1State, String> {
+    let payload = decode_share_payload(code)?;
+    share_preview(&payload)?;
+    Ok(project_payload_step1(step1, &payload))
+}
+
+fn project_payload_step1(
+    step1: &crate::app::state::Step1State,
+    payload: &ModlistSharePayload,
+) -> crate::app::state::Step1State {
+    let mut step1 = step1.clone();
+    step1.game_install.clone_from(&payload.game_install);
+    step1.install_mode =
+        crate::app::state::Step1State::normalize_install_mode(&payload.install_mode).to_string();
+    step1.sync_install_mode_flags();
+    step1
+}
+
+#[cfg(test)]
+mod working_folder_import_proposal_tests {
+    use super::*;
+    use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+
+    #[test]
+    fn working_folders_import_proposal_has_no_import_effects_and_matches_real_import() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("import-proposal");
+        let mut state = WizardState {
+            step1: root.step1(),
+            ..Default::default()
+        };
+        state.step1.bgee_log_folder = root.root.join("bgee-log").to_string_lossy().into_owned();
+        state.step1.bg2ee_log_folder = root.root.join("bg2ee-log").to_string_lossy().into_owned();
+        let active = root.root.join("active");
+        std::fs::create_dir(&active).expect("owned active list");
+        std::fs::write(active.join("sentinel"), b"preserved active list").expect("sentinel");
+        crate::app::mod_downloads::set_active_modlist_dir(Some(active.clone()));
+        let code = encode_share_payload_text(&serde_json::json!({
+            "format_version": 1,
+            "game_install": "BG2EE",
+            "install_mode": "start_from_scratch",
+            "weidu_logs": { "bg2ee": "~MOD/MOD.TP2~ #0 #0 // Fixture component" },
+            "source_overrides": { "mod_downloads_user_toml": "format = 2\n" },
+            "installed_refs": { "mod_installed_refs_toml": "format_version = 1\n" },
+            "mod_configs": { "files": [{ "tp2": "mod", "source_id": "fixture", "relative_path": "fixture.ini", "base64_data": "b3duZWQ=" }] }
+        }).to_string()).expect("valid effect-bearing payload");
+        let files = root.snapshot();
+        let original = state.step1.clone();
+        let proposed = project_import_step1(&state.step1, &code).expect("pure proposal");
+        assert_eq!(state.step1, original);
+        assert_eq!(root.snapshot(), files);
+        assert_eq!(
+            crate::app::mod_downloads::active_modlist_dir(),
+            Some(active.clone())
+        );
+        assert_eq!(proposed.game_install, "BG2EE");
+        assert_eq!(
+            proposed.install_mode,
+            crate::app::state::Step1State::INSTALL_MODE_BUILD_FROM_SCANNED_MODS
+        );
+        assert_eq!(proposed.mods_archive_folder, original.mods_archive_folder);
+        assert_eq!(proposed.mods_backup_folder, original.mods_backup_folder);
+        import_modlist_share_code(&mut state, &code).expect("actual owned import");
+        assert_eq!(state.step1, proposed);
+        assert!(crate::app::modlist_config_files::pending_mod_configs_path().is_file());
+        assert!(active.join("mod_downloads_user.toml").is_file());
+        assert!(crate::app::app_step2_update_source_refs::installed_source_refs_path().is_file());
+        assert!(root.root.join("bg2ee-log/weidu.log").is_file());
+        assert_eq!(
+            std::fs::read(active.join("sentinel")).expect("sentinel"),
+            b"preserved active list"
+        );
+    }
+}
+
 pub(crate) fn import_modlist_share_code(
     state: &mut WizardState,
     code: &str,
 ) -> Result<ModlistSharePreview, String> {
     let payload = decode_share_payload(code)?;
     let preview = share_preview(&payload)?;
-    let mut step1 = state.step1.clone();
-    step1.game_install.clone_from(&payload.game_install);
-    step1.install_mode =
-        crate::app::state::Step1State::normalize_install_mode(&payload.install_mode).to_string();
-    step1.sync_install_mode_flags();
+    let step1 = project_payload_step1(&state.step1, &payload);
     let shared_answers = shared_answer_book(&step1, &preview.answers)?;
     crate::app::modlist_config_files::save_pending_mod_configs(&payload.mod_configs.files)?;
     write_imported_weidu_logs(&step1, &payload)?;

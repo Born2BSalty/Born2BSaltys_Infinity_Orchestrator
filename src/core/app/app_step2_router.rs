@@ -669,7 +669,7 @@ fn save_form_source_block_recording_history(
     saved_to: &str,
 ) -> Result<(), String> {
     let removal = if form.save_to == ModSourceEditDestination::GlobalDefault {
-        mod_downloads::capture_modlist_override_removal(request.tp2)
+        mod_downloads::capture_modlist_override_removal(request.tp2, request.text)
     } else {
         None
     };
@@ -3339,5 +3339,50 @@ mod tests {
         super::invalidate_update_selected_results(&mut state);
 
         assert_eq!(state.step2.update_selected_in_sync_assets.len(), 0);
+    }
+
+    #[test]
+    fn working_folders_repair_promotion_removes_newly_added_alias_parents() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ambient = AmbientGuard::acquire();
+        let _config = SourceFormConfigDirGuard::new("promotion_incoming_alias");
+        let target = TargetDirGuard::create("promotion_incoming_alias_list");
+        crate::app::mod_downloads::set_active_modlist_dir(Some(target.0.clone()));
+        let user = destination_text("Global name", "Global/Repository");
+        let canonical = destination_text("EEex test", "List/Repository");
+        let alias = "\n[[mods]]\nname = \"Independent alias\"\ntp2 = \"setup-incoming-only-alias.tp2\"\nconfig_files = [\"alias.ini\"]\n[[mods.sources]]\nid = \"alias-pin\"\ntype = \"url\"\nurl = \"https://example.test/alias.zip\"\ncommit = \"alias-commit\"\n";
+        let other = "\n[[mods]]\nname = \"Other\"\ntp2 = \"incoming-only-alias-other\"\n[[mods.sources]]\nid = \"main\"\ntype = \"url\"\nurl = \"https://example.test/other.zip\"\n";
+        let list = format!("{canonical}{alias}{other}");
+        let user_path = write_destination_user(&user);
+        let list_path = target.0.join("mod_downloads_user.toml");
+        std::fs::write(&list_path, &list).unwrap();
+        crate::app::mod_display_name::invalidate_names();
+        let expected = promotion_entries(&list).pop().unwrap();
+        let mut form = destination_form(&user, &list, ModSourceEditDestination::GlobalDefault);
+        form.aliases_text = "incoming-only-alias".to_string();
+        let mut state = WizardState::default();
+        state.step2.versions_ui.source_form = Some(form);
+        super::save_source_form(&mut state, &mut None);
+        assert!(
+            state.step2.versions_ui.source_form.is_none(),
+            "{}",
+            state.step2.scan_status
+        );
+        let saved_list = std::fs::read_to_string(&list_path).unwrap();
+        assert_eq!(promotion_entries(&saved_list), vec![expected]);
+        let saved_user = std::fs::read_to_string(user_path).unwrap();
+        let loaded =
+            crate::app::mod_downloads::load_mod_download_sources_from_texts("", &saved_user, "");
+        let main = loaded
+            .resolve_source("biodestination", Some("main"))
+            .unwrap();
+        assert_eq!(main.aliases, ["incoming-only-alias"]);
+        assert_eq!(main.github.as_deref(), Some("Edited/Repository"));
+        assert_eq!(
+            loaded.mod_name("biodestination").as_deref(),
+            Some("EEex test")
+        );
     }
 }
