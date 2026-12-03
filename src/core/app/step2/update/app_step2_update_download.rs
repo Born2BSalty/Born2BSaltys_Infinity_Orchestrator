@@ -13,55 +13,11 @@ use std::time::{Duration, Instant};
 
 use crate::app::mod_downloads;
 use crate::app::state::{DownloadOrigin, Step2UpdateAsset, WizardState};
+pub(crate) use crate::settings::working_folders::destination_key;
+use crate::settings::working_folders::destinations_overlap;
 
 static CATALOG_DESTINATIONS: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
-
-pub(crate) fn destination_key(path: &Path) -> String {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            component => normalized.push(component.as_os_str()),
-        }
-    }
-    let mut prefix = normalized.as_path();
-    let mut missing = Vec::new();
-    let mut resolved = loop {
-        if let Ok(existing) = prefix.canonicalize() {
-            break existing;
-        }
-        if let (Some(name), Some(parent)) = (prefix.file_name(), prefix.parent()) {
-            missing.push(name.to_os_string());
-            prefix = parent;
-        } else {
-            break prefix.to_path_buf();
-        }
-    };
-    for name in missing.into_iter().rev() {
-        resolved.push(name);
-    }
-    let key = resolved
-        .to_string_lossy()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase();
-    key.strip_prefix("//?/").unwrap_or(&key).to_string()
-}
-
-fn destinations_overlap(left: &str, right: &str) -> bool {
-    left == right
-        || left
-            .strip_prefix(right)
-            .is_some_and(|rest| rest.starts_with('/'))
-        || right
-            .strip_prefix(left)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
 
 pub(crate) struct CatalogDestinationLease(Vec<String>);
 
@@ -146,6 +102,7 @@ pub(crate) enum DownloadRefusal {
     AlreadyRunning,
     ArchiveDisabled,
     ArchiveFolderBlank,
+    InvalidWorkingFolders,
     NothingToDownload,
 }
 
@@ -202,6 +159,10 @@ pub(crate) fn start_step2_update_download_scoped(
     skipped: &HashSet<usize>,
     origin: DownloadOrigin,
 ) -> Result<(), DownloadRefusal> {
+    if let Err(reason) = crate::app::state_validation::validate_working_folders(&state.step1) {
+        state.step2.scan_status = reason;
+        return Err(DownloadRefusal::InvalidWorkingFolders);
+    }
     if catalog_destination_busy(&state.step1.mods_folder)
         || catalog_destination_busy(&state.step1.mods_archive_folder)
         || catalog_destination_busy(&state.step1.mods_backup_folder)
@@ -2019,5 +1980,51 @@ mod tests {
             state.step2.scan_status,
             "Download updates failed: worker disconnected"
         );
+    }
+
+    #[test]
+    fn working_folders_download_refuses_global_and_effective_overlaps_before_workers_or_writes() {
+        let root = EngineTestRoot::new();
+        for effective in [false, true] {
+            let mut state = state_for(&root, Vec::new());
+            state.step1.global_mods_folder =
+                root.path.join("global").to_string_lossy().into_owned();
+            state.step1.mods_folder = root.path.join("mods").to_string_lossy().into_owned();
+            state.step1.mods_backup_folder =
+                root.path.join("backup").to_string_lossy().into_owned();
+            if effective {
+                state
+                    .step1
+                    .mods_folder
+                    .clone_from(&state.step1.mods_archive_folder);
+            } else {
+                state.step1.global_mods_folder = root
+                    .archive_dir()
+                    .join("inside")
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            state.step2.update_selected_download_scope = Some("sentinel".to_string());
+            let mut rx = None;
+            assert!(matches!(
+                start_step2_update_download_scoped(
+                    &mut state,
+                    &mut rx,
+                    None,
+                    &HashSet::new(),
+                    DownloadOrigin::Workspace
+                ),
+                Err(DownloadRefusal::InvalidWorkingFolders)
+            ));
+            assert!(rx.is_none());
+            assert!(!state.step2.update_selected_download_running);
+            assert_eq!(
+                state.step2.update_selected_download_scope.as_deref(),
+                Some("sentinel")
+            );
+            assert!(state.step2.scan_status.contains("must be separate"));
+            assert!(!root.archive_dir().exists());
+            assert_eq!(fs::read_dir(&root.path).unwrap().count(), 0);
+        }
     }
 }

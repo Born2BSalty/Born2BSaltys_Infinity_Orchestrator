@@ -53,6 +53,7 @@ use crate::ui::settings::oauth_glue;
 use crate::ui::settings::state_settings::SettingsScreenState;
 use crate::ui::settings::validate_debounce;
 use crate::ui::shared::redesign_tokens::{REDESIGN_NAV_WIDTH_PX, ThemePalette};
+use crate::ui::shared::rename_mod_dialog::{self, RenameModState, RenameOutcome, RenameTarget};
 use crate::ui::shell::shell_chrome;
 use crate::ui::shell::shell_statusbar::RunningInstallStatus;
 use crate::ui::step5::state_step5::Step5ConsoleViewState;
@@ -316,6 +317,8 @@ pub struct OrchestratorApp {
 
     pub(crate) share_name_buffer: String,
 
+    pub(crate) rename_mod: Option<RenameModState>,
+
     #[cfg(test)]
     pub(crate) isolated_test_config_root: Option<std::path::PathBuf>,
 }
@@ -514,6 +517,7 @@ impl OrchestratorApp {
             hash_progress: Arc::new(std::sync::Mutex::new(None)),
             pending_folder_deletes: Vec::new(),
             share_name_buffer: String::new(),
+            rename_mod: None,
             #[cfg(test)]
             isolated_test_config_root: None,
         };
@@ -780,6 +784,16 @@ impl OrchestratorApp {
     }
 
     fn poll_step2_channels(&mut self) {
+        if ((self.nav == NavDestination::Install
+            && self.install_screen_state.pipeline_flags.armed())
+            || self.archive_skip_rx.is_some()
+            || self.install_screen_state.manual_downloads.extract_deferred)
+            && !crate::ui::install::stage_downloading::guard_pipeline_working_folders(self)
+        {
+            self.archive_skip_rx = None;
+            self.manual_download_rx = None;
+            return;
+        }
         let seed_watch = AddedModSeedWatch {
             scan_live: self.step2_scan_rx.is_some(),
             log_apply_pending: self.wizard_state.step2.pending_saved_log_apply,
@@ -819,12 +833,7 @@ impl OrchestratorApp {
             &mut self.release_list_rx,
         );
         crate::app::github_forks_list::poll_forks_sheet(&mut self.wizard_state, &mut self.forks_rx);
-        Self::drain_archive_skip_events(
-            &mut self.wizard_state,
-            &mut self.archive_skip_rx,
-            &mut self.install_screen_state,
-            &self.hash_progress,
-        );
+        self.drain_archive_skip_events();
         if self.nav == crate::ui::orchestrator::nav_destination::NavDestination::Install {
             crate::ui::install::stage_downloading::drain_manual_download_events(self);
         }
@@ -884,6 +893,9 @@ impl OrchestratorApp {
     }
 
     fn start_pipeline_extract(&mut self) {
+        if !crate::ui::install::stage_downloading::guard_pipeline_working_folders(self) {
+            return;
+        }
         let install_ctx_refs_path = self.install_ctx_refs_path();
         let started = app_step2_update_extract::start_step2_update_extract(
             &mut self.wizard_state,
@@ -902,6 +914,9 @@ impl OrchestratorApp {
         {
             return;
         }
+        if !crate::ui::install::stage_downloading::guard_pipeline_working_folders(self) {
+            return;
+        }
         self.install_screen_state.manual_downloads.extract_deferred = false;
         self.wizard_state.step2.update_selected_extract_running = false;
         self.start_pipeline_extract();
@@ -914,6 +929,12 @@ impl OrchestratorApp {
     }
 
     pub(crate) fn after_download_finished(&mut self) {
+        if self.wizard_state.step2.update_selected_download_origin
+            == DownloadOrigin::InstallPipeline
+            && !crate::ui::install::stage_downloading::guard_pipeline_working_folders(self)
+        {
+            return;
+        }
         match self.wizard_state.step2.update_selected_download_origin {
             DownloadOrigin::InstallPipeline
                 if self
@@ -949,17 +970,24 @@ impl OrchestratorApp {
         }
     }
 
-    fn drain_archive_skip_events(
-        wizard_state: &mut WizardState,
-        archive_skip_rx: &mut Option<
-            Receiver<crate::install_runtime::archive_skip_async::ArchiveSkipEvent>,
-        >,
-        install_screen_state: &mut crate::ui::install::state_install::InstallScreenState,
-        hash_progress: &Arc<std::sync::Mutex<Option<(usize, usize)>>>,
-    ) {
+    fn drain_archive_skip_events(&mut self) {
         use crate::install_runtime::archive_skip_async::ArchiveSkipEvent;
         use std::sync::mpsc::TryRecvError;
 
+        if self.archive_skip_rx.is_none() {
+            return;
+        }
+        if !crate::ui::install::stage_downloading::guard_pipeline_working_folders(self) {
+            self.archive_skip_rx = None;
+            return;
+        }
+        let Self {
+            wizard_state,
+            archive_skip_rx,
+            install_screen_state,
+            hash_progress,
+            ..
+        } = self;
         let Some(rx) = archive_skip_rx.as_ref() else {
             return;
         };
@@ -1252,6 +1280,13 @@ impl OrchestratorApp {
         self.tick_bio_settings(now);
     }
 
+    fn apply_frame_display_settings(&self, ctx: &egui::Context, palette: ThemePalette) {
+        ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(palette));
+        crate::app::mod_display_name::set_display_mod_names(
+            self.redesign_settings.display_mod_names,
+        );
+    }
+
     fn bio_settings_snapshot(&self) -> AppSettings {
         AppSettings {
             exe_fingerprint: self.exe_fingerprint.clone(),
@@ -1422,7 +1457,7 @@ fn refresh_source_compatibility(app: &mut OrchestratorApp) {
 impl eframe::App for OrchestratorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let palette = self.theme_palette;
-        ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(palette));
+        self.apply_frame_display_settings(ctx, palette);
         self.sync_diagnostic_mode(ctx);
 
         validate_debounce::tick(self, Instant::now());
@@ -1521,7 +1556,7 @@ impl eframe::App for OrchestratorApp {
         );
         self.drive_notifications(ctx, palette, history_clicked);
 
-        oauth_glue::render_github_popup_if_open(self, ctx);
+        self.render_popups(ctx);
 
         step5_requested_repaint |= self.start_step5_and_check_focus();
         schedule_repaint_if_needed(
@@ -1556,6 +1591,8 @@ impl OrchestratorApp {
             ISOLATED_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
         );
         let dir = std::env::temp_dir();
+        let config_root = dir.join(format!("{stem}_config"));
+        crate::platform_defaults::set_config_dir_override(Some(config_root.clone()));
         let mut app = Self::new(false);
         app.registry_store =
             RegistryStore::new_with_path(dir.join(format!("{stem}_registry.json")));
@@ -1570,8 +1607,6 @@ impl OrchestratorApp {
             step1: app.wizard_state.step1.clone().into(),
             general: app.redesign_settings.clone(),
         };
-        let config_root = dir.join(format!("{stem}_config"));
-        crate::platform_defaults::set_config_dir_override(Some(config_root.clone()));
         app.isolated_test_config_root = Some(config_root);
         app
     }
@@ -1586,6 +1621,20 @@ impl OrchestratorApp {
     }
 }
 
+fn save_mod_rename(state: &RenameModState) -> Result<(), String> {
+    let target = match state.target {
+        RenameTarget::UserFile => Some(crate::app::mod_downloads::mod_downloads_user_path()),
+        RenameTarget::ActiveModlist => state.origin_path.clone(),
+    }
+    .ok_or_else(|| "Open a modlist first".to_string())?;
+    if state.target == RenameTarget::ActiveModlist
+        && Some(&target) != crate::app::mod_downloads::active_modlist_downloads_path().as_ref()
+    {
+        return Err("The active modlist changed; reopen Rename".to_string());
+    }
+    crate::app::mod_rename::set_mod_name(&target, &state.tp2, &state.buffer)
+}
+
 impl Drop for OrchestratorApp {
     fn drop(&mut self) {
         self.catalog_runtime.cancel();
@@ -1597,6 +1646,57 @@ impl Drop for OrchestratorApp {
 }
 
 impl OrchestratorApp {
+    pub(crate) fn open_rename_mod(&mut self, tp_file: &str, target: RenameTarget) {
+        let tp2 = crate::app::mod_display_name::rename_key(tp_file);
+        let current_name = match target {
+            RenameTarget::UserFile => {
+                crate::app::mod_downloads::load_two_tier_sources().mod_name(&tp2)
+            }
+            RenameTarget::ActiveModlist => {
+                crate::app::mod_display_name::catalog_human_name(tp_file)
+            }
+        };
+        self.rename_mod = Some(RenameModState {
+            tp2,
+            buffer: current_name.unwrap_or_default(),
+            target,
+            origin_path: (target == RenameTarget::ActiveModlist)
+                .then(crate::app::mod_downloads::active_modlist_downloads_path)
+                .flatten(),
+            focus_pending: true,
+            error: None,
+        });
+    }
+
+    pub(crate) fn render_rename_mod_dialog(&mut self, ctx: &egui::Context) {
+        if self.rename_mod.as_ref().is_some_and(|state| {
+            state.target == RenameTarget::ActiveModlist
+                && state.origin_path != crate::app::mod_downloads::active_modlist_downloads_path()
+        }) {
+            self.rename_mod = None;
+        }
+        let palette = self.theme_palette;
+        let Some(state) = self.rename_mod.as_mut() else {
+            return;
+        };
+        match rename_mod_dialog::render(ctx, palette, state) {
+            RenameOutcome::Saved => match save_mod_rename(state) {
+                Ok(()) => {
+                    self.rename_mod = None;
+                    self.catalog_screen_state.loaded = false;
+                }
+                Err(error) => state.error = Some(error),
+            },
+            RenameOutcome::Cancelled => self.rename_mod = None,
+            RenameOutcome::Pending => {}
+        }
+    }
+
+    fn render_popups(&mut self, ctx: &egui::Context) {
+        oauth_glue::render_github_popup_if_open(self, ctx);
+        self.render_rename_mod_dialog(ctx);
+    }
+
     fn reconcile_scan_and_advance_log_imports(&mut self) {
         let scan_completed =
             crate::ui::workspace::step2::step2_rescan_reconcile::reconcile_on_scan_complete(self);
@@ -1689,8 +1789,151 @@ fn next_debounce_due_in(app: &OrchestratorApp) -> Option<std::time::Duration> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn working_folders_gallery_callback_skip_finished_and_disconnect_refuse_before_render() {
+        use crate::install_runtime::archive_skip::SkipSummary;
+        use crate::install_runtime::archive_skip_async::ArchiveSkipEvent;
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for queued in [false, true] {
+            let root = CallerRoot::new("callback-skip-refused");
+            let mut app = root.app();
+            app.install_screen_state.pipeline_flags.set_armed(true);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            if queued {
+                sender
+                    .send(ArchiveSkipEvent::AssetHashed {
+                        index: 0,
+                        was_skipped: true,
+                        label: "mod".to_string(),
+                        dest_display: Some(root.root.join("Archive/mod.zip").display().to_string()),
+                    })
+                    .unwrap();
+                sender
+                    .send(ArchiveSkipEvent::Finished {
+                        summary: SkipSummary::default(),
+                        skipped_indices: vec![0],
+                    })
+                    .unwrap();
+            }
+            drop(sender);
+            app.archive_skip_rx = Some(receiver);
+            app.wizard_state.step1.mods_backup_folder =
+                app.wizard_state.step1.mods_archive_folder.clone();
+            let before = root.snapshot();
+
+            app.drain_archive_skip_events();
+
+            assert!(app.install_screen_state.pipeline_arm_error.is_some());
+            assert!(app.archive_skip_rx.is_none());
+            assert!(
+                !app.install_screen_state
+                    .pipeline_flags
+                    .archive_skip_completed()
+            );
+            assert!(app.install_screen_state.skip_indices.is_empty());
+            assert!(app.install_screen_state.hashed_indices.is_empty());
+            assert_eq!(
+                app.wizard_state.step2.update_selected_downloaded_sources,
+                [] as [String; 0]
+            );
+            assert_eq!(root.snapshot(), before);
+        }
+    }
+
+    #[test]
+    fn working_folders_gallery_callback_queued_download_finished_refuses_extract() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("callback-download-refused");
+        let mut app = root.app();
+        app.install_screen_state.pipeline_flags.set_armed(true);
+        app.wizard_state.step2.update_selected_download_origin = DownloadOrigin::InstallPipeline;
+        app.step2_update_download_rx = Some(finished_download_channel());
+        app.wizard_state.step1.mods_backup_folder =
+            app.wizard_state.step1.mods_archive_folder.clone();
+        let before = root.snapshot();
+
+        app.poll_step2_channels();
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(app.step2_update_download_rx.is_none());
+        assert!(app.step2_update_extract_rx.is_none());
+        assert!(!app.install_screen_state.manual_downloads.extract_deferred);
+        assert!(!app.wizard_state.step2.update_selected_extract_running);
+        assert_eq!(root.snapshot(), before);
+    }
+
+    #[test]
+    fn working_folders_gallery_callback_direct_finish_refuses_manual_defer() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("callback-direct-refused");
+        let mut app = root.app();
+        app.wizard_state.step2.update_selected_download_origin = DownloadOrigin::InstallPipeline;
+        app.install_screen_state.manual_downloads.rows = vec![waiting_manual_row()];
+        app.wizard_state.step1.mods_backup_folder =
+            app.wizard_state.step1.mods_archive_folder.clone();
+        let before = root.snapshot();
+
+        app.after_download_finished();
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(!app.install_screen_state.manual_downloads.extract_deferred);
+        assert!(!app.wizard_state.step2.update_selected_extract_running);
+        assert!(app.step2_update_extract_rx.is_none());
+        assert_eq!(root.snapshot(), before);
+    }
+
+    #[test]
+    fn working_folders_gallery_callback_deferred_extract_rechecks_edited_paths() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("callback-deferred-refused");
+        let mut app = root.app();
+        app.install_screen_state.pipeline_flags.set_armed(true);
+        app.install_screen_state.manual_downloads.extract_deferred = true;
+        app.wizard_state.step2.update_selected_download_origin = DownloadOrigin::InstallPipeline;
+        app.wizard_state.step1.mods_backup_folder =
+            app.wizard_state.step1.mods_archive_folder.clone();
+        let before = root.snapshot();
+
+        app.start_deferred_extract_once();
+
+        assert!(app.install_screen_state.pipeline_arm_error.is_some());
+        assert!(app.install_screen_state.manual_downloads.extract_deferred);
+        assert!(app.step2_update_extract_rx.is_none());
+        assert!(!app.wizard_state.step2.update_selected_extract_running);
+        assert_eq!(root.snapshot(), before);
+    }
     use super::*;
     use std::sync::mpsc::TryRecvError;
+
+    #[test]
+    fn an_isolated_app_starts_up_inside_its_own_config_dir() {
+        let app = OrchestratorApp::new_isolated_for_test("isolated_startup");
+        let root = app.isolated_test_config_root.clone().unwrap();
+        assert_eq!(
+            crate::platform_defaults::app_config_dir(),
+            Some(root.clone())
+        );
+        assert!(
+            root.join(crate::platform_defaults::CONFIG_USER_FOLDER)
+                .join(crate::app::mod_downloads::MOD_DOWNLOADS_USER_FILE_NAME)
+                .is_file()
+        );
+        assert_eq!(app.redesign_settings, RedesignSettings::default());
+        drop(app);
+        assert!(!root.exists());
+    }
 
     #[test]
     fn source_probe_waits_for_the_bgee_source_debounce() {
@@ -1746,6 +1989,44 @@ mod tests {
             .map_or_else(|_| String::new(), |s| s.general.user_name);
         assert_eq!(real_after, real_before);
         assert_ne!(real_after, probe);
+    }
+
+    #[test]
+    fn working_folders_autosave_and_exit_flush_retain_last_good_settings_until_corrected() {
+        let mut app = OrchestratorApp::new_isolated_for_test("working_folders_persistence");
+        let root = app
+            .isolated_test_config_root
+            .as_ref()
+            .unwrap()
+            .join("working");
+        app.wizard_state.step1.global_mods_folder =
+            root.join("Mods").to_string_lossy().into_owned();
+        app.wizard_state.step1.mods_archive_folder =
+            root.join("Archive").to_string_lossy().into_owned();
+        app.wizard_state.step1.mods_backup_folder =
+            root.join("Backup").to_string_lossy().into_owned();
+        app.flush_all_now();
+        let good = std::fs::read(app.settings_store.path()).unwrap();
+        let last_saved = app.bio_settings_last_saved.clone();
+        app.wizard_state
+            .step1
+            .mods_archive_folder
+            .clone_from(&app.wizard_state.step1.global_mods_folder);
+        let now = Instant::now();
+        app.tick_bio_settings(now);
+        app.tick_bio_settings(now + Duration::from_secs(2));
+        app.flush_all_now();
+        assert_eq!(std::fs::read(app.settings_store.path()).unwrap(), good);
+        assert_eq!(app.bio_settings_last_saved, last_saved);
+        app.wizard_state.step1.mods_archive_folder =
+            root.join("FixedArchive").to_string_lossy().into_owned();
+        app.tick_bio_settings(now + Duration::from_secs(4));
+        assert_eq!(
+            app.settings_store.load().unwrap().step1.mods_archive_folder,
+            app.wizard_state.step1.mods_archive_folder
+        );
+        assert_ne!(std::fs::read(app.settings_store.path()).unwrap(), good);
+        assert!(!root.exists());
     }
 
     #[test]
@@ -2158,6 +2439,7 @@ mod tests {
             }];
         app.install_screen_state.manual_downloads.rows =
             vec![crate::ui::install::state_install::ManualDownloadRow {
+                tp_file: String::new(),
                 label: "Ascension".to_string(),
                 from: "nexusmods.com".to_string(),
                 page_url: String::new(),
@@ -2235,6 +2517,7 @@ mod tests {
             }];
         app.install_screen_state.manual_downloads.rows =
             vec![crate::ui::install::state_install::ManualDownloadRow {
+                tp_file: String::new(),
                 label: "Ascension".to_string(),
                 from: "nexusmods.com".to_string(),
                 page_url: String::new(),
@@ -2277,6 +2560,7 @@ mod tests {
         let mut app = OrchestratorApp::new_isolated_for_test("manualdl-defer-finish");
         app.install_screen_state.manual_downloads.rows =
             vec![crate::ui::install::state_install::ManualDownloadRow {
+                tp_file: String::new(),
                 label: "Ascension".to_string(),
                 from: "nexusmods.com".to_string(),
                 page_url: String::new(),
@@ -2392,6 +2676,7 @@ mod tests {
 
     fn waiting_manual_row() -> crate::ui::install::state_install::ManualDownloadRow {
         crate::ui::install::state_install::ManualDownloadRow {
+            tp_file: String::new(),
             label: "Ascension".to_string(),
             from: "nexusmods.com".to_string(),
             page_url: String::new(),

@@ -370,17 +370,93 @@ pub(crate) fn preview_modlist_share_code(code: &str) -> Result<ModlistSharePrevi
     share_preview(&decode_share_payload(code)?)
 }
 
+pub(crate) fn project_import_step1(
+    step1: &crate::app::state::Step1State,
+    code: &str,
+) -> Result<crate::app::state::Step1State, String> {
+    let payload = decode_share_payload(code)?;
+    share_preview(&payload)?;
+    Ok(project_payload_step1(step1, &payload))
+}
+
+fn project_payload_step1(
+    step1: &crate::app::state::Step1State,
+    payload: &ModlistSharePayload,
+) -> crate::app::state::Step1State {
+    let mut step1 = step1.clone();
+    step1.game_install.clone_from(&payload.game_install);
+    step1.install_mode =
+        crate::app::state::Step1State::normalize_install_mode(&payload.install_mode).to_string();
+    step1.sync_install_mode_flags();
+    step1
+}
+
+#[cfg(test)]
+mod working_folder_import_proposal_tests {
+    use super::*;
+    use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+
+    #[test]
+    fn working_folders_import_proposal_has_no_import_effects_and_matches_real_import() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("import-proposal");
+        let mut state = WizardState {
+            step1: root.step1(),
+            ..Default::default()
+        };
+        state.step1.bgee_log_folder = root.root.join("bgee-log").to_string_lossy().into_owned();
+        state.step1.bg2ee_log_folder = root.root.join("bg2ee-log").to_string_lossy().into_owned();
+        let active = root.root.join("active");
+        std::fs::create_dir(&active).expect("owned active list");
+        std::fs::write(active.join("sentinel"), b"preserved active list").expect("sentinel");
+        crate::app::mod_downloads::set_active_modlist_dir(Some(active.clone()));
+        let code = encode_share_payload_text(&serde_json::json!({
+            "format_version": 1,
+            "game_install": "BG2EE",
+            "install_mode": "start_from_scratch",
+            "weidu_logs": { "bg2ee": "~MOD/MOD.TP2~ #0 #0 // Fixture component" },
+            "source_overrides": { "mod_downloads_user_toml": "format = 2\n" },
+            "installed_refs": { "mod_installed_refs_toml": "format_version = 1\n" },
+            "mod_configs": { "files": [{ "tp2": "mod", "source_id": "fixture", "relative_path": "fixture.ini", "base64_data": "b3duZWQ=" }] }
+        }).to_string()).expect("valid effect-bearing payload");
+        let files = root.snapshot();
+        let original = state.step1.clone();
+        let proposed = project_import_step1(&state.step1, &code).expect("pure proposal");
+        assert_eq!(state.step1, original);
+        assert_eq!(root.snapshot(), files);
+        assert_eq!(
+            crate::app::mod_downloads::active_modlist_dir(),
+            Some(active.clone())
+        );
+        assert_eq!(proposed.game_install, "BG2EE");
+        assert_eq!(
+            proposed.install_mode,
+            crate::app::state::Step1State::INSTALL_MODE_BUILD_FROM_SCANNED_MODS
+        );
+        assert_eq!(proposed.mods_archive_folder, original.mods_archive_folder);
+        assert_eq!(proposed.mods_backup_folder, original.mods_backup_folder);
+        import_modlist_share_code(&mut state, &code).expect("actual owned import");
+        assert_eq!(state.step1, proposed);
+        assert!(crate::app::modlist_config_files::pending_mod_configs_path().is_file());
+        assert!(active.join("mod_downloads_user.toml").is_file());
+        assert!(crate::app::app_step2_update_source_refs::installed_source_refs_path().is_file());
+        assert!(root.root.join("bg2ee-log/weidu.log").is_file());
+        assert_eq!(
+            std::fs::read(active.join("sentinel")).expect("sentinel"),
+            b"preserved active list"
+        );
+    }
+}
+
 pub(crate) fn import_modlist_share_code(
     state: &mut WizardState,
     code: &str,
 ) -> Result<ModlistSharePreview, String> {
     let payload = decode_share_payload(code)?;
     let preview = share_preview(&payload)?;
-    let mut step1 = state.step1.clone();
-    step1.game_install.clone_from(&payload.game_install);
-    step1.install_mode =
-        crate::app::state::Step1State::normalize_install_mode(&payload.install_mode).to_string();
-    step1.sync_install_mode_flags();
+    let step1 = project_payload_step1(&state.step1, &payload);
     let shared_answers = shared_answer_book(&step1, &preview.answers)?;
     crate::app::modlist_config_files::save_pending_mod_configs(&payload.mod_configs.files)?;
     write_imported_weidu_logs(&step1, &payload)?;
@@ -396,7 +472,14 @@ pub(crate) fn import_modlist_share_code(
                     .map_err(|err| format!("create per-modlist dir failed: {err}"))?;
             }
             let migrated_text = migrate_share_import_text(text)?;
-            write_text_file(pin_path, &migrated_text)?;
+            toml::from_str::<crate::app::mod_downloads::ModDownloadsFile>(&migrated_text)
+                .map_err(|error| format!("invalid imported download sources: {error}"))?;
+            let imported_text = if pin_path.try_exists().map_err(|error| error.to_string())? {
+                migrated_text
+            } else {
+                crate::app::mod_downloads::new_mod_downloads_text(&migrated_text)?
+            };
+            write_text_file(pin_path, &imported_text)?;
         } else {
             warn!(
                 target = "share",
@@ -1565,7 +1648,10 @@ pub(crate) fn build_resolved_source_overrides_from_texts(
             installed_ids.get(&normalized_tp2).map(String::as_str),
             installed_ref.map(String::as_str),
         );
-        let block = serialize_resolved_mod(&mod_state.tp_file, &mod_state.name, &source);
+        let shown_name = Some(source.name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&mod_state.name);
+        let block = serialize_resolved_mod(&mod_state.tp_file, shown_name, &source);
         if !toml_out.is_empty() {
             toml_out.push_str("\n\n");
         }
@@ -2510,6 +2596,77 @@ mod tests {
         crate::app::app_step2_update_source_refs::ModSourceRefsFile::default()
     }
 
+    const SHARED_CATALOG: &str = "format = 2\n\n[[mods]]\nname = \"Catalog Name\"\ntp2 = \"sharedmod\"\n\n  [[mods.sources]]\n  id = \"main\"\n  type = \"url\"\n  url = \"https://example.test/sharedmod.zip\"\n";
+
+    fn rename_text(name: &str) -> String {
+        format!("format = 2\n\n[[mods]]\nname = \"{name}\"\ntp2 = \"sharedmod\"\n")
+    }
+
+    fn exported_with_user_rename(name: &str) -> String {
+        let mut state = WizardState::default();
+        state.step2.bgee_mods = vec![make_step2_mod("sharedmod", "sharedmod")];
+        build_resolved_source_overrides_from_texts(
+            &state,
+            SHARED_CATALOG,
+            &rename_text(name),
+            "",
+            &no_refs(),
+        )
+        .expect("resolve")
+        .toml
+        .expect("the mod is exported")
+    }
+
+    fn exported_names(toml_text: &str) -> Vec<String> {
+        toml::from_str::<toml::Table>(toml_text)
+            .unwrap()
+            .get("mods")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("name").and_then(toml::Value::as_str))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn share_export_carries_the_shown_name() {
+        assert_eq!(
+            exported_names(&exported_with_user_rename("Sharer Name")),
+            vec!["Sharer Name"]
+        );
+    }
+
+    #[test]
+    fn share_import_shows_the_sharers_name_over_a_local_rename() {
+        let shared = exported_with_user_rename("Sharer Name");
+        let local_user = rename_text("Local Name");
+        let list_text = match crate::app::mod_downloads_migrate::migrate_source_text(
+            &shared,
+            SHARED_CATALOG,
+            &local_user,
+            crate::app::mod_downloads_migrate::MigrateTier::Modlist,
+        ) {
+            crate::app::mod_downloads_migrate::MigrateResult::Unchanged => shared,
+            crate::app::mod_downloads_migrate::MigrateResult::Rewritten(text) => text,
+            crate::app::mod_downloads_migrate::MigrateResult::Unparseable(err) => panic!("{err}"),
+        };
+
+        let load = crate::app::mod_downloads::load_mod_download_sources_from_texts(
+            SHARED_CATALOG,
+            &local_user,
+            &list_text,
+        );
+
+        assert_eq!(load.mod_name("sharedmod").as_deref(), Some("Sharer Name"));
+        assert_eq!(
+            crate::app::mod_display_name::human_names_from_load(&load)
+                .get("sharedmod")
+                .map(String::as_str),
+            Some("Sharer Name")
+        );
+    }
+
     struct FolderRefsRoot(std::path::PathBuf);
 
     impl FolderRefsRoot {
@@ -3118,6 +3275,274 @@ mod tests {
         );
     }
 
+    struct PromotionShareRoot {
+        root: PathBuf,
+        config_roots: Vec<PathBuf>,
+    }
+
+    impl PromotionShareRoot {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            Self {
+                root: std::env::temp_dir().join(format!(
+                    "bio_promotion_share_{}_{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                )),
+                config_roots: Vec::new(),
+            }
+        }
+
+        fn activate(&mut self, label: &str) -> PathBuf {
+            let config = self.root.join(label);
+            let list = config.join("modlists/shared");
+            self.config_roots.push(config.clone());
+            crate::platform_defaults::set_config_dir_override(Some(config));
+            crate::app::mod_downloads::set_active_modlist_dir(Some(list.clone()));
+            std::fs::create_dir_all(&list).unwrap();
+            list
+        }
+    }
+
+    impl Drop for PromotionShareRoot {
+        fn drop(&mut self) {
+            for config in &self.config_roots {
+                crate::platform_defaults::clear_config_dir_override_if(config);
+            }
+            crate::app::mod_downloads::set_active_modlist_dir(None);
+            crate::app::mod_display_name::invalidate_names();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn write_promotion_share_user(text: &str) -> PathBuf {
+        let path = crate::app::mod_downloads::mod_downloads_user_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        crate::app::mod_display_name::invalidate_names();
+        path
+    }
+
+    #[test]
+    fn promotion_share_fixture_restores_config_and_cleans_roots_after_unwind() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ambient = AmbientGuard::acquire();
+        let previous_config = crate::platform_defaults::app_config_dir();
+        for unwind in [false, true] {
+            let path = std::cell::RefCell::new(None);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut root = PromotionShareRoot::new();
+                *path.borrow_mut() = Some(root.root.clone());
+                let list = root.activate("sharer");
+                std::fs::write(list.join("partial-output"), "fixture").unwrap();
+                root.activate("recipient");
+                assert!(!unwind, "controlled sharing fixture unwind");
+            }));
+            assert_eq!(result.is_err(), unwind);
+            assert!(!path.into_inner().unwrap().exists());
+            assert_eq!(crate::platform_defaults::app_config_dir(), previous_config);
+        }
+    }
+
+    fn promotion_share_state(list: &Path, fallback: &str) -> WizardState {
+        let mut state = state_with_one_bgee_component();
+        state.step1.game_install = "BGEE".to_string();
+        state.step1.install_mode = "start_from_scratch".to_string();
+        state.step1.bgee_log_folder = list.to_string_lossy().to_string();
+        state.step1.mods_folder = list.join("mods").to_string_lossy().to_string();
+        state.step2.bgee_mods = vec![
+            make_step2_mod("biosharedpromotion", "Stale local label"),
+            make_step2_mod(fallback, "Default-only mod"),
+        ];
+        state.step3.bgee_items[0].tp_file =
+            "BIOSHAREDPROMOTION/SETUP-BIOSHAREDPROMOTION.TP2".to_string();
+        let mut fallback_item = state.step3.bgee_items[0].clone();
+        fallback_item.tp_file = format!("{fallback}/{fallback}.tp2");
+        fallback_item.selected_order = 2;
+        state.step3.bgee_items.push(fallback_item);
+        state
+    }
+
+    fn assert_promotion_shared_source(
+        load: &crate::app::mod_downloads::ModDownloadsLoad,
+        expected: &crate::app::mod_downloads::ModDownloadSource,
+    ) {
+        let source = load
+            .sources
+            .iter()
+            .find(|source| source.tp2 == expected.tp2 && source.source_id == expected.source_id)
+            .unwrap();
+        assert_eq!(source.name, expected.name);
+        assert_eq!(source.url, expected.url);
+        assert_eq!(source.github, expected.github);
+        assert_eq!(source.commit, expected.commit);
+        assert_eq!(source.tag, expected.tag);
+        assert_eq!(source.branch, expected.branch);
+        assert_eq!(source.aliases, expected.aliases);
+        assert_eq!(source.config_files, expected.config_files);
+        assert_eq!(
+            load.mod_name(&expected.tp2).as_deref(),
+            Some(expected.name.as_str())
+        );
+    }
+
+    fn promotion_share_form(
+        seed: &crate::app::mod_downloads::ModDownloadSource,
+    ) -> crate::app::source_form::SourceForm {
+        let mut form = crate::app::source_form::from_source(
+            seed,
+            crate::app::source_form::SourceFormIdentity::default(),
+            crate::app::step2_action::ModSourceEditDestination::GlobalDefault,
+            "biosharedpromotion",
+        );
+        form.name = "Shared global display".to_string();
+        form.repo = "Sharer/Promoted".to_string();
+        form.follow = crate::app::source_form::Follow::Commit;
+        form.commit = "promoted-commit".to_string();
+        form
+    }
+
+    fn promoted_sharer_fixture(
+        root: &mut PromotionShareRoot,
+    ) -> (
+        WizardState,
+        crate::app::mod_downloads::ModDownloadSource,
+        crate::app::mod_downloads::ModDownloadSource,
+    ) {
+        let sharer_list = root.activate("sharer");
+        let catalog = crate::app::mod_downloads::load_two_tier_sources();
+        let fallback = catalog
+            .sources
+            .iter()
+            .find(|source| {
+                source.source_default
+                    && source.config_files.is_empty()
+                    && crate::app::mod_downloads::source_is_valid(source)
+            })
+            .unwrap()
+            .clone();
+        let original = "format = 2\n[[mods]]\nname = \"List label\"\ntp2 = \"biosharedpromotion\"\naliases = [\"shared-promotion-alias\"]\nconfig_files = [\"config/settings.ini\"]\n[[mods.sources]]\nid = \"main\"\ntype = \"github\"\nrepo = \"List/Repository\"\nurl = \"https://github.com/List/Repository\"\ncommit = \"list-pin\"\ndefault = true\n";
+        write_promotion_share_user("format = 2\n");
+        let sharer_path = sharer_list.join("mod_downloads_user.toml");
+        std::fs::write(&sharer_path, original).unwrap();
+        let seed = crate::app::mod_downloads::load_mod_download_sources()
+            .find_sources("biosharedpromotion")[0]
+            .clone();
+        let form = promotion_share_form(&seed);
+        let mut sharer = promotion_share_state(&sharer_list, &fallback.tp2);
+        let mod_dir = sharer_list.join("mods/biosharedpromotion");
+        std::fs::create_dir_all(mod_dir.join("config")).unwrap();
+        std::fs::write(
+            mod_dir.join("setup-biosharedpromotion.tp2"),
+            "BACKUP ~backup~\n",
+        )
+        .unwrap();
+        std::fs::write(mod_dir.join("config/settings.ini"), "setting=shared\n").unwrap();
+        sharer.step2.bgee_mods[0].tp2_path = mod_dir
+            .join("setup-biosharedpromotion.tp2")
+            .to_string_lossy()
+            .to_string();
+        crate::app::app_step2_router::save_global_source_form(&mut sharer, &form).unwrap();
+        let remaining: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&sharer_path).unwrap()).unwrap();
+        assert_eq!(
+            remaining
+                .get("mods")
+                .and_then(toml::Value::as_array)
+                .map_or(0, Vec::len),
+            0
+        );
+        let effective = crate::app::mod_downloads::load_mod_download_sources();
+        let promoted = effective.find_sources("biosharedpromotion")[0].clone();
+        assert_eq!(promoted.name, "Shared global display");
+        assert_eq!(promoted.github.as_deref(), Some("Sharer/Promoted"));
+        assert_eq!(promoted.commit.as_deref(), Some("promoted-commit"));
+        (sharer, promoted, fallback)
+    }
+
+    #[test]
+    fn promotion_share_transport_keeps_effective_global_names_and_sources_without_list_blocks() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ambient = AmbientGuard::acquire();
+        let mut root = PromotionShareRoot::new();
+        let (sharer, promoted, fallback) = promoted_sharer_fixture(&mut root);
+        let code = export_modlist_share_code(&sharer).unwrap();
+        let payload = decode_share_payload(&code).unwrap();
+        let exported = payload
+            .source_overrides
+            .mod_downloads_user_toml
+            .as_deref()
+            .unwrap();
+        let exported_load =
+            crate::app::mod_downloads::load_mod_download_sources_from_texts("", exported, "");
+        assert_promotion_shared_source(&exported_load, &promoted);
+        assert_promotion_shared_source(&exported_load, &fallback);
+        assert_promotion_recipient_import(&mut root, &code, &promoted, &fallback);
+    }
+
+    fn assert_promotion_recipient_import(
+        root: &mut PromotionShareRoot,
+        code: &str,
+        promoted: &crate::app::mod_downloads::ModDownloadSource,
+        fallback: &crate::app::mod_downloads::ModDownloadSource,
+    ) {
+        let template =
+            crate::app::mod_downloads::user_mod_downloads_content().replace("\r\n", "\n");
+        for existing in [false, true] {
+            let list = root.activate(if existing {
+                "existing-recipient"
+            } else {
+                "recipient"
+            });
+            let local = format!(
+                "format = 2\n[[mods]]\nname = \"Recipient local name\"\ntp2 = \"{}\"\n[[mods.sources]]\nid = \"{}\"\ntype = \"github\"\nrepo = \"Recipient/Other\"\nurl = \"https://github.com/Recipient/Other\"\ncommit = \"recipient-pin\"\n\n[[mods]]\nname = \"Recipient default override\"\ntp2 = \"{}\"\n[[mods.sources]]\nid = \"{}\"\ntype = \"url\"\nurl = \"https://example.invalid/recipient.zip\"\n",
+                promoted.tp2, promoted.source_id, fallback.tp2, fallback.source_id
+            );
+            let user_path = write_promotion_share_user(&local);
+            let path = list.join("mod_downloads_user.toml");
+            if existing {
+                std::fs::write(
+                    &path,
+                    "format = 2\n[[mods]]\ntp2 = \"old-imported\"\nname = \"Old\"\n",
+                )
+                .unwrap();
+            }
+            let mut recipient = promotion_share_state(&list, &fallback.tp2);
+            import_modlist_share_code(&mut recipient, code).unwrap();
+            assert_eq!(std::fs::read_to_string(&user_path).unwrap(), local);
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\r\n", "\n");
+            assert_eq!(text.starts_with(&template), !existing);
+            assert_eq!(
+                text.lines()
+                    .filter(|line| line.trim() == "format = 2")
+                    .count(),
+                1
+            );
+            let parsed: toml::Value = toml::from_str(&text).unwrap();
+            assert!(
+                parsed["mods"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|entry| entry["tp2"].as_str() != Some("examplemod")
+                        && entry["tp2"].as_str() != Some("old-imported"))
+            );
+            if !existing {
+                assert_eq!(text.matches("# BIO download cheat sheet").count(), 1);
+            }
+            let imported = crate::app::mod_downloads::load_mod_download_sources();
+            assert_promotion_shared_source(&imported, promoted);
+            assert_promotion_shared_source(&imported, fallback);
+        }
+    }
+
     struct ShareImportTestRoot {
         root: std::path::PathBuf,
         config_dir: std::path::PathBuf,
@@ -3162,11 +3587,11 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = ShareImportTestRoot::new("marker");
-        std::fs::write(
-            root.config_dir.join("mod_downloads_user.toml"),
-            "format = 2\n\n",
-        )
-        .unwrap();
+        let user_dir = root
+            .config_dir
+            .join(crate::platform_defaults::CONFIG_USER_FOLDER);
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(user_dir.join("mod_downloads_user.toml"), "format = 2\n\n").unwrap();
 
         let mut state = state_with_one_bgee_component();
         state.step2.bgee_mods = vec![make_step2_mod("moda", "ModA")];

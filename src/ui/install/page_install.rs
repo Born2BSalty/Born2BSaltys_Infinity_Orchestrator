@@ -286,6 +286,14 @@ fn paste_stage(
 }
 
 fn begin_install(orchestrator: &mut OrchestratorApp) -> InstallStage {
+    let inputs = stage_downloading::LivePipelineInputs::from(orchestrator);
+    if let Err(reason) = stage_downloading::validate_pipeline_proposal(orchestrator, &inputs) {
+        stage_downloading::set_pipeline_arm_error(orchestrator, &reason);
+        orchestrator.notification_manager.error(reason);
+        orchestrator.install_screen_state.drawer.open = Some(DrawerKind::Install);
+        return InstallStage::Details;
+    }
+    orchestrator.install_screen_state.pipeline_arm_error = None;
     refresh_source_compat_issue(
         &mut orchestrator.install_screen_state,
         &orchestrator.wizard_state.step1,
@@ -651,6 +659,81 @@ fn answer_language_issue(
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn working_folders_begin_install_refuses_before_reinstall_persistence() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for prospective in [false, true] {
+            let root = CallerRoot::new("begin-reinstall");
+            let mut app = root.app();
+            let destination = root.root.join("destination");
+            let destination_text = destination.to_string_lossy().into_owned();
+            let code = crate::app::modlist_share::encode_share_payload_text(
+                &serde_json::json!({"format_version": 1, "game_install": "BGEE",
+                    "install_mode": "start_from_scratch", "weidu_logs": {
+                        "bgee": "~MOD/MOD.TP2~ #0 #0 // A component"
+                    }, "name": "List"})
+                .to_string(),
+            )
+            .unwrap();
+            app.install_screen_state.parsed_preview =
+                Some(preview_modlist_share_code(&code).unwrap());
+            app.install_screen_state.import_code = code;
+            app.install_screen_state.destination = destination_text.clone();
+            app.registry
+                .entries
+                .push(crate::registry::model::ModlistEntry {
+                    id: "REINSTALL001".to_string(),
+                    name: "List".to_string(),
+                    destination_folder: destination_text,
+                    state: crate::registry::model::ModlistState::Installed,
+                    ..Default::default()
+                });
+            app.registry_store.save(&app.registry).unwrap();
+            app.pending_reinstall_id = Some("REINSTALL001".to_string());
+            if prospective {
+                app.wizard_state.step1.mods_backup_folder = destination
+                    .join("mods/backup")
+                    .to_string_lossy()
+                    .into_owned();
+            } else {
+                app.wizard_state.step1.mods_archive_folder =
+                    app.wizard_state.step1.global_mods_folder.clone();
+            }
+            let before = root.snapshot();
+
+            assert_eq!(begin_install(&mut app), InstallStage::Details);
+
+            assert!(app.install_screen_state.pipeline_arm_error.is_some());
+            assert_eq!(app.pending_reinstall_id.as_deref(), Some("REINSTALL001"));
+            assert_eq!(
+                app.registry.find("REINSTALL001").unwrap().state,
+                crate::registry::model::ModlistState::Installed
+            );
+            assert!(app.active_install_modlist_id.is_none());
+            assert!(!app.install_screen_state.pipeline_flags.armed());
+            assert_eq!(root.snapshot(), before);
+        }
+    }
+
+    fn working_install_code(game: &str, version: Option<&str>, log: &str) -> String {
+        let logs = if game == "BG2EE" {
+            serde_json::json!({"bg2ee": log})
+        } else {
+            serde_json::json!({"bgee": log})
+        };
+        crate::app::modlist_share::encode_share_payload_text(
+            &serde_json::json!({
+                "format_version": 1, "game_install": game, "game_version": version,
+                "install_mode": "custom", "weidu_logs": logs
+            })
+            .to_string(),
+        )
+        .unwrap()
+    }
 
     fn orch_for_install_test() -> OrchestratorApp {
         OrchestratorApp::new_isolated_for_test("pageinstalltest")
@@ -1057,12 +1140,21 @@ mod tests {
 
     #[test]
     fn begin_install_rechecks_the_game_version() {
-        let fixture = GameVersionFixture::new("begin_install_stale");
-        fixture.write_key(b"data/PATCH27.bif");
-
-        let mut app = orch_for_install_test();
-        app.wizard_state.step1.bg2ee_game_folder = fixture.path.to_string_lossy().into_owned();
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("begin_install_rechecks_the_game_version");
+        let game = root.root.join("game");
+        std::fs::create_dir(&game).unwrap();
+        std::fs::write(game.join("chitin.key"), b"data/PATCH27.bif").unwrap();
+        let mut app = root.app();
+        app.wizard_state.step1.bg2ee_game_folder = game.to_string_lossy().into_owned();
+        app.install_screen_state.import_code =
+            working_install_code("BG2EE", Some("2.6"), "~MOD/MOD.TP2~ #0 #0 // A component");
         app.install_screen_state.parsed_preview = Some(versioned_preview("BG2EE", Some("2.6")));
+        app.install_screen_state.destination =
+            root.root.join("destination").to_string_lossy().into_owned();
 
         let stage = begin_install(&mut app);
 
@@ -1076,15 +1168,21 @@ mod tests {
 
     #[test]
     fn begin_install_proceeds_on_the_matching_version() {
-        let fixture = GameVersionFixture::new("begin_install_matching");
-        fixture.write_key(b"data/PATCH26.BIF");
-
-        let mut app = orch_for_install_test();
-        app.wizard_state.step1.bg2ee_game_folder = fixture.path.to_string_lossy().into_owned();
-        app.install_screen_state.import_code = "BIO-MODLIST-V1:STUB".to_string();
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("begin_install_proceeds_on_the_matching_version");
+        let game = root.root.join("game");
+        std::fs::create_dir(&game).unwrap();
+        std::fs::write(game.join("chitin.key"), b"data/PATCH26.BIF").unwrap();
+        let mut app = root.app();
+        app.wizard_state.step1.bg2ee_game_folder = game.to_string_lossy().into_owned();
+        app.install_screen_state.import_code =
+            working_install_code("BG2EE", Some("2.6"), "~MOD/MOD.TP2~ #0 #0 // A component");
         app.install_screen_state.parsed_preview = Some(versioned_preview("BG2EE", Some("2.6")));
-        app.install_screen_state.review.name = "Tactical EET".to_string();
-        app.install_screen_state.destination = "D:\\eet install".to_string();
+        app.install_screen_state.destination =
+            root.root.join("destination").to_string_lossy().into_owned();
 
         let stage = begin_install(&mut app);
 
@@ -1512,56 +1610,27 @@ mod tests {
     #[test]
     fn begin_install_proceeds_past_an_info_notice() {
         use crate::app::compat_dlc_source::{SourceNoticeSeverity, refresh_source_check};
-        use crate::app::modlist_share::ModlistSharePreview;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
-        let source = std::env::temp_dir().join(format!(
-            "bio-page-install-info-source-{}-{}",
-            std::process::id(),
-            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&source).expect("create source fixture");
-        std::fs::write(source.join("sod-dlc.zip"), b"synthetic archive fixture")
-            .expect("write synthetic archive");
-        let destination = std::env::temp_dir().join(format!(
-            "bio-page-install-info-dest-{}-{}",
-            std::process::id(),
-            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&destination).expect("create destination fixture");
-
-        let mut app = orch_for_install_test();
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("begin-install-info-source");
+        let source = root.root.join("source");
+        let destination = root.root.join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("sod-dlc.zip"), b"synthetic archive fixture").unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        let mut app = root.app();
         app.wizard_state.step1.bgee_game_folder = source.to_string_lossy().into_owned();
         app.wizard_state.step1.game_install = "BGEE".to_string();
         assert!(refresh_source_check(&mut app.wizard_state.step1));
-
-        app.install_screen_state.import_code = "BIO-MODLIST-V1:STUB".to_string();
-        app.install_screen_state.parsed_preview = Some(ModlistSharePreview {
-            parser_choice_phrases: Vec::new(),
-            parser_recognition_rules: std::collections::BTreeMap::new(),
-            bio_version: String::new(),
-            game_install: "BGEE".to_string(),
-            game_version: None,
-            install_mode: "custom".to_string(),
-            bgee_entries: 0,
-            bg2ee_entries: 0,
-            has_source_overrides: false,
-            has_installed_refs: false,
-            bgee_log_text: "~DLCMERGER/SETUP-DLCMERGER.TP2~ #0 #1 // DLC Merger: v1\n~CDTWEAKS/SETUP-CDTWEAKS.TP2~ #0 #2010 // x: v1".to_string(),
-            bg2ee_log_text: String::new(),
-            source_overrides_text: String::new(),
-            installed_refs_text: String::new(),
-            mod_config_count: 0,
-            mod_configs_text: String::new(),
-            allow_auto_install: true,
-            name: None,
-            author: None,
-            description: None,
-            forked_from: Vec::new(),
-            unresolved_mods: Vec::new(),
-            answers: crate::app::share_answers::ShareAnswers::default(),
-        });
+        let code = working_install_code(
+            "BGEE",
+            None,
+            "~DLCMERGER/SETUP-DLCMERGER.TP2~ #0 #1 // DLC Merger: v1\n~CDTWEAKS/SETUP-CDTWEAKS.TP2~ #0 #2010 // x: v1",
+        );
+        app.install_screen_state.parsed_preview = Some(preview_modlist_share_code(&code).unwrap());
+        app.install_screen_state.import_code = code;
         app.install_screen_state.review.name = "Tactical EET".to_string();
         app.install_screen_state.destination = destination.to_string_lossy().into_owned();
         app.install_screen_state.review.modify = false;
@@ -1578,9 +1647,6 @@ mod tests {
                 .map(|notice| notice.severity),
             Some(SourceNoticeSeverity::Info)
         );
-
-        std::fs::remove_dir_all(&source).expect("clean up source fixture");
-        std::fs::remove_dir_all(&destination).expect("clean up destination fixture");
     }
 
     #[test]

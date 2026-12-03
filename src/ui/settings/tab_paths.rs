@@ -12,6 +12,10 @@ use crate::ui::shared::redesign_tokens::{ThemePalette, redesign_text_faint, rede
 
 pub fn render(ui: &mut egui::Ui, orchestrator: &mut OrchestratorApp) {
     let palette = orchestrator.theme_palette;
+    validate_now::refresh_working_folders(
+        &orchestrator.wizard_state.step1,
+        &mut orchestrator.settings_screen_state.path_validation_results,
+    );
 
     section_header(ui, palette, "GAME SOURCES");
     path_row_for_field(
@@ -78,7 +82,7 @@ fn path_row_for_field(
         .path_validation_results
         .fields
         .get(field);
-    let (hint, tone) = if is_pending {
+    let (hint, tone) = if is_pending && !matches!(status, Some(PathStatus::Error { .. })) {
         (
             Some("checking\u{2026}".to_string()),
             PathStatusTone::Neutral,
@@ -144,3 +148,7 @@ fn section_header(ui: &mut egui::Ui, palette: ThemePalette, label: &str) {
     ui.add_space(4.0);
     let _ = redesign_text_faint(palette);
 }
+
+#[cfg(test)]
+#[path = "tab_paths_tests.rs"]
+mod tests;

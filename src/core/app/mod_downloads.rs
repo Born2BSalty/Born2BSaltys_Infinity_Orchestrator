@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
 
-use crate::platform_defaults::app_config_file;
+use crate::platform_defaults::app_config_user_file;
 
 static ACTIVE_MODLIST_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
@@ -37,7 +37,7 @@ pub(crate) fn active_modlist_downloads_path() -> Option<PathBuf> {
     active_modlist_dir().map(|d| d.join("mod_downloads_user.toml"))
 }
 
-const MOD_DOWNLOADS_USER_FILE_NAME: &str = "mod_downloads_user.toml";
+pub(crate) const MOD_DOWNLOADS_USER_FILE_NAME: &str = "mod_downloads_user.toml";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct ModDownloadsFile {
@@ -173,6 +173,82 @@ pub(crate) struct ModDownloadsLoad {
     pub(crate) categories: BTreeMap<String, Vec<String>>,
     pub(crate) sources: Vec<ModDownloadSource>,
     pub(crate) error: Option<String>,
+    pub(crate) layer_names: LayerNames,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LayerNames {
+    pub(crate) default: BTreeMap<String, String>,
+    pub(crate) user: BTreeMap<String, String>,
+    pub(crate) modlist: BTreeMap<String, String>,
+}
+
+impl LayerNames {
+    const fn lowest_first(&self) -> [&BTreeMap<String, String>; 3] {
+        [&self.default, &self.user, &self.modlist]
+    }
+
+    #[must_use]
+    pub(crate) fn highest(&self, tp2: &str) -> Option<&str> {
+        let key = normalize_mod_download_tp2(tp2);
+        self.lowest_first()
+            .into_iter()
+            .rev()
+            .find_map(|layer| layer.get(&key))
+            .map(String::as_str)
+    }
+
+    pub(crate) fn iter_highest_first(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.lowest_first().into_iter().rev().flatten()
+    }
+
+    fn apply(&self, sources: &mut [ModDownloadSource]) {
+        for source in sources {
+            for layer in self.lowest_first() {
+                if let Some(name) = layer_name_for_source(layer, source) {
+                    source.name.clone_from(name);
+                }
+            }
+        }
+    }
+}
+
+fn layer_name_for_source<'a>(
+    layer: &'a BTreeMap<String, String>,
+    source: &ModDownloadSource,
+) -> Option<&'a String> {
+    layer
+        .get(&normalize_mod_download_tp2(&source.tp2))
+        .or_else(|| {
+            source
+                .aliases
+                .iter()
+                .find_map(|alias| layer.get(&normalize_mod_download_tp2(alias)))
+        })
+}
+
+pub(crate) fn collect_names(
+    names: &mut BTreeMap<String, String>,
+    overlays: &[ModDownloadSourceOverlay],
+) {
+    for overlay in overlays {
+        let Some(name) = overlay
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let key = overlay_tp2_key(overlay);
+        if !key.is_empty() && !name_is_the_tp2(name, &key) {
+            names.insert(key, name.to_string());
+        }
+    }
+}
+
+pub(crate) fn name_is_the_tp2(name: &str, tp2_key: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(tp2_key)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -220,6 +296,15 @@ impl ModDownloadsLoad {
         }
         sources.into_iter().next()
     }
+
+    #[must_use]
+    pub(crate) fn mod_name(&self, tp2: &str) -> Option<String> {
+        self.find_sources(tp2)
+            .into_iter()
+            .map(|source| source.name.trim().to_string())
+            .find(|name| !name.is_empty())
+            .or_else(|| self.layer_names.highest(tp2).map(str::to_string))
+    }
 }
 
 impl ModDownloadSource {
@@ -234,7 +319,7 @@ impl ModDownloadSource {
 }
 
 pub(crate) fn mod_downloads_user_path() -> PathBuf {
-    app_config_file(MOD_DOWNLOADS_USER_FILE_NAME, "config")
+    app_config_user_file(MOD_DOWNLOADS_USER_FILE_NAME, "config")
 }
 
 pub(crate) fn ensure_mod_downloads_files() -> io::Result<()> {
@@ -249,6 +334,136 @@ pub(crate) fn ensure_mod_downloads_files() -> io::Result<()> {
     }
 
     Ok(())
+}
+
+pub(crate) struct ModlistOverrideRemoval {
+    path: PathBuf,
+    tp2_names: BTreeSet<String>,
+}
+
+pub(crate) fn capture_modlist_override_removal(
+    tp2: &str,
+    incoming: &str,
+) -> Option<ModlistOverrideRemoval> {
+    let path = active_modlist_downloads_path()?;
+    Some(ModlistOverrideRemoval {
+        path,
+        tp2_names: source_identity_names(tp2, incoming),
+    })
+}
+
+fn mod_identity_names(tp2: &str) -> BTreeSet<String> {
+    let key = crate::app::mod_display_name::rename_key(tp2);
+    let mut tp2_names = crate::app::mod_display_name::tp2_names_of(&key);
+    tp2_names.insert(normalize_mod_download_tp2(tp2));
+    for source in load_mod_download_sources().find_sources(tp2) {
+        tp2_names.extend(
+            source
+                .declared_tp2_names()
+                .into_iter()
+                .map(|name| normalize_mod_download_tp2(&name)),
+        );
+    }
+    tp2_names.retain(|name| !name.is_empty());
+    tp2_names
+}
+
+fn source_identity_names(tp2: &str, source_block: &str) -> BTreeSet<String> {
+    let mut names = mod_identity_names(tp2);
+    let key = normalize_mod_download_tp2(tp2);
+    let Ok(parsed) = toml::from_str::<ModDownloadsFile>(source_block) else {
+        return names;
+    };
+    for source in parsed
+        .mods
+        .into_iter()
+        .filter(|parent| {
+            parent
+                .source
+                .tp2
+                .as_deref()
+                .is_some_and(|value| normalize_mod_download_tp2(value) == key)
+        })
+        .flat_map(flatten_mod_overlay_entries)
+    {
+        names.extend(
+            source
+                .aliases
+                .into_iter()
+                .flatten()
+                .map(|alias| normalize_mod_download_tp2(&alias))
+                .filter(|alias| !alias.is_empty()),
+        );
+    }
+    names
+}
+
+impl ModlistOverrideRemoval {
+    pub(crate) fn remove(&self) -> Result<(), String> {
+        let content = match fs::read_to_string(&self.path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        };
+        let Some(updated) = without_mod_overrides(&content, &self.tp2_names)? else {
+            return Ok(());
+        };
+        write_downloads_text(&self.path, &updated)
+    }
+}
+
+fn without_mod_overrides(
+    content: &str,
+    tp2_names: &BTreeSet<String>,
+) -> Result<Option<String>, String> {
+    toml::from_str::<ModDownloadsFile>(content).map_err(|error| error.to_string())?;
+    let mut document = content
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| error.to_string())?;
+    let Some(parents) = document
+        .get("mods")
+        .and_then(toml_edit::Item::as_array_of_tables)
+    else {
+        return Ok(None);
+    };
+    let mut kept = toml_edit::ArrayOfTables::new();
+    let mut prefix = String::new();
+    let mut removed = false;
+    for parent in parents {
+        let decoration = parent
+            .decor()
+            .prefix()
+            .and_then(toml_edit::RawString::as_str)
+            .unwrap_or_default();
+        let matches = parent
+            .get("tp2")
+            .and_then(toml_edit::Item::as_str)
+            .is_some_and(|tp2| tp2_names.contains(&normalize_mod_download_tp2(tp2)));
+        if matches {
+            prefix.push_str(decoration);
+            removed = true;
+        } else {
+            let mut parent = parent.clone();
+            if !prefix.is_empty() {
+                prefix.push_str(decoration);
+                parent.decor_mut().set_prefix(std::mem::take(&mut prefix));
+            }
+            kept.push(parent);
+        }
+    }
+    if !removed {
+        return Ok(None);
+    }
+    if kept.is_empty() {
+        document.remove("mods");
+    } else {
+        document["mods"] = toml_edit::Item::ArrayOfTables(kept);
+    }
+    if !prefix.is_empty() {
+        prefix.push_str(document.trailing().as_str().unwrap_or_default());
+        document.set_trailing(prefix);
+    }
+    Ok(Some(document.to_string()))
 }
 
 pub(crate) fn save_user_mod_download_source_block(
@@ -269,6 +484,7 @@ pub(crate) fn save_user_mod_download_source_block(
         SourceBlockSaveContext {
             global: false,
             categories: None,
+            name: None,
         },
     )
 }
@@ -290,6 +506,7 @@ pub(crate) fn save_global_mod_download_source_block(
         SourceBlockSaveContext {
             global: true,
             categories: None,
+            name: None,
         },
     )
 }
@@ -297,6 +514,7 @@ pub(crate) fn save_global_mod_download_source_block(
 pub(crate) struct SourceBlockSaveContext<'a> {
     pub(crate) global: bool,
     pub(crate) categories: Option<&'a [String]>,
+    pub(crate) name: Option<&'a str>,
 }
 
 pub(crate) fn save_source_block_with_context(
@@ -309,7 +527,7 @@ pub(crate) fn save_source_block_with_context(
     save_options: SourceBlockSaveContext<'_>,
 ) -> Result<(), String> {
     let global = save_options.global;
-    if !global {
+    if !global || (save_options.name.is_some() && target_path.is_none()) {
         ensure_mod_downloads_files().map_err(|err| err.to_string())?;
     }
     let path = target_path.map_or_else(mod_downloads_user_path, Path::to_path_buf);
@@ -318,17 +536,21 @@ pub(crate) fn save_source_block_with_context(
     }
     let content = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if source_block.trim().is_empty() {
+                return Ok(());
+            }
+            user_mod_downloads_content().to_string()
+        }
         Err(err) => return Err(err.to_string()),
     };
-    if global && !content.trim().is_empty() {
+    if !content.trim().is_empty() {
         toml::from_str::<ModDownloadsFile>(&content).map_err(|err| err.to_string())?;
     }
     if source_block.trim().is_empty() {
-        let updated = remove_source_block(&content, tp2, source_id);
-        toml::from_str::<ModDownloadsFile>(&updated).map_err(|err| err.to_string())?;
-        fs::write(&path, updated).map_err(|err| err.to_string())?;
-        return Ok(());
+        let below = mod_name_below(&path, tp2);
+        let updated = remove_source_block(&content, tp2, source_id, below.as_deref());
+        return write_downloads_text(&path, &updated);
     }
     if !allow_source_id_change
         && let Some(edited_source_id) = source_block.lines().find_map(source_id_from_line)
@@ -341,46 +563,43 @@ pub(crate) fn save_source_block_with_context(
         ));
     }
     let source_input = normalize_source_save_input(tp2, label, source_block);
-    let target_mod_exists = find_mod_block(&content, &source_input.tp2).is_some()
-        || !(if global {
-            load_two_tier_sources()
-        } else {
-            load_mod_download_sources()
-        })
-        .find_sources(&source_input.tp2)
-        .is_empty();
-    if !target_mod_exists {
+    let edited_name = save_options.name.map(str::trim);
+    let reset_name = edited_name
+        .filter(|name| name.is_empty())
+        .map(|_| default_mod_name(&source_input.tp2));
+    let reset_names = reset_name
+        .as_ref()
+        .map(|_| source_identity_names(&source_input.tp2, source_block));
+    let edited_name = reset_name.as_deref().or(edited_name);
+    if !source_parent_exists(&content, &source_input.tp2, global) {
         if !source_input.has_mod_parent {
             return Err(new_source_parent_error());
         }
-        let updated = append_mod_block(&content, source_block);
-        toml::from_str::<ModDownloadsFile>(&updated).map_err(|err| err.to_string())?;
-        fs::write(&path, updated).map_err(|err| err.to_string())?;
-        return Ok(());
+        let mod_block = edited_name
+            .map(str::to_string)
+            .or_else(|| mod_name_below(&path, &source_input.tp2))
+            .map_or_else(
+                || source_block.to_string(),
+                |name| with_mod_name(source_block, &name),
+            );
+        let updated = append_mod_block(&content, &mod_block);
+        let updated = apply_parent_update(
+            updated,
+            &source_input.tp2,
+            None,
+            edited_name,
+            reset_names.as_ref(),
+        )?;
+        return write_downloads_text(&path, &updated);
     }
-    let content = if find_mod_block(&content, &source_input.tp2).is_none() {
-        let categories = toml::from_str::<ModDownloadsFile>(source_block)
-            .ok()
-            .and_then(|parsed| parsed.mods.into_iter().next())
-            .and_then(|parent| parent.source.categories)
-            .or_else(|| {
-                let loaded = if global {
-                    load_two_tier_sources()
-                } else {
-                    load_mod_download_sources()
-                };
-                loaded
-                    .default_source(&source_input.tp2)
-                    .map(|source| source.categories)
-            })
-            .unwrap_or_default();
-        append_mod_block(
-            &content,
-            &mod_header_with_categories(&source_input.tp2, &source_input.label, &categories),
-        )
-    } else {
-        content
-    };
+    let content = ensure_source_parent(
+        content,
+        &source_input,
+        &path,
+        global,
+        edited_name,
+        source_block,
+    );
     let updated = replace_or_append_source_block(
         &content,
         &source_input.tp2,
@@ -388,40 +607,146 @@ pub(crate) fn save_source_block_with_context(
         source_id,
         &source_input.source_block,
     );
-    let updated = apply_category_update(updated, &source_input.tp2, save_options.categories)?;
-    toml::from_str::<ModDownloadsFile>(&updated).map_err(|err| err.to_string())?;
-    fs::write(&path, updated).map_err(|err| err.to_string())
+    let updated = apply_parent_update(
+        updated,
+        &source_input.tp2,
+        save_options.categories,
+        edited_name,
+        reset_names.as_ref(),
+    )?;
+    write_downloads_text(&path, &updated)
 }
 
-fn apply_category_update(
+fn write_downloads_text(path: &Path, content: &str) -> Result<(), String> {
+    toml::from_str::<ModDownloadsFile>(content).map_err(|error| error.to_string())?;
+    fs::write(path, content).map_err(|error| error.to_string())?;
+    crate::app::mod_display_name::invalidate_names();
+    Ok(())
+}
+
+fn source_parent_exists(content: &str, tp2: &str, global: bool) -> bool {
+    find_mod_block(content, tp2).is_some()
+        || !(if global {
+            load_two_tier_sources()
+        } else {
+            load_mod_download_sources()
+        })
+        .find_sources(tp2)
+        .is_empty()
+}
+
+fn ensure_source_parent(
+    content: String,
+    source: &SourceSaveInput,
+    path: &Path,
+    global: bool,
+    edited_name: Option<&str>,
+    source_block: &str,
+) -> String {
+    if find_mod_block(&content, &source.tp2).is_some() {
+        return content;
+    }
+    let categories = toml::from_str::<ModDownloadsFile>(source_block)
+        .ok()
+        .and_then(|parsed| parsed.mods.into_iter().next())
+        .and_then(|parent| parent.source.categories)
+        .or_else(|| {
+            let loaded = if global {
+                load_two_tier_sources()
+            } else {
+                load_mod_download_sources()
+            };
+            loaded
+                .default_source(&source.tp2)
+                .map(|source| source.categories)
+        })
+        .unwrap_or_default();
+    let name = edited_name
+        .map(str::to_string)
+        .or_else(|| mod_name_below(path, &source.tp2))
+        .unwrap_or_else(|| source.label.clone());
+    append_mod_block(
+        &content,
+        &mod_header_with_categories(&source.tp2, &name, &categories),
+    )
+}
+
+fn apply_parent_update(
     content: String,
     tp2: &str,
     categories: Option<&[String]>,
+    name: Option<&str>,
+    reset_names: Option<&BTreeSet<String>>,
 ) -> Result<String, String> {
-    let Some(categories) = categories else {
+    if categories.is_none() && name.is_none() {
         return Ok(content);
-    };
+    }
     let mut document = content
         .parse::<toml_edit::DocumentMut>()
         .map_err(|err| err.to_string())?;
     if let Some(parents) = document["mods"].as_array_of_tables_mut() {
-        for parent in parents.iter_mut().filter(|parent| {
-            parent
+        let target_key = normalize_mod_download_tp2(tp2);
+        for parent in parents.iter_mut() {
+            let Some(parent_key) = parent
                 .get("tp2")
                 .and_then(toml_edit::Item::as_str)
-                .is_some_and(|value| {
-                    normalize_mod_download_tp2(value) == normalize_mod_download_tp2(tp2)
-                })
-        }) {
-            parent["categories"] = toml_edit::value(
-                categories
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<toml_edit::Array>(),
-            );
+                .map(normalize_mod_download_tp2)
+            else {
+                continue;
+            };
+            if parent_key == target_key
+                && let Some(categories) = categories
+            {
+                parent["categories"] = toml_edit::value(
+                    categories
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<toml_edit::Array>(),
+                );
+            }
+            if (parent_key == target_key
+                || reset_names.is_some_and(|names| names.contains(&parent_key)))
+                && let Some(name) = name.filter(|name| !name.is_empty())
+            {
+                parent["name"] = toml_edit::value(name);
+            }
         }
     }
     Ok(document.to_string())
+}
+
+fn default_mod_name(tp2: &str) -> String {
+    let default_load = load_source_overlays_from_str(default_mod_downloads_content(), "default");
+    two_tier_from_overlays(default_load, ModDownloadsOverlayLoad::default())
+        .mod_name(tp2)
+        .unwrap_or_else(|| tp2.to_string())
+}
+
+#[must_use]
+pub(crate) fn mod_name_below(target: &Path, tp2: &str) -> Option<String> {
+    let default_load = load_source_overlays_from_str(default_mod_downloads_content(), "default");
+    let user_path = mod_downloads_user_path();
+    let user_load = if target == user_path {
+        ModDownloadsOverlayLoad::default()
+    } else {
+        load_source_overlays_from_path(&user_path)
+    };
+    two_tier_from_overlays(default_load, user_load).mod_name(tp2)
+}
+
+fn with_mod_name(mod_block: &str, name: &str) -> String {
+    let Ok(mut document) = mod_block.parse::<toml_edit::DocumentMut>() else {
+        return mod_block.to_string();
+    };
+    let Some(parent) = document
+        .get_mut("mods")
+        .and_then(toml_edit::Item::as_array_of_tables_mut)
+        .and_then(|parents| parents.get_mut(0))
+    else {
+        return mod_block.to_string();
+    };
+    parent["name"] = toml_edit::value(name);
+    document.to_string()
 }
 
 pub(crate) fn load_two_tier_sources() -> ModDownloadsLoad {
@@ -438,6 +763,9 @@ pub(crate) fn two_tier_from_overlays(
     let mut categories = BTreeMap::new();
     collect_categories(&mut categories, &default_load.sources);
     collect_categories(&mut categories, &user_load.sources);
+    let mut layer_names = LayerNames::default();
+    collect_names(&mut layer_names.default, &default_load.sources);
+    collect_names(&mut layer_names.user, &user_load.sources);
     let mut by_source = BTreeMap::<String, ModDownloadSource>::new();
 
     for overlay in default_load.sources {
@@ -477,12 +805,14 @@ pub(crate) fn two_tier_from_overlays(
 
     let mut sources = by_source.into_values().collect::<Vec<_>>();
     apply_categories(&mut sources, &categories);
+    layer_names.apply(&mut sources);
     sort_sources(&mut sources);
     let error = merge_load_errors(default_load.error, user_load.error);
     ModDownloadsLoad {
         categories,
         sources,
         error,
+        layer_names,
     }
 }
 
@@ -517,6 +847,7 @@ pub(crate) fn load_mod_download_sources_from_texts(
 fn apply_modlist_overlay(result: &mut ModDownloadsLoad, per_load: ModDownloadsOverlayLoad) {
     let mut categories = std::mem::take(&mut result.categories);
     collect_categories(&mut categories, &per_load.sources);
+    collect_names(&mut result.layer_names.modlist, &per_load.sources);
     let mut by_source: BTreeMap<String, ModDownloadSource> = result
         .sources
         .drain(..)
@@ -553,6 +884,7 @@ fn apply_modlist_overlay(result: &mut ModDownloadsLoad, per_load: ModDownloadsOv
     }
     result.sources = by_source.into_values().collect();
     apply_categories(&mut result.sources, &categories);
+    result.layer_names.apply(&mut result.sources);
     result.categories = categories;
     sort_sources(&mut result.sources);
     result.error = merge_load_errors(result.error.take(), per_load.error);
@@ -762,82 +1094,134 @@ fn replace_or_append_source_block(
     source_block: &str,
 ) -> String {
     let target = normalize_mod_download_tp2(tp2);
-    let source_block = source_block.trim();
+    let source_key = normalize_source_id(source_id);
     let ranges = mod_block_ranges(content);
-
-    let first_match = ranges
+    let parent = ranges
         .iter()
-        .find(|(start, end)| block_tp2_matches(&content[*start..*end], &target))
-        .copied();
-
-    let Some(first) = first_match else {
-        let mut updated = content.trim_end().to_string();
-        if !updated.is_empty() {
-            updated.push_str("\n\n");
-        }
-        updated.push_str(&template_mod_header(tp2, label));
-        updated.push_str("\n\n");
-        updated.push_str(&normalize_source_block_indent(source_block));
-        updated.push('\n');
-        return updated;
-    };
-
-    let first_block = &content[first.0..first.1];
-    let mut updated_first =
-        replace_or_append_source_in_mod_block(first_block, source_id, source_block);
-    if let Some(categories) = toml::from_str::<ModDownloadsFile>(content)
-        .ok()
-        .and_then(|parsed| {
-            parsed.mods.into_iter().rev().find_map(|parent| {
-                parent
-                    .source
-                    .tp2
-                    .as_deref()
-                    .is_some_and(|value| normalize_mod_download_tp2(value) == target)
-                    .then_some(parent.source.categories)
-                    .flatten()
-            })
+        .rev()
+        .find(|(start, end)| {
+            let block = &content[*start..*end];
+            block_tp2_matches(block, &target)
+                && source_block_ranges(block)
+                    .into_iter()
+                    .any(|(start, end)| source_block_id_matches(&block[start..end], &source_key))
         })
-        && let Ok(mut document) = updated_first.parse::<toml_edit::DocumentMut>()
-        && let Some(parent) = document["mods"]
-            .as_array_of_tables_mut()
-            .and_then(|parents| parents.iter_mut().next())
-    {
-        let categories = categories.into_iter().collect::<toml_edit::Array>();
-        parent["categories"] = toml_edit::value(categories);
-        updated_first = document.to_string();
-    }
-
-    let preamble = if ranges.is_empty() {
-        ""
-    } else {
-        &content[..ranges[0].0]
+        .or_else(|| {
+            ranges
+                .iter()
+                .rev()
+                .find(|(start, end)| block_tp2_matches(&content[*start..*end], &target))
+        })
+        .copied();
+    let Some((start, end)) = parent else {
+        return append_mod_block(
+            content,
+            &format!(
+                "{}\n\n{}",
+                template_mod_header(tp2, label),
+                normalize_source_block_indent(source_block.trim()),
+            ),
+        );
     };
-
-    let mut out = preamble.trim_end().to_string();
-    let mut first_written = false;
-    for &(start, end) in &ranges {
-        let block = &content[start..end];
-        let text = if !block_tp2_matches(block, &target) {
-            block.trim().to_string()
-        } else if !first_written {
-            first_written = true;
-            updated_first.trim().to_string()
-        } else {
-            continue;
-        };
-        if !out.is_empty() {
-            let t = out.trim_end_matches('\n').len();
-            out.truncate(t);
-            out.push_str("\n\n");
-        }
-        out.push_str(&text);
+    let block = &content[start..end];
+    let updated_parent = replace_last_source_in_mod_block(block, source_id, source_block);
+    let mut updated = content.to_string();
+    updated.replace_range(start..end, &format!("{updated_parent}\n\n"));
+    if source_block_has_default(source_block) {
+        let selected = source_block
+            .lines()
+            .find_map(source_id_from_line)
+            .map(|value| normalize_source_id(&value));
+        enforce_mod_default_source(updated, &target, selected.as_deref())
+    } else {
+        updated
     }
-
-    out.trim_end().to_string() + "\n"
 }
 
-fn append_mod_block(content: &str, mod_block: &str) -> String {
+fn enforce_mod_default_source(content: String, tp2: &str, source_id: Option<&str>) -> String {
+    let Ok(mut document) = content.parse::<toml_edit::DocumentMut>() else {
+        return content;
+    };
+    let Some(parents) = document
+        .get_mut("mods")
+        .and_then(toml_edit::Item::as_array_of_tables_mut)
+    else {
+        return content;
+    };
+    let mut selected = None;
+    for (parent_index, parent) in parents.iter().enumerate() {
+        if parent
+            .get("tp2")
+            .and_then(toml_edit::Item::as_str)
+            .is_none_or(|value| normalize_mod_download_tp2(value) != tp2)
+        {
+            continue;
+        }
+        if let Some(sources) = parent
+            .get("sources")
+            .and_then(toml_edit::Item::as_array_of_tables)
+        {
+            for (source_index, source) in sources.iter().enumerate() {
+                if source
+                    .get("id")
+                    .and_then(toml_edit::Item::as_str)
+                    .map(normalize_source_id)
+                    .as_deref()
+                    == source_id
+                {
+                    selected = Some((parent_index, source_index));
+                }
+            }
+        }
+    }
+    for (parent_index, parent) in parents.iter_mut().enumerate() {
+        if parent
+            .get("tp2")
+            .and_then(toml_edit::Item::as_str)
+            .is_none_or(|value| normalize_mod_download_tp2(value) != tp2)
+        {
+            continue;
+        }
+        if let Some(sources) = parent
+            .get_mut("sources")
+            .and_then(toml_edit::Item::as_array_of_tables_mut)
+        {
+            for (source_index, source) in sources.iter_mut().enumerate() {
+                if selected != Some((parent_index, source_index))
+                    && source.get("default").and_then(toml_edit::Item::as_bool) == Some(true)
+                {
+                    source.remove("default");
+                }
+            }
+        }
+    }
+    document.to_string()
+}
+
+fn replace_last_source_in_mod_block(
+    mod_block: &str,
+    source_id: &str,
+    source_block: &str,
+) -> String {
+    let source_key = normalize_source_id(source_id);
+    let source_range = source_block_ranges(mod_block)
+        .into_iter()
+        .rev()
+        .find(|(start, end)| source_block_id_matches(&mod_block[*start..*end], &source_key));
+    let source_block = normalize_source_block_indent(source_block.trim());
+    let Some((start, end)) = source_range else {
+        return format!("{}\n\n{source_block}", mod_block.trim_end());
+    };
+    format!(
+        "{}\n\n{source_block}\n\n{}",
+        mod_block[..start].trim_end(),
+        mod_block[end..].trim_start(),
+    )
+    .trim_end()
+    .to_string()
+}
+
+pub(crate) fn append_mod_block(content: &str, mod_block: &str) -> String {
     let mut updated = content.trim_end().to_string();
     if !updated.is_empty() {
         updated.push_str("\n\n");
@@ -925,21 +1309,32 @@ fn new_source_parent_error() -> String {
         .to_string()
 }
 
-fn remove_source_block(content: &str, tp2: &str, source_id: &str) -> String {
+fn remove_source_block(
+    content: &str,
+    tp2: &str,
+    source_id: &str,
+    name_below: Option<&str>,
+) -> String {
     let target = normalize_mod_download_tp2(tp2);
     let ranges = mod_block_ranges(content);
-
-    let preamble = if ranges.is_empty() {
-        ""
-    } else {
-        &content[..ranges[0].0]
+    let Some(&(first_start, _)) = ranges.first() else {
+        return content.to_string();
     };
+    let unrenamed_name = name_below.map_or_else(|| target.clone(), str::to_string);
+    let mut name_only_written = false;
 
-    let mut out = preamble.trim_end().to_string();
+    let mut out = content[..first_start].trim_end().to_string();
     for (start, end) in &ranges {
         let block = &content[*start..*end];
         let maybe_text = if block_tp2_matches(block, &target) {
-            remove_source_from_mod_block(block, source_id).map(|b| b.trim().to_string())
+            match remove_source_from_mod_block(block, source_id, &unrenamed_name) {
+                Some(BlockAfterRemoval::Kept(text)) => Some(text.trim().to_string()),
+                Some(BlockAfterRemoval::NameOnly(text)) if !name_only_written => {
+                    name_only_written = true;
+                    Some(text)
+                }
+                Some(BlockAfterRemoval::NameOnly(_)) | None => None,
+            }
         } else {
             Some(block.trim().to_string())
         };
@@ -956,7 +1351,16 @@ fn remove_source_block(content: &str, tp2: &str, source_id: &str) -> String {
     out.trim_end().to_string() + "\n"
 }
 
-fn remove_source_from_mod_block(mod_block: &str, source_id: &str) -> Option<String> {
+enum BlockAfterRemoval {
+    Kept(String),
+    NameOnly(String),
+}
+
+fn remove_source_from_mod_block(
+    mod_block: &str,
+    source_id: &str,
+    unrenamed_name: &str,
+) -> Option<BlockAfterRemoval> {
     let target = normalize_source_id(source_id);
     let mut updated = String::new();
     let mut cursor = 0usize;
@@ -971,11 +1375,30 @@ fn remove_source_from_mod_block(mod_block: &str, source_id: &str) -> Option<Stri
         cursor = end;
     }
     updated.push_str(&mod_block[cursor..]);
-    let keeps_categories = toml::from_str::<ModDownloadsFile>(mod_block)
+    let parent = toml::from_str::<ModDownloadsFile>(mod_block)
         .ok()
         .and_then(|parsed| parsed.mods.into_iter().next())
-        .is_some_and(|parent| parent.source.categories.is_some());
-    (kept_source || keeps_categories).then(|| updated.trim_end().to_string())
+        .map(|parent| parent.source);
+    if kept_source
+        || parent
+            .as_ref()
+            .is_some_and(|parent| parent.categories.is_some())
+    {
+        return Some(BlockAfterRemoval::Kept(updated.trim_end().to_string()));
+    }
+    let parent = parent?;
+    let name = parent.name.as_deref().map_or_default(str::trim);
+    let tp2 = parent.tp2.as_deref().map_or_default(str::trim);
+    (!name.is_empty()
+        && name != unrenamed_name.trim()
+        && !name_is_the_tp2(name, &normalize_mod_download_tp2(tp2)))
+    .then(|| {
+        BlockAfterRemoval::NameOnly(format!(
+            "[[mods]]\nname = \"{}\"\ntp2 = \"{}\"",
+            escape_toml_string(name),
+            escape_toml_string(tp2)
+        ))
+    })
 }
 
 fn mod_block_ranges(content: &str) -> Vec<(usize, usize)> {
@@ -1023,42 +1446,6 @@ fn block_tp2_matches(block: &str, target: &str) -> bool {
         .is_some_and(|value| normalize_mod_download_tp2(&value) == target)
 }
 
-fn replace_or_append_source_in_mod_block(
-    mod_block: &str,
-    source_id: &str,
-    source_block: &str,
-) -> String {
-    let target = normalize_source_id(source_id);
-    let source_block = normalize_source_block_indent(source_block);
-    let source_sets_default = source_block_has_default(&source_block);
-    for (start, end) in source_block_ranges(mod_block) {
-        if source_block_id_matches(&mod_block[start..end], &target) {
-            let mut updated = String::new();
-            updated.push_str(mod_block[..start].trim_end());
-            updated.push_str("\n\n");
-            updated.push_str(&source_block);
-            updated.push_str("\n\n");
-            updated.push_str(mod_block[end..].trim_start());
-            let updated = updated.trim_end().to_string();
-            return if source_sets_default {
-                enforce_single_default_source(&updated, &target)
-            } else {
-                updated
-            };
-        }
-    }
-    let mut updated = mod_block.trim_end().to_string();
-    if !updated.is_empty() {
-        updated.push_str("\n\n");
-    }
-    updated.push_str(&source_block);
-    if source_sets_default {
-        enforce_single_default_source(&updated, &target)
-    } else {
-        updated
-    }
-}
-
 fn source_block_id_matches(block: &str, target: &str) -> bool {
     block
         .lines()
@@ -1070,45 +1457,6 @@ fn source_block_has_default(block: &str) -> bool {
     block
         .lines()
         .any(|line| bool_value_from_assignment(line.trim(), "default").unwrap_or(false))
-}
-
-fn enforce_single_default_source(mod_block: &str, selected_source_id: &str) -> String {
-    let mut updated = String::new();
-    let mut cursor = 0usize;
-    let mut wrote_source = false;
-    for (start, end) in source_block_ranges(mod_block) {
-        updated.push_str(&mod_block[cursor..start]);
-        let source_block = &mod_block[start..end];
-        if wrote_source && !updated.ends_with("\n\n") {
-            if !updated.ends_with('\n') {
-                updated.push('\n');
-            }
-            updated.push('\n');
-        }
-        if source_block_id_matches(source_block, selected_source_id) {
-            updated.push_str(&normalize_source_block_indent(source_block));
-        } else {
-            updated.push_str(&normalize_source_block_indent(&remove_default_true_lines(
-                source_block,
-            )));
-        }
-        wrote_source = true;
-        cursor = end;
-    }
-    updated.push_str(&mod_block[cursor..]);
-    updated.trim_end().to_string()
-}
-
-fn remove_default_true_lines(block: &str) -> String {
-    let mut cleaned = block
-        .lines()
-        .filter(|line| !bool_value_from_assignment(line.trim(), "default").unwrap_or(false))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if block.ends_with('\n') {
-        cleaned.push('\n');
-    }
-    cleaned
 }
 
 fn normalize_source_block_indent(block: &str) -> String {
@@ -1382,8 +1730,28 @@ pub(crate) const fn default_mod_downloads_content() -> &'static str {
     include_str!("../config/default_mod_downloads.toml")
 }
 
-const fn user_mod_downloads_content() -> &'static str {
+pub(crate) const fn user_mod_downloads_content() -> &'static str {
     include_str!("../config/user_mod_downloads.toml")
+}
+
+pub(crate) fn new_mod_downloads_text(content: &str) -> Result<String, String> {
+    toml::from_str::<ModDownloadsFile>(content).map_err(|error| error.to_string())?;
+    let mut imported = toml::from_str::<toml::Table>(content).map_err(|error| error.to_string())?;
+    imported.remove("format");
+    let blocks = toml::to_string(&imported).map_err(|error| error.to_string())?;
+    Ok(append_mod_block(user_mod_downloads_content(), &blocks))
+}
+
+pub(crate) fn user_template_example_block() -> String {
+    user_mod_downloads_content()
+        .split("# BIO download cheat sheet")
+        .next()
+        .unwrap_or_default()
+        .lines()
+        .skip_while(|line| *line != "# [[mods]]")
+        .map(|line| line.strip_prefix("# ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(crate) fn user_template_cheat_sheet() -> &'static str {
@@ -1465,15 +1833,37 @@ pub(crate) fn overlay_tp2_key(source: &ModDownloadSourceOverlay) -> String {
         .map_or_else(Default::default, normalize_mod_download_tp2)
 }
 
-const fn category_only_overlay(source: &ModDownloadSourceOverlay) -> bool {
-    source.categories.is_some()
-        && source.source_id.is_none()
-        && source.url.is_none()
-        && source.github.is_none()
+pub(crate) fn metadata_only_overlay(source: &ModDownloadSourceOverlay) -> bool {
+    let has_name = source
+        .name
+        .as_deref()
+        .is_some_and(|name| !name.trim().is_empty());
+    let no_location = source.source_id.is_none() && source.url.is_none() && source.github.is_none();
+    no_location && (source.categories.is_some() || (has_name && !carries_source_fields(source)))
+}
+
+const fn carries_source_fields(source: &ModDownloadSourceOverlay) -> bool {
+    source.aliases.is_some()
+        || source.config_files.is_some()
+        || source.tp2_rename.is_some()
+        || source.source_label.is_some()
+        || source.source_default
+        || source.exact_github.is_some()
+        || source.kind.is_some()
+        || source.channel.is_some()
+        || source.tag.is_some()
+        || source.commit.is_some()
+        || source.branch.is_some()
+        || source.release.is_some()
+        || source.asset.is_some()
+        || source.subdir_require.is_some()
+        || source.pkg_windows.is_some()
+        || source.pkg_linux.is_some()
+        || source.pkg_macos.is_some()
 }
 
 pub(crate) fn overlay_source_key(source: &ModDownloadSourceOverlay) -> String {
-    if category_only_overlay(source) {
+    if metadata_only_overlay(source) {
         return String::new();
     }
     let tp2 = overlay_tp2_key(source);
@@ -1576,7 +1966,7 @@ fn flatten_mod_overlay_entries(
 ) -> Vec<ModDownloadSourceOverlay> {
     if mod_overlay.sources.is_empty() {
         let mut overlay = mod_overlay.source;
-        if category_only_overlay(&overlay) {
+        if metadata_only_overlay(&overlay) {
             return vec![overlay];
         }
         overlay.source_default_explicit = overlay.source_default;
@@ -1881,6 +2271,17 @@ pub(crate) fn merge_load_errors(left: Option<String>, right: Option<String>) -> 
 mod tests {
     use super::*;
 
+    #[test]
+    fn removing_a_source_from_a_file_without_mods_keeps_the_file() {
+        let content = "format = 2
+names.cdtweaks = \"My Tweaks\"
+";
+        assert_eq!(
+            remove_source_block(content, "cdtweaks", "primary", None),
+            content
+        );
+    }
+
     fn argent77_source() -> ModDownloadSource {
         ModDownloadSource {
             name: "Improved Archer".to_string(),
@@ -2032,31 +2433,54 @@ mod tests {
     fn template_example_block_is_complete() {
         let template = user_mod_downloads_content();
         let parsed = toml::from_str::<ModDownloadsFile>(template).expect("template parses");
-        let mod_overlay = parsed.mods.into_iter().next().expect("example mod block");
-        let overlay = flatten_mod_overlay_entries(mod_overlay)
-            .into_iter()
-            .next()
-            .expect("example source overlay");
-        let mut source = ModDownloadSource::default();
-        apply_source_overlay(&mut source, overlay);
-        normalize_source(&mut source);
-
-        let expected = complete_source_block(&source);
+        assert!(parsed.mods.is_empty());
         let example_start = template
-            .find("  [[mods.sources]]")
-            .expect("example source block");
+            .find("# [[mods]]")
+            .expect("commented example mod block");
         let example_end = template
             .find("# BIO download cheat sheet")
             .expect("example block ends before the cheat sheet");
-        let example_block = template[example_start..example_end]
-            .replace("\r\n", "\n")
-            .trim_end()
-            .to_string();
-
-        assert_eq!(
-            example_block, expected,
-            "the template's example block must be a complete block"
-        );
+        let example = template[example_start..example_end]
+            .lines()
+            .map(|line| {
+                if line.is_empty() {
+                    ""
+                } else {
+                    line.strip_prefix("# ")
+                        .expect("every example line is commented")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed: toml::Table = toml::from_str(&example).unwrap();
+        let parent = &parsed["mods"][0];
+        assert_eq!(parent["tp2"].as_str(), Some("examplemod"));
+        assert_eq!(parent["aliases"].as_array().unwrap().as_slice(), []);
+        assert_eq!(parent["config_files"].as_array().unwrap().as_slice(), []);
+        let source = parent["sources"][0].as_table().unwrap();
+        for key in [
+            "id",
+            "label",
+            "type",
+            "url",
+            "repo",
+            "exact_github",
+            "commit",
+            "tag",
+            "branch",
+            "release",
+            "channel",
+            "asset",
+            "subdir_require",
+            "default",
+        ] {
+            assert!(source.contains_key(key), "missing full-schema field {key}");
+        }
+        assert!(!source.contains_key("aliases"));
+        assert!(!source.contains_key("config_files"));
+        assert_eq!(source["pkg_windows"].as_str(), Some("wzp,rar,7z,zip"));
+        assert_eq!(source["pkg_linux"].as_str(), Some("lin,rar,7z,zip"));
+        assert_eq!(source["pkg_macos"].as_str(), Some("mac,rar,7z,zip"));
     }
 
     #[test]
@@ -2265,9 +2689,10 @@ mod tests {
                 std::process::id(),
                 id
             ));
-            std::fs::create_dir_all(&path).unwrap();
-            crate::platform_defaults::set_config_dir_override(Some(path.clone()));
-            Self(path)
+            let guard = Self(path);
+            std::fs::create_dir_all(&guard.0).unwrap();
+            crate::platform_defaults::set_config_dir_override(Some(guard.0.clone()));
+            guard
         }
     }
 
@@ -2299,6 +2724,103 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[test]
+    fn promotion_new_modlist_source_files_include_the_whole_starter_once() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ambient = AmbientGuard::acquire();
+        let root = ConfigDirGuard::new("promotion_template");
+        let template = user_mod_downloads_content().replace("\r\n", "\n");
+        let bare = "format = 2\n\n# preserve existing bare header\n";
+        for existing in [false, true] {
+            let path = root
+                .0
+                .join(format!("modlists/{existing}/mod_downloads_user.toml"));
+            if existing {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, bare).unwrap();
+            }
+            set_active_modlist_dir(Some(path.parent().unwrap().to_path_buf()));
+            for tp2 in ["bio-template-first", "bio-template-second"] {
+                let source = ModDownloadSource {
+                    tp2: tp2.to_string(),
+                    name: format!("Named {tp2}"),
+                    source_id: "main".to_string(),
+                    source_label: "Main".to_string(),
+                    kind: Some("url".to_string()),
+                    url: format!("https://example.invalid/{tp2}.zip"),
+                    ..ModDownloadSource::default()
+                };
+                save_user_mod_download_source_block(
+                    tp2,
+                    "Main",
+                    "main",
+                    false,
+                    &format!(
+                        "{}\n\n{}",
+                        mod_header_with_categories(tp2, &source.name, &[]),
+                        complete_source_block(&source)
+                    ),
+                    Some(&path),
+                )
+                .unwrap();
+                let saved = std::fs::read_to_string(&path)
+                    .unwrap()
+                    .replace("\r\n", "\n");
+                assert!(saved.starts_with(if existing { bare } else { &template }));
+                assert_eq!(
+                    saved.matches("# BIO download cheat sheet").count(),
+                    usize::from(!existing)
+                );
+                let parsed: ModDownloadsFile = toml::from_str(&saved).unwrap();
+                assert_eq!(parsed.format, Some(2));
+                assert!(
+                    parsed
+                        .mods
+                        .iter()
+                        .all(|entry| entry.source.tp2.as_deref() != Some("examplemod"))
+                );
+            }
+            let parsed: toml::Value =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(parsed["mods"].as_array().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn promotion_clearing_a_missing_modlist_source_does_not_create_a_template() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ambient = AmbientGuard::acquire();
+        let root = ConfigDirGuard::new("promotion_clear_missing");
+        let path = root.0.join("modlists/missing/mod_downloads_user.toml");
+        save_user_mod_download_source_block("bio-missing", "Main", "main", false, "", Some(&path))
+            .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn promotion_download_fixture_cleans_roots_and_restores_config_after_unwind() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous_config = crate::platform_defaults::app_config_dir();
+        for unwind in [false, true] {
+            let path = std::cell::RefCell::new(None);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let root = ConfigDirGuard::new("promotion_download_unwind");
+                *path.borrow_mut() = Some(root.0.clone());
+                std::fs::write(root.0.join("partial-output"), "fixture").unwrap();
+                assert!(!unwind, "controlled download fixture unwind");
+            }));
+            assert_eq!(result.is_err(), unwind);
+            assert!(!path.into_inner().unwrap().exists());
+            assert_eq!(crate::platform_defaults::app_config_dir(), previous_config);
+        }
     }
 
     #[test]
@@ -2619,14 +3141,14 @@ mod tests {
     }
 
     #[test]
-    fn save_dedup_replace_heals_doubled_file() {
+    fn save_preserves_duplicate_parents_and_replaces_last_effective_source() {
         let _lock = AMBIENT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _guard = AmbientGuard::acquire();
-        let _config_guard = ConfigDirGuard::new("save_dedup_replace");
+        let config_guard = ConfigDirGuard::new("save_dedup_replace");
 
-        let tmp_dir = unique_tmp_dir("save_dedup_replace");
+        let tmp_dir = config_guard.0.join("list");
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let tmp_path = tmp_dir.join("mod_downloads_user.toml");
         std::fs::write(&tmp_path, doubled_toml()).unwrap();
@@ -2646,8 +3168,8 @@ mod tests {
 
         assert_eq!(
             count_mod_blocks_for_tp2(&saved, "cdtweaks"),
-            1,
-            "save must collapse duplicate blocks into one; got:\n{saved}"
+            2,
+            "save must preserve duplicate parents; got:\n{saved}"
         );
         assert!(
             saved.contains("newcommit999"),
@@ -2658,8 +3180,8 @@ mod tests {
             "stale branch=master duplicate must be gone; got:\n{saved}"
         );
         assert!(
-            !saved.contains("commit = \"abc123\""),
-            "old commit pin must be gone; got:\n{saved}"
+            saved.contains("commit = \"abc123\""),
+            "untouched earlier source pin must remain; got:\n{saved}"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -2695,19 +3217,23 @@ mod tests {
             0,
             "removal must excise all duplicate blocks; got:\n{saved}"
         );
+        assert!(
+            !saved.contains("[[mods.sources]]"),
+            "removal must excise every duplicate source; got:\n{saved}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
-    fn save_dedup_other_mods_untouched() {
+    fn save_preserves_duplicate_and_unrelated_parents() {
         let _lock = AMBIENT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _guard = AmbientGuard::acquire();
-        let _config_guard = ConfigDirGuard::new("save_dedup_others");
+        let config_guard = ConfigDirGuard::new("save_dedup_others");
 
-        let tmp_dir = unique_tmp_dir("save_dedup_others");
+        let tmp_dir = config_guard.0.join("list");
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let tmp_path = tmp_dir.join("mod_downloads_user.toml");
 
@@ -2742,12 +3268,22 @@ mod tests {
 
         assert_eq!(
             count_mod_blocks_for_tp2(&saved, "cdtweaks"),
-            1,
-            "cdtweaks must have exactly one block after dedup; got:\n{saved}"
+            2,
+            "cdtweaks duplicate parents must both remain; got:\n{saved}"
         );
         assert!(
             saved.contains("tag = \"v18\""),
             "new tag pin must be present; got:\n{saved}"
+        );
+        assert!(saved.contains("commit = \"abc123\""));
+        let loaded = load_mod_download_sources_from_texts("", &saved, "");
+        assert_eq!(
+            loaded
+                .resolve_source("cdtweaks", Some("github"))
+                .unwrap()
+                .tag
+                .as_deref(),
+            Some("v18")
         );
 
         assert_eq!(
@@ -2959,5 +3495,406 @@ mod tests {
             source_link_label("http://example.com/mod"),
             "example.com/mod"
         );
+    }
+
+    const NAMED_CATALOG: &str = "format = 2\n\n[[mods]]\nname = \"Catalog Name\"\ntp2 = \"bionamed\"\n\n  [[mods.sources]]\n  id = \"primary\"\n  type = \"url\"\n  url = \"https://example.test/primary.zip\"\n\n  [[mods.sources]]\n  id = \"mirror\"\n  type = \"url\"\n  url = \"https://example.test/mirror.zip\"\n";
+
+    fn name_only(name: &str) -> String {
+        format!("format = 2\n\n[[mods]]\nname = \"{name}\"\ntp2 = \"bionamed\"\n")
+    }
+
+    fn clear_name_source(tp2: &str, aliases: &[&str]) -> ModDownloadSource {
+        ModDownloadSource {
+            tp2: tp2.to_string(),
+            name: String::new(),
+            source_id: "primary".to_string(),
+            source_label: "Maintainer label".to_string(),
+            kind: Some("github".to_string()),
+            url: "https://github.com/Owner/ClearName".to_string(),
+            github: Some("Owner/ClearName".to_string()),
+            commit: Some("edited-pin".to_string()),
+            aliases: aliases.iter().map(|alias| (*alias).to_string()).collect(),
+            config_files: vec!["config/settings.ini".to_string()],
+            ..ModDownloadSource::default()
+        }
+    }
+
+    fn clear_name_source_block(source: &ModDownloadSource) -> String {
+        format!(
+            "{}\n\n{}",
+            mod_header_with_categories(&source.tp2, "", &["Quest".to_string()]),
+            complete_source_block(source)
+        )
+    }
+
+    fn clear_name_new_parent_case(tp2: &str, global: bool) {
+        let _ambient = AmbientGuard::acquire();
+        let root = ConfigDirGuard::new("clear_name_new_parent");
+        let user_path = mod_downloads_user_path();
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        std::fs::write(&user_path, user_mod_downloads_content()).unwrap();
+        let list_path = root.0.join("list/mod_downloads_user.toml");
+        set_active_modlist_dir(Some(list_path.parent().unwrap().to_path_buf()));
+        let source = clear_name_source(tp2, &[]);
+        save_source_block_with_context(
+            tp2,
+            &source.source_label,
+            &source.source_id,
+            false,
+            &clear_name_source_block(&source),
+            (!global).then_some(list_path.as_path()),
+            SourceBlockSaveContext {
+                global,
+                categories: None,
+                name: Some(" \t "),
+            },
+        )
+        .unwrap();
+        let path = if global { &user_path } else { &list_path };
+        let saved = std::fs::read_to_string(path).unwrap();
+        let parsed: toml::Value = toml::from_str(&saved).unwrap();
+        let parent = &parsed["mods"][0];
+        let expected = if tp2 == "tdd" {
+            load_mod_download_sources_from_texts(default_mod_downloads_content(), "", "")
+                .mod_name(tp2)
+                .unwrap()
+        } else {
+            tp2.to_string()
+        };
+        assert_eq!(parent["name"].as_str(), Some(expected.as_str()));
+        assert_eq!(parent["sources"][0]["commit"].as_str(), Some("edited-pin"));
+        assert_eq!(
+            parent["sources"][0]["label"].as_str(),
+            Some("Maintainer label")
+        );
+        assert_eq!(
+            parent["sources"][0]["config_files"][0].as_str(),
+            Some("config/settings.ini")
+        );
+        assert!(
+            saved
+                .replace("\r\n", "\n")
+                .starts_with(&user_mod_downloads_content().replace("\r\n", "\n"))
+        );
+    }
+
+    #[test]
+    fn clear_name_new_parent_paths_write_default_names_for_both_destinations() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for global in [false, true] {
+            for tp2 in ["tdd", "bio-clear-unknown"] {
+                clear_name_new_parent_case(tp2, global);
+            }
+        }
+    }
+
+    fn clear_name_parent_source<'a>(
+        parents: &'a [toml::Value],
+        tp2: &str,
+        id: &str,
+    ) -> &'a toml::Value {
+        parents
+            .iter()
+            .filter(|parent| normalize_mod_download_tp2(parent["tp2"].as_str().unwrap()) == tp2)
+            .flat_map(|parent| parent["sources"].as_array().unwrap())
+            .find(|source| source["id"].as_str() == Some(id))
+            .unwrap()
+    }
+
+    fn assert_clear_name_preserved_parents(saved: &str, before: &str) {
+        let parsed: toml::Value = toml::from_str(saved).unwrap();
+        let parents = parsed["mods"].as_array().unwrap();
+        assert!(
+            parents
+                .iter()
+                .filter(
+                    |parent| ["bionamed", "bio-name-alias", "bio-name-new-alias"].contains(
+                        &normalize_mod_download_tp2(parent["tp2"].as_str().unwrap()).as_str()
+                    )
+                )
+                .all(|parent| parent["name"].as_str() == Some("bionamed"))
+        );
+        let before: toml::Value = toml::from_str(before).unwrap();
+        let before = before["mods"].as_array().unwrap();
+        assert_eq!(
+            parents
+                .iter()
+                .find(|parent| parent["tp2"].as_str() == Some("bio-unrelated")),
+            before
+                .iter()
+                .find(|parent| parent["tp2"].as_str() == Some("bio-unrelated"))
+        );
+        for (tp2, id) in [
+            ("bionamed", "mirror"),
+            ("bionamed", "extra"),
+            ("bio-name-alias", "alias"),
+            ("bio-name-new-alias", "new-alias"),
+        ] {
+            assert_eq!(
+                clear_name_parent_source(parents, tp2, id),
+                clear_name_parent_source(before, tp2, id)
+            );
+        }
+    }
+
+    fn assert_clear_name_persistence(defaults: &str, lower_user: &str, saved: &str, global: bool) {
+        let (user, list) = if global {
+            (saved, "")
+        } else {
+            (lower_user, saved)
+        };
+        let loaded = load_mod_download_sources_from_texts(defaults, user, list);
+        assert_eq!(loaded.mod_name("bionamed").as_deref(), Some("bionamed"));
+        assert_eq!(
+            loaded.mod_name("bio-name-alias").as_deref(),
+            Some("bionamed")
+        );
+        let changed_defaults = defaults.replace("Catalog Name", "Catalog changed");
+        let changed_user = lower_user.replace("User lower", "User changed");
+        let loaded = if global {
+            load_mod_download_sources_from_texts(&changed_defaults, saved, "")
+        } else {
+            load_mod_download_sources_from_texts(defaults, &changed_user, saved)
+        };
+        assert_eq!(loaded.mod_name("bionamed").as_deref(), Some("bionamed"));
+        assert_eq!(
+            loaded
+                .resolve_source("bionamed", Some("primary"))
+                .unwrap()
+                .commit
+                .as_deref(),
+            Some("edited-pin")
+        );
+    }
+
+    fn clear_name_alias_case(global: bool) {
+        let _ambient = AmbientGuard::acquire();
+        let root = ConfigDirGuard::new("clear_name_aliases");
+        let defaults = NAMED_CATALOG.replace(
+            "tp2 = \"bionamed\"",
+            "tp2 = \"bionamed\"\naliases = [\"bio-name-alias\", \"bio-name-new-alias\"]",
+        );
+        let lower_user = defaults.replace("Catalog Name", "User lower");
+        let destination = "format = 2\n[[mods]]\nname = \"Old main\"\ntp2 = \"bionamed\"\naliases = [\"bio-name-alias\"]\n[[mods.sources]]\nid = \"primary\"\ntype = \"url\"\nurl = \"https://example.test/old.zip\"\n[[mods.sources]]\nid = \"mirror\"\ntype = \"url\"\nurl = \"https://example.test/mirror.zip\"\n\n[[mods]]\nname = \"Old duplicate\"\ntp2 = \"bionamed\"\n[[mods.sources]]\nid = \"primary\"\ntype = \"url\"\nurl = \"https://example.test/stale.zip\"\ncommit = \"stale-pin\"\n[[mods.sources]]\nid = \"extra\"\ntype = \"url\"\nurl = \"https://example.test/extra.zip\"\n\n[[mods]]\nname = \"Old alias\"\ntp2 = \"setup-bio-name-alias.tp2\"\n[[mods.sources]]\nid = \"alias\"\ntype = \"url\"\nurl = \"https://example.test/alias.zip\"\n\n[[mods]]\nname = \"Old newly declared alias\"\ntp2 = \"bio-name-new-alias\"\n[[mods.sources]]\nid = \"new-alias\"\ntype = \"url\"\nurl = \"https://example.test/new-alias.zip\"\n\n[[mods]]\nname = \"Unrelated\"\ntp2 = \"bio-unrelated\"\n[[mods.sources]]\nid = \"primary\"\ntype = \"url\"\nurl = \"https://example.test/unrelated.zip\"\n";
+        let user_path = mod_downloads_user_path();
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        std::fs::write(&user_path, if global { destination } else { &lower_user }).unwrap();
+        let list_path = root.0.join("list/mod_downloads_user.toml");
+        std::fs::create_dir_all(list_path.parent().unwrap()).unwrap();
+        std::fs::write(&list_path, destination).unwrap();
+        set_active_modlist_dir(Some(list_path.parent().unwrap().to_path_buf()));
+        let source = clear_name_source("bionamed", &["bio-name-alias", "bio-name-new-alias"]);
+        save_source_block_with_context(
+            "bionamed",
+            &source.source_label,
+            "primary",
+            false,
+            &clear_name_source_block(&source),
+            (!global).then_some(list_path.as_path()),
+            SourceBlockSaveContext {
+                global,
+                categories: None,
+                name: Some(""),
+            },
+        )
+        .unwrap();
+        let saved = std::fs::read_to_string(if global { &user_path } else { &list_path }).unwrap();
+        assert_clear_name_preserved_parents(&saved, destination);
+        assert_clear_name_persistence(&defaults, &lower_user, &saved, global);
+        if !global {
+            assert_eq!(std::fs::read_to_string(&user_path).unwrap(), lower_user);
+        }
+    }
+
+    #[test]
+    fn clear_name_alias_duplicates_persist_default_name_despite_lower_changes() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for global in [false, true] {
+            clear_name_alias_case(global);
+        }
+    }
+
+    fn shown_names(load: &ModDownloadsLoad) -> Vec<String> {
+        load.find_sources("bionamed")
+            .into_iter()
+            .map(|source| source.name)
+            .collect()
+    }
+
+    fn resolved_shape(load: &ModDownloadsLoad) -> Vec<(String, String, String, String, bool)> {
+        load.sources
+            .iter()
+            .map(|source| {
+                (
+                    source.tp2.clone(),
+                    source.source_id.clone(),
+                    source.source_label.clone(),
+                    source.url.clone(),
+                    source.source_default,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_user_name_renames_every_source_of_the_mod() {
+        let load = load_mod_download_sources_from_texts(NAMED_CATALOG, &name_only("User Name"), "");
+
+        assert_eq!(shown_names(&load), vec!["User Name", "User Name"]);
+        assert_eq!(
+            load.mod_name("setup-bionamed.tp2").as_deref(),
+            Some("User Name")
+        );
+    }
+
+    #[test]
+    fn a_modlist_name_beats_the_user_name_and_the_catalog_name() {
+        let load = load_mod_download_sources_from_texts(
+            NAMED_CATALOG,
+            &name_only("User Name"),
+            &name_only("List Name"),
+        );
+
+        assert_eq!(shown_names(&load), vec!["List Name", "List Name"]);
+        assert_eq!(load.mod_name("bionamed").as_deref(), Some("List Name"));
+    }
+
+    #[test]
+    fn a_modlist_source_without_a_name_keeps_the_user_name() {
+        let modlist_text = "format = 2\n\n[[mods]]\ntp2 = \"bionamed\"\n\n  [[mods.sources]]\n  id = \"primary\"\n  type = \"url\"\n  url = \"https://example.test/list.zip\"\n";
+        let load = load_mod_download_sources_from_texts(
+            NAMED_CATALOG,
+            &name_only("User Name"),
+            modlist_text,
+        );
+
+        assert_eq!(
+            load.resolve_source("bionamed", Some("primary"))
+                .map(|source| source.url)
+                .as_deref(),
+            Some("https://example.test/list.zip")
+        );
+        assert_eq!(shown_names(&load), vec!["User Name", "User Name"]);
+    }
+
+    #[test]
+    fn a_name_that_is_only_the_tp2_is_no_rename() {
+        let modlist_text = "format = 2\n\n[[mods]]\nname = \"BioNamed\"\ntp2 = \"bionamed\"\n\n  [[mods.sources]]\n  id = \"primary\"\n  type = \"url\"\n  url = \"https://example.test/list.zip\"\n";
+        let load = load_mod_download_sources_from_texts(NAMED_CATALOG, "", modlist_text);
+
+        assert_eq!(shown_names(&load), vec!["Catalog Name", "Catalog Name"]);
+    }
+
+    #[test]
+    fn a_name_only_entry_adds_no_source() {
+        let plain = load_mod_download_sources_from_texts(NAMED_CATALOG, "", "");
+        let named = name_only("Renamed");
+        let catalog_with_name = format!("{NAMED_CATALOG}\n{}", named.replace("format = 2", ""));
+        let layered = [
+            load_mod_download_sources_from_texts(&catalog_with_name, "", ""),
+            load_mod_download_sources_from_texts(NAMED_CATALOG, &named, ""),
+            load_mod_download_sources_from_texts(NAMED_CATALOG, "", &named),
+            load_mod_download_sources_from_texts(NAMED_CATALOG, &named, &named),
+        ];
+
+        for load in &layered {
+            assert_eq!(load.error, None);
+            assert_eq!(resolved_shape(load), resolved_shape(&plain));
+        }
+        let tiers = source_tiers_from_texts(NAMED_CATALOG, &named, &named);
+        assert_eq!(tiers.tier_of("bionamed", "primary"), SourceTier::Default);
+        assert_eq!(tiers.tier_of("bionamed", "mirror"), SourceTier::Default);
+    }
+
+    fn preserved_save_text() -> &'static str {
+        "format = 2\n[[mods]]\nname = \"First name\"\ntp2 = \"bionamed\"\nconfig_files = [\"first.ini\"]\n[[mods.sources]]\nid = \"primary\"\ntype = \"url\"\nurl = \"https://example.test/first.zip\"\ncommit = \"first-pin\"\n[[mods.sources]]\nid = \"mirror\"\ntype = \"url\"\nurl = \"https://example.test/mirror.zip\"\n\n[[mods]]\nname = \"Last name\"\ntp2 = \"bionamed\"\nconfig_files = [\"last.ini\"]\n[[mods.sources]]\nid = \"primary\"\ntype = \"url\"\nurl = \"https://example.test/last.zip\"\ncommit = \"last-pin\"\n[[mods.sources]]\nid = \"extra\"\ntype = \"url\"\nurl = \"https://example.test/extra.zip\"\ncommit = \"extra-pin\"\n\n[[mods]]\nname = \"Unrelated\"\ntp2 = \"bio-other\"\n[[mods.sources]]\nid = \"primary\"\ntype = \"url\"\nurl = \"https://example.test/other.zip\"\n"
+    }
+
+    fn preserving_save_case(global: bool, name: Option<&str>, source_id: &str) {
+        let _ambient = AmbientGuard::acquire();
+        let root = ConfigDirGuard::new("preserving_all_intents");
+        let user_path = mod_downloads_user_path();
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        let list_path = root.0.join("list/mod_downloads_user.toml");
+        std::fs::create_dir_all(list_path.parent().unwrap()).unwrap();
+        for path in [&user_path, &list_path] {
+            std::fs::write(path, preserved_save_text()).unwrap();
+        }
+        let mut source = clear_name_source("bionamed", &[]);
+        source.source_id = source_id.to_string();
+        save_source_block_with_context(
+            "bionamed",
+            &source.source_label,
+            source_id,
+            false,
+            &clear_name_source_block(&source),
+            (!global).then_some(list_path.as_path()),
+            SourceBlockSaveContext {
+                global,
+                categories: None,
+                name,
+            },
+        )
+        .unwrap();
+        let saved = std::fs::read_to_string(if global { &user_path } else { &list_path }).unwrap();
+        let after: toml::Value = toml::from_str(&saved).unwrap();
+        let before: toml::Value = toml::from_str(preserved_save_text()).unwrap();
+        assert_eq!(after["mods"].as_array().unwrap().len(), 3);
+        assert_eq!(after["mods"][2], before["mods"][2]);
+        assert_eq!(after["mods"][0]["sources"], before["mods"][0]["sources"]);
+        for index in [0, 1] {
+            assert_eq!(
+                after["mods"][index]["config_files"],
+                before["mods"][index]["config_files"]
+            );
+            assert_eq!(
+                after["mods"][index]["name"].as_str(),
+                name.or_else(|| before["mods"][index]["name"].as_str())
+            );
+        }
+        let parents = after["mods"].as_array().unwrap();
+        assert_eq!(
+            clear_name_parent_source(parents, "bionamed", "extra")["commit"].as_str(),
+            Some("extra-pin")
+        );
+        let loaded = load_mod_download_sources_from_texts("", &saved, "");
+        assert_eq!(
+            loaded
+                .resolve_source("bionamed", Some(source_id))
+                .unwrap()
+                .commit
+                .as_deref(),
+            Some("edited-pin")
+        );
+        let last = after["mods"][1]["sources"].as_array().unwrap();
+        assert_eq!(
+            last.iter()
+                .filter(|item| item["id"].as_str() == Some(source_id))
+                .count(),
+            1
+        );
+        assert_eq!(last.len(), if source_id == "primary" { 2 } else { 3 });
+        assert_eq!(
+            std::fs::read_to_string(if global { &list_path } else { &user_path }).unwrap(),
+            preserved_save_text()
+        );
+    }
+
+    #[test]
+    fn working_folders_repair_raw_and_nonblank_saves_preserve_duplicate_data() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for global in [false, true] {
+            for name in [None, Some("Requested name")] {
+                for source_id in ["primary", "new-source"] {
+                    preserving_save_case(global, name, source_id);
+                }
+            }
+        }
     }
 }

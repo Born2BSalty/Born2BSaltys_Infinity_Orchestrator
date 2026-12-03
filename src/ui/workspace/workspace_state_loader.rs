@@ -91,22 +91,40 @@ pub fn populate_wizard_state_from_workspace(
     .to_string();
 
     crate::install_runtime::per_install_dirs::clear_per_install_fields(&mut wizard_state.step1);
-    sync_paths_from_settings(settings_store, wizard_state);
-
-    let derive_failure = crate::install_runtime::per_install_dirs::derive_per_install_dirs(
-        &mut wizard_state.step1,
-        &entry.destination_folder,
-        entry.game,
-    )
-    .err();
+    let settings = settings_store.load().ok().map(|settings| settings.step1);
+    if let Some(settings) = settings.as_ref() {
+        copy_settings_paths(settings.clone().into(), wizard_state);
+    }
+    let dirs =
+        crate::install_runtime::per_install_dirs::resolve(&entry.destination_folder, entry.game);
+    let mut proposed = wizard_state.step1.clone();
+    proposed.mods_folder = dirs.mods_folder.to_string_lossy().into_owned();
+    select_mods_source(workspace, settings.as_ref(), &mut proposed);
+    let validation =
+        crate::install_runtime::start_hooks::validate_proposed_destination_working_folders(
+            &proposed,
+            &entry.destination_folder,
+            entry.game,
+        )
+        .and_then(|()| crate::app::state_validation::validate_working_folders(&proposed));
+    let derive_failure = validation
+        .and_then(|()| {
+            crate::install_runtime::per_install_dirs::derive_per_install_dirs(
+                &mut wizard_state.step1,
+                &entry.destination_folder,
+                entry.game,
+            )
+            .map(|_| ())
+        })
+        .err();
     if let Some(err) = derive_failure.as_deref() {
+        crate::install_runtime::per_install_dirs::clear_per_install_fields(&mut wizard_state.step1);
         tracing::warn!(
             target = "orchestrator",
             "workspace cold-load re-derive failed: {err}"
         );
     }
-
-    apply_mods_source(workspace, settings_store, wizard_state);
+    select_mods_source(workspace, settings.as_ref(), &mut wizard_state.step1);
 
     reset_scanned_step2_set(wizard_state);
     wizard_state.step3.answer_book.clear();
@@ -609,7 +627,10 @@ pub fn sync_paths_from_settings(settings_store: &SettingsStore, wizard_state: &m
     let Ok(settings) = settings_store.load() else {
         return;
     };
-    let from: crate::app::state::Step1State = settings.step1.into();
+    copy_settings_paths(settings.step1.into(), wizard_state);
+}
+
+fn copy_settings_paths(from: Step1State, wizard_state: &mut WizardState) {
     let dst = &mut wizard_state.step1;
 
     dst.bgee_game_folder = from.bgee_game_folder;
@@ -623,35 +644,147 @@ pub fn sync_paths_from_settings(settings_store: &SettingsStore, wizard_state: &m
     dst.mod_installer_binary = from.mod_installer_binary;
 }
 
+#[cfg(test)]
 fn apply_mods_source(
     workspace: &ModlistWorkspaceState,
     settings_store: &SettingsStore,
     wizard_state: &mut WizardState,
 ) {
-    wizard_state.step1.install_mode = Step1State::INSTALL_MODE_BUILD_FROM_SCANNED_MODS.to_string();
-    wizard_state.step1.sync_install_mode_flags();
-    match workspace.mods_source {
-        ModsSource::GlobalModsFolder => {
-            if let Ok(settings) = settings_store.load() {
-                let folder = settings.step1.effective_global_mods_folder().to_string();
-                if !folder.trim().is_empty() {
-                    wizard_state.step1.mods_folder = folder;
-                    return;
-                }
-            }
+    let settings = settings_store.load().ok().map(|settings| settings.step1);
+    select_mods_source(workspace, settings.as_ref(), &mut wizard_state.step1);
+}
+
+fn select_mods_source(
+    workspace: &ModlistWorkspaceState,
+    settings: Option<&crate::settings::model::Step1Settings>,
+    step1: &mut Step1State,
+) {
+    step1.install_mode = Step1State::INSTALL_MODE_BUILD_FROM_SCANNED_MODS.to_string();
+    step1.sync_install_mode_flags();
+    if workspace.mods_source == ModsSource::GlobalModsFolder
+        && let Some(settings) = settings
+    {
+        let folder = settings.effective_global_mods_folder();
+        if !folder.trim().is_empty() {
+            step1.mods_folder = folder.to_string();
+            return;
         }
-        ModsSource::InstallationFolder => {}
     }
-    let Some(folder) = workspace
+    if let Some(folder) = workspace
         .scratch_mods_folder
         .as_deref()
         .map(str::trim)
         .filter(|folder| !folder.is_empty())
-    else {
-        return;
-    };
+    {
+        step1.mods_folder = folder.to_string();
+    }
+}
 
-    wizard_state.step1.mods_folder = folder.to_string();
+#[cfg(test)]
+mod working_folder_cold_load_tests {
+    use super::*;
+    use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+    use crate::registry::model::Game;
+
+    #[test]
+    fn working_folders_workspace_cold_load_refuses_before_derivation_and_recovers_sources() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for source in 0..3 {
+            for conflict in 0..3 {
+                let root = CallerRoot::new("cold-load");
+                let store = SettingsStore::new_with_path(root.root.join("settings.json"));
+                let mut settings = crate::settings::model::AppSettings {
+                    step1: root.step1().into(),
+                    ..Default::default()
+                };
+                if source == 2 {
+                    settings.step1.global_mods_folder.clear();
+                }
+                let workspace = ModlistWorkspaceState {
+                    mods_source: if source == 0 {
+                        ModsSource::InstallationFolder
+                    } else {
+                        ModsSource::GlobalModsFolder
+                    },
+                    scratch_mods_folder: Some(
+                        root.root.join("scratch").to_string_lossy().into_owned(),
+                    ),
+                    ..Default::default()
+                };
+                let entry = ModlistEntry {
+                    id: "WFCOLD000001".to_string(),
+                    game: Game::BGEE,
+                    destination_folder: root.root.to_string_lossy().into_owned(),
+                    ..Default::default()
+                };
+                let valid = settings.clone();
+                match conflict {
+                    0 => settings
+                        .step1
+                        .mods_archive_folder
+                        .clone_from(&settings.step1.mods_backup_folder),
+                    1 => {
+                        settings.step1.mods_archive_folder =
+                            root.root.join("mods/inside").to_string_lossy().into_owned();
+                    }
+                    _ => {
+                        settings.step1.mods_backup_folder = if source == 1 {
+                            settings.step1.global_mods_folder.clone()
+                        } else {
+                            root.root
+                                .join("scratch/inside")
+                                .to_string_lossy()
+                                .into_owned()
+                        };
+                    }
+                }
+                std::fs::write(
+                    store.path(),
+                    serde_json::to_vec(&settings).expect("settings"),
+                )
+                .expect("persist permissive settings fixture");
+                std::fs::write(root.root.join("sentinel"), b"unchanged cold-load fixture")
+                    .expect("sentinel");
+                let files = root.snapshot();
+                let mut state = WizardState::default();
+                state.step1.mods_folder = "stale source".to_string();
+                let failure =
+                    populate_wizard_state_from_workspace(&workspace, &entry, &store, &mut state);
+                assert!(
+                    failure
+                        .expect("surfaced refusal")
+                        .contains("must be separate")
+                );
+                assert_eq!(
+                    state.step1.mods_archive_folder,
+                    settings.step1.mods_archive_folder
+                );
+                assert_eq!(
+                    state.step1.mods_backup_folder,
+                    settings.step1.mods_backup_folder
+                );
+                assert_eq!(state.step1.weidu_log_folder, "");
+                assert_eq!(root.snapshot(), files);
+                store.save(&valid).expect("correct to siblings");
+                let failure =
+                    populate_wizard_state_from_workspace(&workspace, &entry, &store, &mut state);
+                assert!(failure.is_none(), "{failure:?}");
+                let expected = if source == 1 {
+                    valid.step1.global_mods_folder
+                } else {
+                    workspace.scratch_mods_folder.expect("scratch source")
+                };
+                assert_eq!(state.step1.mods_folder, expected);
+                assert!(root.root.join("mods").is_dir());
+                assert_eq!(
+                    std::fs::read(root.root.join("sentinel")).expect("sentinel"),
+                    b"unchanged cold-load fixture"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1129,19 +1262,14 @@ mod tests {
         )]
     }
 
-    fn temp_ws_store(label: &str) -> WorkspaceStore {
-        let path = std::env::temp_dir().join(format!(
-            "bio_fixrun1_{}_{}_workspace.json",
-            std::process::id(),
-            label
-        ));
-        let _ = std::fs::remove_file(&path);
-        WorkspaceStore::new_with_path(path)
-    }
-
     #[test]
     fn bug_a_step2_toggle_round_trips_through_nav_away_write() {
-        let store = temp_ws_store("bug_a");
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("workspace-bug-a");
+        let store = WorkspaceStore::new_with_path(root.root.join("workspace.json"));
         let a_entry = entry(Game::BGEE);
 
         let mut ws = WizardState::default();

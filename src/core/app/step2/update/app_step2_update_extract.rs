@@ -55,6 +55,10 @@ pub(crate) fn start_step2_update_extract(
     step2_update_extract_rx: &mut Option<Receiver<Step2UpdateExtractEvent>>,
     install_ctx_installed_refs_path: Option<&Path>,
 ) -> bool {
+    if let Err(reason) = crate::app::state_validation::validate_working_folders(&state.step1) {
+        state.step2.scan_status = reason;
+        return false;
+    }
     if crate::app::app_step2_update_download::catalog_destination_busy(&state.step1.mods_folder)
         || crate::app::app_step2_update_download::catalog_destination_busy(
             &state.step1.mods_archive_folder,
@@ -1069,5 +1073,35 @@ mod tests {
             state.step2.scan_status,
             "Extract updates failed: worker disconnected"
         );
+    }
+
+    #[test]
+    fn working_folders_extract_refuses_global_and_effective_overlaps_before_planning() {
+        let _lock = ambient_lock();
+        let root = ExtractEngineRoot::new();
+        for effective in [false, true] {
+            let mut state = WizardState::default();
+            state.step1.global_mods_folder = root.0.join("global").to_string_lossy().into_owned();
+            state.step1.mods_folder = root.0.join("mods").to_string_lossy().into_owned();
+            state.step1.mods_archive_folder = root.0.join("archive").to_string_lossy().into_owned();
+            state.step1.mods_backup_folder = root.0.join("backup").to_string_lossy().into_owned();
+            if effective {
+                state.step1.mods_folder =
+                    root.0.join("archive/inside").to_string_lossy().into_owned();
+            } else {
+                state
+                    .step1
+                    .global_mods_folder
+                    .clone_from(&state.step1.mods_backup_folder);
+            }
+            state.step2.update_selected_extract_progress = Some((3, 5));
+            let mut rx = None;
+            assert!(!start_step2_update_extract(&mut state, &mut rx, None));
+            assert!(rx.is_none());
+            assert!(!state.step2.update_selected_extract_running);
+            assert_eq!(state.step2.update_selected_extract_progress, Some((3, 5)));
+            assert!(state.step2.scan_status.contains("must be separate"));
+            assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+        }
     }
 }

@@ -5,8 +5,59 @@ use super::state::Step1State;
 #[path = "state_validation_paths.rs"]
 mod paths;
 
+pub(crate) fn validate_working_folders(s: &Step1State) -> Result<(), String> {
+    validate_proposed_working_folders(s, std::path::Path::new(s.mods_folder.trim()))
+}
+
+pub(crate) fn validate_proposed_working_folders(
+    s: &Step1State,
+    effective_mods: &std::path::Path,
+) -> Result<(), String> {
+    crate::settings::working_folders::validate(
+        &s.global_mods_folder,
+        &s.mods_archive_folder,
+        &s.mods_backup_folder,
+    )?;
+    crate::settings::working_folders::validate_paths([
+        effective_mods,
+        std::path::Path::new(s.mods_archive_folder.trim()),
+        std::path::Path::new(s.mods_backup_folder.trim()),
+    ])
+}
+
+#[cfg(test)]
+mod proposed_working_folder_tests {
+    use super::*;
+    use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+
+    #[test]
+    fn working_folders_proposed_root_uses_actual_selection_and_still_checks_configured_roots() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("proposed-root");
+        let mut step1 = root.step1();
+        step1.mods_folder.clone_from(&step1.mods_archive_folder);
+        let before = root.snapshot();
+        let proposed = root.root.join("mods");
+        assert!(validate_working_folders(&step1).is_err());
+        validate_proposed_working_folders(&step1, &proposed).expect("valid proposed siblings");
+        assert!(
+            validate_proposed_working_folders(&step1, &root.root.join("Archive/nested")).is_err()
+        );
+        step1
+            .global_mods_folder
+            .clone_from(&step1.mods_backup_folder);
+        assert!(validate_proposed_working_folders(&step1, &proposed).is_err());
+        assert_eq!(root.snapshot(), before);
+    }
+}
+
 #[must_use]
 pub fn is_step1_valid(s: &Step1State) -> bool {
+    if validate_working_folders(s).is_err() {
+        return false;
+    }
     if !has_value(&s.mods_folder) || !has_value(&s.weidu_binary) {
         return false;
     }
@@ -87,6 +138,9 @@ pub fn is_step1_valid(s: &Step1State) -> bool {
 
 #[must_use]
 pub fn settings_paths_ok(s: &Step1State) -> bool {
+    if validate_working_folders(s).is_err() {
+        return false;
+    }
     if !has_value(&s.weidu_binary) {
         return false;
     }
@@ -135,6 +189,9 @@ fn has_value(value: &str) -> bool {
 
 pub(super) fn step1_validation_messages(s: &Step1State) -> Vec<String> {
     let mut out = Vec::new();
+    if let Err(reason) = validate_working_folders(s) {
+        out.push(reason);
+    }
     if !has_value(&s.mods_folder) {
         out.push("Mods Folder is required".to_string());
     }
@@ -313,5 +370,41 @@ mod tests {
         let mut tools_missing = s;
         tools_missing.weidu_binary = String::new();
         assert!(!settings_paths_ok(&tools_missing));
+    }
+
+    #[test]
+    fn working_folders_core_validation_checks_global_and_effective_paths_without_archive_toggle() {
+        let root = std::env::temp_dir().join(format!("bio_working_core_{}", std::process::id()));
+        let mut valid = base();
+        valid.download_archive = false;
+        valid.bgee_game_folder = root.join("game").to_string_lossy().into_owned();
+        valid.global_mods_folder = root.join("Global").to_string_lossy().into_owned();
+        valid.mods_folder = root.join("Workspace").to_string_lossy().into_owned();
+        valid.mods_archive_folder = root.join("Archive").to_string_lossy().into_owned();
+        valid.mods_backup_folder = root.join("Backup").to_string_lossy().into_owned();
+        assert!(is_step1_valid(&valid));
+        assert!(settings_paths_ok(&valid));
+        for effective in [false, true] {
+            let mut invalid = valid.clone();
+            if effective {
+                invalid.mods_folder = std::path::Path::new(&invalid.mods_archive_folder)
+                    .join("inside")
+                    .to_string_lossy()
+                    .into_owned();
+            } else {
+                invalid
+                    .global_mods_folder
+                    .clone_from(&invalid.mods_backup_folder);
+            }
+            assert!(!invalid.download_archive);
+            assert!(!is_step1_valid(&invalid));
+            assert!(!settings_paths_ok(&invalid));
+            assert!(
+                step1_validation_messages(&invalid)
+                    .iter()
+                    .any(|message| message.contains("must be separate"))
+            );
+        }
+        assert!(!root.exists());
     }
 }

@@ -69,6 +69,19 @@ pub(crate) fn mint_and_arm(
         choice,
     } = derive_inputs(request);
 
+    let inputs = crate::ui::install::stage_downloading::LivePipelineInputs {
+        destination: dest.clone(),
+        game,
+        workflow: crate::install_runtime::flag_policies::InstallWorkflow::ForkAndModify,
+        code: code.clone(),
+    };
+    if let Err(reason) =
+        crate::ui::install::stage_downloading::validate_pipeline_proposal(orchestrator, &inputs)
+    {
+        crate::ui::install::stage_downloading::set_pipeline_arm_error(orchestrator, &reason);
+        return Err(ForkMintError::DestinationRefused(reason));
+    }
+
     let claim = resolve_destination_claim(
         &orchestrator.registry,
         &ClaimContext {
@@ -270,42 +283,71 @@ pub fn fork_workspace_relpath(modlist_id: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
 
-    struct AmbientGuard(Option<std::path::PathBuf>);
+    #[test]
+    fn working_folders_fork_mint_refuses_before_owner_hold_and_persistence() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for prospective in [false, true] {
+            let root = CallerRoot::new("fork-mint-refused");
+            let mut app = root.app();
+            let destination = root.root.join("destination");
+            let destination_text = destination.to_string_lossy().into_owned();
+            app.registry.entries.push(ModlistEntry {
+                id: "FORKOWNER001".to_string(),
+                name: "Owner".to_string(),
+                destination_folder: destination_text.clone(),
+                state: ModlistState::Installed,
+                ..Default::default()
+            });
+            app.registry_store.save(&app.registry).unwrap();
+            let owner = crate::registry::store_workspace::modlist_data_dir("FORKOWNER001");
+            std::fs::create_dir_all(&owner).unwrap();
+            std::fs::write(owner.join("workspace.json"), b"owned workspace").unwrap();
+            let code = crate::app::modlist_share::encode_share_payload_text(
+                &serde_json::json!({"format_version": 1, "game_install": "BGEE",
+                    "install_mode": "start_from_scratch", "weidu_logs": {
+                        "bgee": "~MOD/MOD.TP2~ #0 #0 // A component"
+                    }, "name": "Parent"})
+                .to_string(),
+            )
+            .unwrap();
+            let preview = crate::app::modlist_share::preview_modlist_share_code(&code).unwrap();
+            if prospective {
+                app.wizard_state.step1.mods_archive_folder = destination
+                    .join("mods/archive")
+                    .to_string_lossy()
+                    .into_owned();
+            } else {
+                app.wizard_state.step1.mods_backup_folder =
+                    app.wizard_state.step1.global_mods_folder.clone();
+            }
+            let before = root.snapshot();
+            let ambient = crate::app::mod_downloads::active_modlist_dir();
+            let request = ForkArmRequest {
+                preview: &preview,
+                name: "Fork",
+                destination: &destination_text,
+                code: &code,
+                choice: Some(DestChoice::Clear),
+            };
 
-    impl AmbientGuard {
-        fn acquire() -> Self {
-            Self(crate::app::mod_downloads::active_modlist_dir())
+            assert!(mint_and_arm(&mut app, &request).is_err());
+
+            assert!(app.install_screen_state.pipeline_arm_error.is_some());
+            assert_eq!(app.registry.entries.len(), 1);
+            assert!(app.registry.find("FORKOWNER001").is_some());
+            assert!(app.pending_replaced_entry.is_none());
+            assert!(app.active_install_modlist_id.is_none());
+            assert_eq!(crate::app::mod_downloads::active_modlist_dir(), ambient);
+            assert_eq!(root.snapshot(), before);
         }
     }
 
-    impl Drop for AmbientGuard {
-        fn drop(&mut self) {
-            crate::app::mod_downloads::set_active_modlist_dir(self.0.take());
-        }
-    }
     use super::*;
     use crate::app::modlist_share::ForkAncestor;
     use crate::registry::model::{ModlistEntry, ModlistRegistry, ModlistState};
-
-    struct TempDestGuard(std::path::PathBuf);
-
-    impl TempDestGuard {
-        fn new(tag: &str) -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("bio_fork_arm_test_{tag}_{}", std::process::id()));
-            Self(path)
-        }
-
-        fn as_string(&self) -> String {
-            self.0.to_string_lossy().into_owned()
-        }
-    }
-
-    impl Drop for TempDestGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn preview(name: Option<&str>, author: Option<&str>, game: &str) -> ModlistSharePreview {
         ModlistSharePreview {
@@ -481,17 +523,18 @@ mod tests {
 
     #[test]
     fn fork_take_over_holds_the_old_owner_and_removes_its_data_dir() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
         let _ambient_lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ambient_guard = AmbientGuard::acquire();
-        let dest = TempDestGuard::new("fork-take-over");
-        let mut app = OrchestratorApp::new_isolated_for_test("fork-take-over");
+        let root = CallerRoot::new("fork-take-over");
+        let mut app = root.app();
+        let dest_string = root.root.join("destination").to_string_lossy().into_owned();
         app.registry.entries.push(ModlistEntry {
             id: "OLD000000001".to_string(),
             name: "Old fork".to_string(),
             game: Game::EET,
-            destination_folder: dest.as_string(),
+            destination_folder: dest_string.clone(),
             state: ModlistState::InProgress,
             ..Default::default()
         });
@@ -499,8 +542,15 @@ mod tests {
         std::fs::create_dir_all(&old_data_dir).expect("seed the old data dir");
 
         let p = preview(Some("Parent"), Some("@p"), "EET");
-        let dest_string = dest.as_string();
-        let req = request(&p, "New fork", &dest_string, "code");
+        let code = crate::app::modlist_share::encode_share_payload_text(
+            &serde_json::json!({"format_version": 1, "game_install": "EET",
+            "install_mode": "start_from_scratch", "weidu_logs": {
+                "bgee": "~MOD/MOD.TP2~ #0 #0 // A component"
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let req = request(&p, "New fork", &dest_string, &code);
 
         let report = mint_and_arm(&mut app, &req).expect("mint ok");
 

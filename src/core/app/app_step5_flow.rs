@@ -192,6 +192,12 @@ where
         return false;
     }
 
+    if let Err(error) = crate::app::state_validation::validate_working_folders(&state.step1) {
+        state.step5.start_install_requested = false;
+        state.step5.last_status_text = format!("Install start failed: {error}");
+        return false;
+    }
+
     reset_attempt_report_metadata(state);
     ensure_step5_terminal(step5_terminal, step5_terminal_error);
     let Some(term) = step5_terminal.as_mut() else {
@@ -252,6 +258,90 @@ fn reset_attempt_report_metadata(state: &mut WizardState) {
     state.step5.install_started_unix_secs = None;
     state.step5.last_cancel_mode = "none".to_string();
     state.step5.last_install_failed = false;
+}
+
+#[cfg(test)]
+mod working_folder_actual_start_tests {
+    use super::*;
+    use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+
+    #[test]
+    fn working_folders_actual_start_refuses_before_terminal_report_and_tool_work() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for overlap in 0..2 {
+            for terminal_state in 0..3 {
+                let root = CallerRoot::new("actual-start");
+                let mut state = WizardState {
+                    step1: root.step1(),
+                    ..Default::default()
+                };
+                let target = root.root.join("target");
+                std::fs::create_dir(&target).expect("target");
+                std::fs::write(target.join("chitin.key"), b"target sentinel").expect("game marker");
+                let tool = root.root.join("inert-tool.exe");
+                std::fs::write(&tool, b"never execute").expect("tool sentinel");
+                state.step1.mod_installer_binary = tool.to_string_lossy().into_owned();
+                state.step1.weidu_binary = state.step1.mod_installer_binary.clone();
+                state.step1.generate_directory = target.to_string_lossy().into_owned();
+                state.step1.bgee_game_folder = state.step1.generate_directory.clone();
+                state.step1.generate_directory_enabled = true;
+                if overlap == 0 {
+                    state
+                        .step1
+                        .global_mods_folder
+                        .clone_from(&state.step1.mods_archive_folder);
+                } else {
+                    state.step1.mods_folder = root
+                        .root
+                        .join("Backup/nested")
+                        .to_string_lossy()
+                        .into_owned();
+                }
+                state.step5.start_install_requested = true;
+                state.step5.run_counter = 41;
+                state.step5.diagnostics_run_id = Some("existing-run".to_string());
+                state.step5.basic_install_report_state = "existing-report-state".to_string();
+                state.step5.install_choice = "existing-choice".to_string();
+                let before = state.step5.clone();
+                let files = root.snapshot();
+                let mut terminal = (terminal_state == 1)
+                    .then(|| EmbeddedTerminal::new().expect("memory terminal"));
+                let mut error =
+                    (terminal_state == 2).then(|| "fixture terminal unavailable".to_string());
+                let before_error = error.clone();
+                let mut receiver = None;
+                let mut pending = None;
+                let invoked = std::cell::Cell::new(0);
+                assert!(!start_if_requested_with(
+                    &mut state,
+                    &mut terminal,
+                    &mut error,
+                    &mut receiver,
+                    &mut pending,
+                    |_, _, _, _| {
+                        invoked.set(invoked.get() + 1);
+                        std::sync::mpsc::channel().1
+                    },
+                ));
+                assert_eq!(invoked.get(), 0);
+                assert_eq!(terminal.is_some(), terminal_state == 1);
+                assert_eq!(error, before_error);
+                assert!(receiver.is_none());
+                assert!(pending.is_none());
+                assert!(state.step5.last_status_text.contains("must be separate"));
+                let mut expected = before;
+                expected.start_install_requested = false;
+                expected
+                    .last_status_text
+                    .clone_from(&state.step5.last_status_text);
+                assert_eq!(state.step5, expected);
+                assert_eq!(root.snapshot(), files);
+                assert!(!target.join("bio_support").exists());
+            }
+        }
+    }
 }
 
 pub(crate) fn poll_step5_terminal(
