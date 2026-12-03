@@ -154,9 +154,16 @@ impl VersionsDrawerUi {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Step2CategoriesState<Flag = bool> {
+    pub open: Flag,
+    pub filter: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step2State<Flag = bool> {
     pub search_query: String,
+    pub categories: Step2CategoriesState<Flag>,
     pub scan_status: String,
     pub scan_progress_percent: u8,
     pub active_game_tab: String,
@@ -259,6 +266,7 @@ impl Default for Step2State {
     fn default() -> Self {
         Self {
             search_query: String::new(),
+            categories: Step2CategoriesState::default(),
             scan_status: "Idle".to_string(),
             scan_progress_percent: 0,
             active_game_tab: "BGEE".to_string(),

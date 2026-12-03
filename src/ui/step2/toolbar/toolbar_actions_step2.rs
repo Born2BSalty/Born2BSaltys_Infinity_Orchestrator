@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Born2BSalty
 
+use crate::app::mod_downloads::load_mod_download_sources;
 use crate::app::state::WizardState;
+use crate::ui::step2::categories_step2::CategoryIndex;
 use crate::ui::step2::prompt_popup_step2::open_toolbar_prompt_popup;
-use crate::ui::step2::service_list_ops_step2::{clear_all, select_visible};
+use crate::ui::step2::service_list_ops_step2::{clear_all, select_visible_in_category};
 use crate::ui::step2::state_step2::active_mods_mut;
 use crate::ui::step2::toolbar_compat_step2::{Step2ToolbarCompatSummary, Step2ToolbarIssueTarget};
 use crate::ui::step5::service_diagnostics_support_step5::export_diagnostics;
@@ -36,7 +38,17 @@ pub(crate) fn select_visible_and_refresh_compat(state: &mut WizardState) {
     let filter = state.step2.search_query.trim().to_lowercase();
     let mut next_order = state.step2.next_selection_order;
     let mods = active_mods_mut(&mut state.step2);
-    select_visible(mods, &filter, &mut next_order);
+    let categories = CategoryIndex::from_load(mods, &load_mod_download_sources());
+    categories.normalize_filter(&mut state.step2);
+    let category = state.step2.categories.filter.clone();
+    let mods = active_mods_mut(&mut state.step2);
+    select_visible_in_category(
+        mods,
+        &filter,
+        &mut next_order,
+        &categories,
+        category.as_deref(),
+    );
     state.step2.next_selection_order = next_order;
     refresh_compat(state);
 }

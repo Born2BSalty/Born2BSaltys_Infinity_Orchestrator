@@ -3,6 +3,7 @@
 
 use crate::app::game_authority::{self, GameSlot};
 use crate::app::state::{Step2ModState, WizardState};
+use crate::ui::step2::categories_step2::CategoryIndex;
 use crate::ui::step2::tree_selection_rules_step2::{
     enforce_collapsible_group_umbrella_after_bulk, enforce_subcomponent_single_select_keep_first,
     enforce_tp2_same_mod_exclusive_after_bulk,
@@ -33,9 +34,17 @@ pub fn clear_all(mods: &mut [Step2ModState], next_selection_order: &mut usize) {
     *next_selection_order = 1;
 }
 
-pub fn select_visible(mods: &mut [Step2ModState], filter: &str, next_selection_order: &mut usize) {
+pub(super) fn select_visible_in_category(
+    mods: &mut [Step2ModState],
+    filter: &str,
+    next_selection_order: &mut usize,
+    categories: &CategoryIndex,
+    category: Option<&str>,
+) {
     for mod_state in mods {
-        if !mod_matches_filter(mod_state, filter) {
+        if !mod_matches_filter(mod_state, filter)
+            || !categories.matches(&mod_state.tp_file, category)
+        {
             continue;
         }
         let mod_name_match = filter.is_empty() || mod_state.name.to_lowercase().contains(filter);
