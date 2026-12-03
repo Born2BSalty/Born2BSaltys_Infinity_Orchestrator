@@ -264,14 +264,17 @@ pub fn import_weidu_logs(orchestrator: &mut OrchestratorApp, form: WeiduLogImpor
     orchestrator.mark_workspace_dirty();
     save_draft(orchestrator);
     announce_log_results(orchestrator);
-    if !fetch_missing || orchestrator.wizard_state.step2.logged_missing_count() == 0 {
+    if !fetch_missing {
         return;
     }
     handle_step2_via_bio(Step2Action::OpenUpdatePopup, orchestrator);
     let step2 = &mut orchestrator.wizard_state.step2;
-    step2.versions_ui.log_pending_scope = true;
-    step2.versions_ui.auto_check_pending = true;
-    step2.update_selected_has_run = false;
+    let has_missing = step2.logged_missing_count() > 0;
+    step2.versions_ui.log_pending_scope = has_missing;
+    step2.versions_ui.auto_check_pending = has_missing;
+    if has_missing {
+        step2.update_selected_has_run = false;
+    }
 }
 
 pub(crate) fn tick_arrived_logged_mods_and_announce(
@@ -486,6 +489,7 @@ mod tests {
     use super::*;
     use crate::app::state::{
         LogPendingOrigin, Step2ComponentState, Step2ModState, Step2ScanReport, Step2UpdateAsset,
+        VersionsChip,
     };
     use crate::ui::workspace::state_workspace::{ImportCallout, RescanSelection};
     use crate::ui::workspace::step2::step2_rescan_reconcile::reconcile_on_scan_complete;
@@ -501,8 +505,9 @@ mod tests {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
             let path =
                 std::env::temp_dir().join(format!("bio_logimport_test_{}_{n}", std::process::id()));
-            std::fs::create_dir_all(&path).expect("create temp root");
-            Self { path }
+            let root = Self { path };
+            std::fs::create_dir_all(&root.path).expect("create temp root");
+            root
         }
 
         fn write_log(&self, name: &str, text: &str) -> PathBuf {
@@ -520,6 +525,26 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn temp_root_cleans_up_on_normal_return_and_unwind() {
+        let normal_path = {
+            let root = TempRoot::new();
+            root.write_log("normal.log", "normal fixture");
+            root.path.clone()
+        };
+        assert!(!normal_path.exists());
+
+        let root = TempRoot::new();
+        let unwind_path = root.path.clone();
+        let result = std::panic::catch_unwind(move || {
+            let root = root;
+            root.write_log("unwind.log", "unwind fixture");
+            panic!("controlled fixture unwind");
+        });
+        assert!(result.is_err());
+        assert!(!unwind_path.exists());
     }
 
     const TWO_COMPONENT_LOG: &str =
@@ -765,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn import_opens_versions_on_missing_only_with_the_switch_on_and_missing_mods() {
+    fn import_opens_versions_only_with_the_switch_on() {
         let root = TempRoot::new();
         let log_path = root.write_log("weidu.log", TWO_COMPONENT_LOG);
 
@@ -793,10 +818,19 @@ mod tests {
 
         let mut app = bgee_import_app("logimport-versions-nothing-missing", &root);
         app.wizard_state.step2.bgee_mods = vec![scanned_x_mod()];
-        import_weidu_logs(&mut app, import_form(Some(log_path), true));
-        assert_eq!(app.wizard_state.step2.logged_missing_count(), 0);
+        import_weidu_logs(&mut app, import_form(Some(log_path.clone()), true));
+        let step2 = &app.wizard_state.step2;
+        assert_eq!(step2.logged_missing_count(), 0);
+        assert!(step2.update_selected_popup_open);
+        assert!(!step2.versions_ui.log_pending_scope);
+        assert_eq!(step2.versions_ui.chip, VersionsChip::All);
+        assert!(!step2.update_selected_download_running);
+        assert_eq!(step2.versions_ui.fetch_queue, [] as [String; 0]);
+
+        close_versions_drawer(&mut app.wizard_state.step2);
+        import_weidu_logs(&mut app, import_form(Some(log_path), false));
         assert!(!app.wizard_state.step2.update_selected_popup_open);
-        assert!(!app.wizard_state.step2.versions_ui.log_pending_scope);
+        assert!(!app.wizard_state.step2.versions_ui.auto_check_pending);
     }
 
     fn toasts_on_screen(app: &mut OrchestratorApp, ctx: &egui::Context) -> Vec<String> {
@@ -935,22 +969,41 @@ mod tests {
     }
 
     #[test]
-    fn import_with_nothing_missing_saves_the_draft_without_versions() {
+    fn repeated_import_with_nothing_missing_saves_the_draft_and_reopens_versions() {
         let root = TempRoot::new();
         let log_path = root.write_log("weidu.log", TWO_COMPONENT_LOG);
         let mut app = app_with_a_saved_list("logimport-nothing-missing", &root);
         let toasts_before = app.notification_manager.history().len();
 
-        import_weidu_logs(&mut app, import_form(Some(log_path), true));
+        import_weidu_logs(&mut app, import_form(Some(log_path.clone()), true));
 
         let step2 = &app.wizard_state.step2;
-        assert!(!step2.update_selected_popup_open);
+        assert!(step2.update_selected_popup_open);
         assert!(!step2.versions_ui.log_pending_scope);
+        assert_eq!(step2.versions_ui.chip, VersionsChip::All);
         assert_eq!(step2.logged_missing_count(), 0);
         assert_eq!(
             toasts_since(&app, toasts_before),
             vec![success_text("2 components")]
         );
+        assert_the_draft_was_saved_with_the_counts(&app);
+
+        close_versions_drawer(&mut app.wizard_state.step2);
+        import_weidu_logs(&mut app, import_form(Some(log_path.clone()), false));
+        assert!(!app.wizard_state.step2.update_selected_popup_open);
+
+        let step2 = &mut app.wizard_state.step2;
+        step2.versions_ui.log_pending_scope = true;
+        step2.versions_ui.chip = VersionsChip::Attention;
+        step2.versions_ui.search = "previous search".to_string();
+        import_weidu_logs(&mut app, import_form(Some(log_path), true));
+        let step2 = &app.wizard_state.step2;
+        assert!(step2.update_selected_popup_open);
+        assert!(!step2.versions_ui.log_pending_scope);
+        assert_eq!(step2.versions_ui.chip, VersionsChip::All);
+        assert_eq!(step2.versions_ui.search, "");
+        assert!(!step2.update_selected_download_running);
+        assert_eq!(step2.versions_ui.fetch_queue, [] as [String; 0]);
         assert_the_draft_was_saved_with_the_counts(&app);
     }
 

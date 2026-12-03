@@ -7,6 +7,7 @@ use crate::app::prompt_eval_context::build_prompt_eval_context;
 use crate::app::state::WizardState;
 use crate::ui::shared::redesign_tokens::ThemePalette;
 use crate::ui::step2::action_step2::Step2Action;
+use crate::ui::step2::categories_step2::{self, CategoryIndex};
 use crate::ui::step2::service_list_ops_step2::mod_matches_filter;
 use crate::ui::step2::state_step2::active_mods_mut;
 use crate::ui::step2::tree_render_step2::{
@@ -23,6 +24,28 @@ pub(crate) fn render_list_pane(
     details_open: &mut bool,
     palette: ThemePalette,
 ) {
+    let categories = categories_step2::index_for_state(ui.ctx(), &state.step2);
+    render_list_pane_with_categories(
+        ui,
+        state,
+        action,
+        left_rect,
+        details_open,
+        palette,
+        &categories,
+    );
+}
+
+pub(super) fn render_list_pane_with_categories(
+    ui: &mut egui::Ui,
+    state: &mut WizardState,
+    action: &mut Option<Step2Action>,
+    left_rect: egui::Rect,
+    details_open: &mut bool,
+    palette: ThemePalette,
+    categories: &CategoryIndex,
+) {
+    categories.normalize_filter(&mut state.step2);
     let selection_before = selection_snapshot(state);
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
         ui.set_clip_rect(left_rect);
@@ -39,11 +62,16 @@ pub(crate) fn render_list_pane(
                 let content_w = (left_rect.width() - 12.0 - borders).max(0.0);
                 let content_h = (left_rect.height() - 10.0 - borders).max(0.0);
                 ui.set_min_size(egui::vec2(content_w, content_h));
+                ui.set_max_size(egui::vec2(content_w, content_h));
                 ui.scope(|ui| {
                     configure_scroll_style(ui);
-                    ui.add_enabled_ui(
-                        !state.step1.installs_exactly_from_weidu_logs() && !state.step2.is_scanning,
-                        |ui| render_mods_scroll(ui, state, action, details_open, palette),
+                    render_categories_and_mods(
+                        ui,
+                        state,
+                        action,
+                        details_open,
+                        palette,
+                        categories,
                     );
                 });
             });
@@ -60,6 +88,59 @@ pub(crate) fn render_list_pane(
     }
 }
 
+fn render_categories_and_mods(
+    ui: &mut egui::Ui,
+    state: &mut WizardState,
+    action: &mut Option<Step2Action>,
+    details_open: &mut bool,
+    palette: ThemePalette,
+    categories: &CategoryIndex,
+) {
+    let content_rect = ui.available_rect_before_wrap();
+    let sidebar_width = 180.0_f32
+        .min((content_rect.width() * 0.32).max(96.0))
+        .min((content_rect.width() - 120.0).max(0.0));
+    let header_width = if state.step2.categories.open {
+        sidebar_width.max(24.0)
+    } else {
+        24.0
+    };
+    let header_rect = egui::Rect::from_min_size(content_rect.min, egui::vec2(header_width, 22.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(header_rect), |ui| {
+        categories_step2::render_header(ui, &mut state.step2, palette);
+    });
+    let mut tree_rect = content_rect;
+    tree_rect.min.y = (header_rect.bottom() + 4.0).min(content_rect.bottom());
+    if state.step2.categories.open {
+        let sidebar_rect = egui::Rect::from_min_max(
+            tree_rect.min,
+            egui::pos2(tree_rect.left() + sidebar_width, tree_rect.bottom()),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(sidebar_rect)
+                .id_salt("step2_category_pane"),
+            |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(sidebar_rect));
+                categories_step2::render_sidebar(ui, &mut state.step2, categories, palette);
+            },
+        );
+        tree_rect.min.x = (sidebar_rect.right() + 10.0).min(content_rect.right());
+    }
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(tree_rect)
+            .id_salt("step2_mod_tree_pane"),
+        |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(tree_rect));
+            ui.add_enabled_ui(
+                !state.step1.installs_exactly_from_weidu_logs() && !state.step2.is_scanning,
+                |ui| render_mods_scroll(ui, state, action, details_open, palette, categories),
+            );
+        },
+    );
+}
+
 fn configure_scroll_style(ui: &mut egui::Ui) {
     let mut scroll = egui::style::ScrollStyle::floating();
     scroll.bar_width = 12.0;
@@ -74,11 +155,15 @@ fn render_mods_scroll(
     action: &mut Option<Step2Action>,
     details_open: &mut bool,
     palette: ThemePalette,
+    categories: &CategoryIndex,
 ) {
     egui::ScrollArea::both()
+        .id_salt("step2_mods_scroll")
+        .max_height(ui.available_height())
+        .max_width(ui.available_width())
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            render_mods_scroll_content(ui, state, action, details_open, palette);
+            render_mods_scroll_content(ui, state, action, details_open, palette, categories);
         });
 }
 
@@ -88,12 +173,14 @@ fn render_mods_scroll_content(
     action: &mut Option<Step2Action>,
     details_open: &mut bool,
     palette: ThemePalette,
+    categories: &CategoryIndex,
 ) {
     let reserved_w = (ui.available_width() - SCROLLBAR_RESERVE).max(0.0);
     ui.set_max_width(reserved_w);
 
     let filter = state.step2.search_query.trim().to_lowercase();
     let active_tab = state.step2.active_game_tab.clone();
+    let category_filter = state.step2.categories.filter.clone();
     let collapse_epoch = state.step2.collapse_epoch;
     let collapse_default_open = state.step2.collapse_default_open;
     let mut selected = state.step2.selected.clone();
@@ -107,6 +194,8 @@ fn render_mods_scroll_content(
     } else {
         let mut ctx = ActiveModsRenderContext {
             filter: &filter,
+            categories,
+            category_filter: category_filter.as_deref(),
             active_tab: &active_tab,
             selected: &mut selected,
             next_selection_order: &mut next_selection_order,
@@ -130,6 +219,8 @@ fn render_mods_scroll_content(
 
 struct ActiveModsRenderContext<'a> {
     filter: &'a str,
+    categories: &'a CategoryIndex,
+    category_filter: Option<&'a str>,
     active_tab: &'a str,
     selected: &'a mut Option<crate::app::state::Step2Selection>,
     next_selection_order: &'a mut usize,
@@ -150,7 +241,11 @@ fn render_active_mods(
 ) {
     let mut rendered_any = false;
     for mod_state in mods {
-        if !mod_matches_filter(mod_state, ctx.filter) {
+        if !mod_matches_filter(mod_state, ctx.filter)
+            || !ctx
+                .categories
+                .matches(&mod_state.tp_file, ctx.category_filter)
+        {
             continue;
         }
         rendered_any = true;
@@ -158,7 +253,7 @@ fn render_active_mods(
         ui.add_space(6.0);
     }
     if !rendered_any {
-        ui.label("No mods/components match your search.");
+        ui.label("No mods/components match your filters.");
     }
 }
 

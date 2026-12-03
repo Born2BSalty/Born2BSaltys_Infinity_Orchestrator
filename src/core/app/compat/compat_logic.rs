@@ -469,6 +469,35 @@ message = "Conflicts with target."
         assert_eq!(issue.compat_related_component.as_deref(), Some("11"));
     }
 
+    #[test]
+    fn bg1re_encounters_require_any_one_selected_setup_option() {
+        let rules = rules_from(default_step2_rules_content());
+        for encounter in 1..=44 {
+            for selected in [
+                None,
+                Some("100"),
+                Some("101"),
+                Some("102"),
+                Some("103"),
+                Some("104"),
+                Some("105"),
+            ] {
+                let mut components = vec![component(&encounter.to_string(), true)];
+                components.extend((100..=105).map(|id| {
+                    let id = id.to_string();
+                    component(&id, selected == Some(id.as_str()))
+                }));
+                let mut mods = vec![mod_with("bg1re", components)];
+                apply_relation_rules_to_tab(&Step1State::default(), "BGEE", &rules, &mut mods);
+                assert_eq!(
+                    dependent_issue(&mods).compat_kind.as_deref(),
+                    selected.is_none().then_some("missing_dep"),
+                    "encounter {encounter}, setup {selected:?}"
+                );
+            }
+        }
+    }
+
     fn has_garrick_rule(
         rules: &[CompatRule],
         kind: &str,

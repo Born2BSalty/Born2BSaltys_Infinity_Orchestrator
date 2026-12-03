@@ -5132,21 +5132,23 @@ fn catalog_full_default_normal_1280_toolbar_stays_inline() {
         let mut harness = catalog_scene(egui::vec2(1280.0, 813.0), palette, "main");
         let state = &mut harness.state_mut().app.catalog_screen_state;
         state.replace_from_texts(mod_downloads::default_mod_downloads_content(), "");
-        assert_eq!(state.rows.len(), 1268);
+        let metadata: toml::Value = mod_downloads::default_mod_downloads_content()
+            .parse()
+            .unwrap();
+        let entries = metadata["mods"].as_array().unwrap();
+        assert_eq!(state.rows.len(), entries.len());
         assert_eq!(
             state
                 .rows
                 .iter()
                 .map(|row| row.sources.len())
                 .sum::<usize>(),
-            1292
+            entries
+                .iter()
+                .map(|entry| entry["sources"].as_array().unwrap().len())
+                .sum::<usize>()
         );
-        let metadata: toml::Value = mod_downloads::default_mod_downloads_content()
-            .parse()
-            .unwrap();
-        let expected: BTreeSet<String> = metadata["mods"]
-            .as_array()
-            .unwrap()
+        let expected: BTreeSet<String> = entries
             .iter()
             .flat_map(|entry| entry["categories"].as_array().unwrap())
             .map(|value| value.as_str().unwrap().trim().to_lowercase())

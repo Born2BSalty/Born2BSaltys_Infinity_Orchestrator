@@ -8,7 +8,7 @@ use crate::app::state::{Step1State, Step2ComponentState, Step2ModState, Step3Ite
 
 const GUARD: &str =
     "NOT MOD_IS_INSTALLED ~EET_End.TP2~ ~0~ AND NOT MOD_IS_INSTALLED ~EET_End.TP2~ ~1~";
-const METADATA: &str = include_str!("../../config/builtin_predicate_constraints.toml");
+const METADATA: &str = crate::app::compat_rules::default_step2_rules_content();
 
 struct Fixture(PathBuf, bool);
 
@@ -120,7 +120,11 @@ fn state() -> Step1State {
 
 #[test]
 fn continuous_constraint_shipped_metadata_and_strict_full_input_matrix() {
+    let rules = toml::from_str::<crate::app::compat_rules::CompatRulesFile>(METADATA)
+        .expect("combined compatibility document");
+    assert!(!rules.rules.is_empty());
     let metadata = builtin_metadata();
+    assert_eq!(metadata.records, metadata_from_text(METADATA).records);
     assert!(
         metadata.diagnostics.is_empty(),
         "{:?}",
@@ -191,6 +195,12 @@ fn continuous_constraint_document_and_entry_rejection_recover_independently() {
         let rejected = metadata_from_text(text);
         assert_eq!(rejected.records, []);
         assert_ne!(rejected.diagnostics, [] as [String; 0]);
+        assert!(
+            rejected
+                .diagnostics
+                .iter()
+                .all(|message| message.starts_with("default_step2_compat_rules.toml:"))
+        );
         assert_eq!(metadata_from_text(METADATA).records.len(), 1);
     }
     let entry = METADATA.split_once("[[constraints]]").expect("record").1;
@@ -508,6 +518,13 @@ fn continuous_gate_legacy_rules_cannot_clear_raw_blockers_or_match_them_as_legac
                 .raw_evidence
                 .as_deref()
                 .is_some_and(|evidence| evidence.contains("continuous-end-before-eet-end-v1")),
+            "{body}: {marker:?}"
+        );
+        assert!(
+            marker.message.as_deref().is_some_and(|message| {
+                message
+                    .contains("default_step2_compat_rules.toml: continuous-end-before-eet-end-v1")
+            }),
             "{body}: {marker:?}"
         );
         assert_ne!(
