@@ -4,6 +4,7 @@
 use super::categories_step2::CategoryIndex;
 use super::list_pane_step2::render_list_pane_with_categories;
 use super::service_list_ops_step2::select_visible_in_category;
+use crate::app::mod_display_name::{display_mod_names, set_display_mod_names};
 use crate::app::mod_downloads::{ModDownloadsLoad, load_mod_download_sources_from_texts};
 use crate::app::state::{Step2ComponentState, Step2ModState, Step2Selection, WizardState};
 use crate::ui::shared::redesign_tokens::ThemePalette;
@@ -183,7 +184,24 @@ fn category_select_visible_respects_component_search_and_preserves_hidden_order(
     assert_eq!(mods[1], hidden_before);
 }
 
+struct NamingMode(bool);
+
+impl NamingMode {
+    fn new(show_names: bool) -> Self {
+        let guard = Self(display_mod_names());
+        set_display_mod_names(show_names);
+        guard
+    }
+}
+
+impl Drop for NamingMode {
+    fn drop(&mut self) {
+        set_display_mod_names(self.0);
+    }
+}
+
 struct Scene {
+    _name_mode: NamingMode,
     state: WizardState,
     metadata: ModDownloadsLoad,
     palette: ThemePalette,
@@ -218,6 +236,7 @@ fn scene(
     state: WizardState,
     metadata: ModDownloadsLoad,
 ) -> Harness<'static, Scene> {
+    let name_mode = NamingMode::new(false);
     let mut fonts_ready = false;
     Harness::builder()
         .with_size(size)
@@ -255,6 +274,7 @@ fn scene(
                 });
             },
             Scene {
+                _name_mode: name_mode,
                 state,
                 metadata,
                 palette,
@@ -318,16 +338,16 @@ fn real_sidebar_filters_and_collapse_preserves_checks_order_search_and_expansion
         harness.state().state.step2.categories.filter.as_deref(),
         Some("graphics")
     );
-    assert!(label_rect(&harness, "Alpha (1/2)").is_some());
-    assert!(label_rect(&harness, "Beta (1/2)").is_none());
+    assert!(label_rect(&harness, "alpha (1/2)").is_some());
+    assert!(label_rect(&harness, "beta (1/2)").is_none());
     harness.state_mut().state.step2.search_query = "quest".to_string();
     harness.run();
-    assert!(label_rect(&harness, "Alpha (1/2)").is_none());
-    assert!(label_rect(&harness, "Beta (1/2)").is_none());
+    assert!(label_rect(&harness, "alpha (1/2)").is_none());
+    assert!(label_rect(&harness, "beta (1/2)").is_none());
     click(&mut harness, "Hide categories");
     assert!(!harness.state().state.step2.categories.open);
     assert_eq!(harness.state().state.step2.categories.filter, None);
-    assert!(label_rect(&harness, "Beta (1/2)").is_some());
+    assert!(label_rect(&harness, "beta (1/2)").is_some());
     assert_eq!(harness.state().state.step2.search_query, "quest");
     click(&mut harness, "Show categories");
     assert!(harness.state().state.step2.categories.open);
@@ -351,13 +371,13 @@ fn real_sidebar_intersects_component_search_and_resets_stale_game_category() {
     click(&mut harness, "Graphics");
     harness.state_mut().state.step2.search_query = "portrait".to_string();
     harness.run();
-    assert!(label_rect(&harness, "Alpha (1/2)").is_some());
-    assert!(label_rect(&harness, "Beta (1/2)").is_none());
+    assert!(label_rect(&harness, "alpha (1/2)").is_some());
+    assert!(label_rect(&harness, "beta (1/2)").is_none());
     harness.state_mut().state.step2.active_game_tab = "BG2EE".to_string();
     harness.state_mut().state.step2.search_query.clear();
     harness.run();
     assert_eq!(harness.state().state.step2.categories.filter, None);
-    assert!(label_rect(&harness, "Gamma (0/1)").is_some());
+    assert!(label_rect(&harness, "gamma (0/1)").is_some());
     assert!(label_rect(&harness, "Graphics").is_none());
     assert!(label_rect(&harness, "Second game").is_some());
     click(&mut harness, "Second game");
@@ -407,16 +427,16 @@ fn categories_and_mod_tree_scroll_independently_inside_the_pane() {
     let loaded = load_mod_download_sources_from_texts(&text, "", "");
     let mut harness = scene(egui::vec2(900.0, 560.0), ThemePalette::Dark, state, loaded);
     let category_before = label_rect(&harness, "Category 08").unwrap();
-    let mod_before = label_rect(&harness, "Mod 08 (0/1)").unwrap();
+    let mod_before = label_rect(&harness, "mod08 (0/1)").unwrap();
     let category_pos = label_rect(&harness, "Category 02").unwrap().center();
     wheel(&mut harness, category_pos);
     let category_after = label_rect(&harness, "Category 08").unwrap();
-    let mod_after = label_rect(&harness, "Mod 08 (0/1)").unwrap();
+    let mod_after = label_rect(&harness, "mod08 (0/1)").unwrap();
     assert!(category_after.top() < category_before.top() - 10.0);
     assert!((mod_after.top() - mod_before.top()).abs() < 1.0);
     wheel(&mut harness, mod_after.center());
     let category_final = label_rect(&harness, "Category 08").unwrap();
-    let mod_final = label_rect(&harness, "Mod 08 (0/1)").unwrap();
+    let mod_final = label_rect(&harness, "mod08 (0/1)").unwrap();
     assert!(mod_final.top() < mod_after.top() - 10.0);
     assert!((category_final.top() - category_after.top()).abs() < 1.0);
     assert!(label_rect(&harness, "Categories").unwrap().top() >= 0.0);
@@ -436,13 +456,13 @@ fn implemented_categories_render_dark_light_normal_narrow_and_collapsed() {
                     "collapsed" => click(&mut harness, "Hide categories"),
                     _ => {}
                 }
-                let alpha = label_rect(&harness, "Alpha (1/2)").unwrap();
+                let alpha = label_rect(&harness, "alpha (1/2)").unwrap();
                 assert!(alpha.left() >= 0.0 && alpha.right() <= size.x);
                 assert!(alpha.top() >= 0.0 && alpha.bottom() <= size.y);
                 if mode == "category" {
-                    assert!(label_rect(&harness, "Beta (1/2)").is_none());
+                    assert!(label_rect(&harness, "beta (1/2)").is_none());
                 } else {
-                    assert!(label_rect(&harness, "Beta (1/2)").is_some());
+                    assert!(label_rect(&harness, "beta (1/2)").is_some());
                 }
                 if let Some(directory) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR") {
                     let directory = std::path::PathBuf::from(directory);
@@ -460,4 +480,32 @@ fn implemented_categories_render_dark_light_normal_narrow_and_collapsed() {
             }
         }
     }
+}
+
+#[test]
+fn scenes_restore_the_previous_naming_mode_on_drop_and_unwind() {
+    let _original = NamingMode::new(true);
+    {
+        let harness = scene(
+            egui::vec2(900.0, 560.0),
+            ThemePalette::Dark,
+            scene_state(),
+            metadata(),
+        );
+        assert!(!display_mod_names());
+        assert!(label_rect(&harness, "alpha (1/2)").is_some());
+    }
+    assert!(display_mod_names());
+    let result = std::panic::catch_unwind(|| {
+        let _harness = scene(
+            egui::vec2(900.0, 560.0),
+            ThemePalette::Dark,
+            scene_state(),
+            metadata(),
+        );
+        assert!(!display_mod_names());
+        panic!("controlled category scene unwind");
+    });
+    assert!(result.is_err());
+    assert!(display_mod_names());
 }
