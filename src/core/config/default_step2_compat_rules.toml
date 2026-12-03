@@ -310,3 +310,44 @@ kind = "conflict"
 related_mod = "c0warlock"
 related_component = "0"
 message = "Artisans_Warlock and C0Warlock are the same Warlock kit after and before its rename. Choose one."
+
+[[rules]]
+mod = "bg1re"
+component_id = [
+  "1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
+  "11", "12", "13", "14", "15", "16", "17", "18", "19", "20",
+  "21", "22", "23", "24", "25", "26", "27", "28", "29", "30",
+  "31", "32", "33", "34", "35", "36", "37", "38", "39", "40",
+  "41", "42", "43", "44"
+]
+kind = "missing_dep"
+related_mod = "bg1re"
+related_component = ["100", "101", "102", "103", "104", "105"]
+message = "Choose one BG1RE setup option (#100–105) before selecting encounters."
+
+[[rules]]
+mod = "bg1re"
+component_id = [
+  "1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
+  "11", "12", "13", "14", "15", "16", "17", "18", "19", "20",
+  "21", "22", "23", "24", "25", "26", "27", "28", "29", "30",
+  "31", "32", "33", "34", "35", "36", "37", "38", "39", "40",
+  "41", "42", "43", "44"
+]
+kind = "order_block"
+related_mod = "bg1re"
+related_component = ["100", "101", "102", "103", "104", "105"]
+position = "after"
+message = "Install this encounter after your selected BG1RE setup option (#100–105)."
+
+[[constraints]]
+id = "continuous-end-before-eet-end-v1"
+provenance = "Continuous_End 1.1 REQUIRE_PREDICATE before EET_End"
+source_aliases = ["Continuous_End.tp2", "setup-Continuous_End.tp2"]
+components = ["0", "1", "2", "3", "4", "5", "7", "8", "9", "10"]
+mode = "EET"
+tab = "BG2EE"
+semantics = "install_before"
+guard = "NOT MOD_IS_INSTALLED ~EET_End.TP2~ ~0~ AND NOT MOD_IS_INSTALLED ~EET_End.TP2~ ~1~"
+target_aliases = ["EET_End.tp2", "setup-EET_End.tp2"]
+target_components = ["0", "1"]

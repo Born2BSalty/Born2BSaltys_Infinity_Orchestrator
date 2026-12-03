@@ -281,7 +281,7 @@ fn project_constraint_outcomes(
         };
         let message = format!(
             "{} [{}: {}]",
-            outcome.message, "builtin_predicate_constraints.toml", outcome.record_id
+            outcome.message, "default_step2_compat_rules.toml", outcome.record_id
         );
         markers
             .entry(marker_key(item))
