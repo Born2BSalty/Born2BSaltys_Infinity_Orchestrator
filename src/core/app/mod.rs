@@ -7,6 +7,7 @@ pub mod app_bootstrap_init;
 #[path = "navigation/app_nav.rs"]
 pub mod app_nav;
 pub mod app_step1_github_oauth;
+pub(crate) mod app_step1_gitlab_oauth;
 pub mod app_step2_log;
 pub mod app_step2_router;
 pub mod app_step2_saved_log_flow;
@@ -33,6 +34,14 @@ pub mod app_step2_update_github_forks;
 pub mod app_step2_update_github_http;
 #[path = "step2/update/app_step2_update_github_ref.rs"]
 pub mod app_step2_update_github_ref;
+#[path = "step2/update/app_step2_update_gitlab.rs"]
+pub mod app_step2_update_gitlab;
+#[path = "step2/update/app_step2_update_gitlab_auth.rs"]
+pub(crate) mod app_step2_update_gitlab_auth;
+#[path = "step2/update/app_step2_update_gitlab_forks.rs"]
+pub mod app_step2_update_gitlab_forks;
+#[path = "step2/update/app_step2_update_gitlab_http.rs"]
+pub mod app_step2_update_gitlab_http;
 #[path = "step2/update/app_step2_update_morpheus_mart.rs"]
 pub mod app_step2_update_morpheus_mart;
 #[path = "step2/update/app_step2_update_policy.rs"]
@@ -113,6 +122,8 @@ pub mod game_version;
 pub mod github_forks_list;
 #[path = "step2/update/github_release_list.rs"]
 pub mod github_release_list;
+#[path = "step2/update/gitlab_release_list.rs"]
+pub mod gitlab_release_list;
 pub mod install_language_rewrite;
 pub mod language_names;
 pub mod mod_display_name;
@@ -176,6 +187,107 @@ pub mod tp2_component_begin;
 #[path = "step2/update/versions_view.rs"]
 pub mod versions_view;
 pub mod wlb_inputs;
+
+pub(super) fn public_client_id() -> Option<&'static str> {
+    option_env!("BIO_GITLAB_CLIENT_ID")
+        .or(Some(
+            "785aae2b3e202625dea5b6dea0242c56c2c41fbffa7f37e94beaac3bff5ded80",
+        ))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+#[derive(Clone, Debug)]
+struct GitLabOAuthPrompt {
+    user_code: String,
+    verification_uri: String,
+}
+
+#[derive(Clone, Debug)]
+enum GitLabAuthEventKind {
+    Prompt(GitLabOAuthPrompt),
+    Pending(String),
+    Ready(String),
+    Disconnected,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct GitLabAuthEvent {
+    generation: u64,
+    kind: GitLabAuthEventKind,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct GitLabAuthState<Flag = bool> {
+    pub(crate) available: Flag,
+    pub(crate) popup_open: Flag,
+    pub(crate) running: Flag,
+    pub(crate) generation: u64,
+    pub(crate) login: String,
+    pub(crate) user_code: String,
+    pub(crate) verification_uri: String,
+    pub(crate) status: String,
+    pub(crate) failed: Flag,
+}
+
+pub(super) fn safe_gitlab_verification_uri(uri: &str) -> bool {
+    if uri.chars().any(char::is_control) || uri.contains('\\') {
+        return false;
+    }
+    let Ok(parsed) = ureq::get(uri).request_url() else {
+        return false;
+    };
+    let url = parsed.as_url();
+    url.scheme() == "https"
+        && url.host_str() == Some("gitlab.com")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.fragment().is_none()
+        && url.path() == "/oauth/device"
+        && uri.split('?').next() == Some("https://gitlab.com/oauth/device")
+        && url.query_pairs().all(|(key, value)| {
+            key == "user_code" && !value.is_empty() && !value.chars().any(char::is_control)
+        })
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum GitLabAuthOperation {
+    Connect,
+    Restore,
+    Disconnect,
+}
+
+#[derive(Default)]
+pub(super) struct GitLabAuthRuntime {
+    pub(crate) session: std::sync::Arc<GitLabSession>,
+    pub(crate) receiver: Option<std::sync::mpsc::Receiver<GitLabAuthEvent>>,
+    workers: Vec<app_step1_gitlab_oauth::OwnedWorker>,
+}
+
+pub(super) struct GitLabSession {
+    store: std::sync::Arc<dyn app_step2_update_gitlab_auth::GitLabCredentialStore>,
+    state: std::sync::Mutex<app_step2_update_gitlab_auth::SessionState>,
+    refresh: std::sync::Mutex<()>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct GitLabAuthTestStore {
+    value: std::sync::Mutex<Option<String>>,
+    pub(crate) calls: std::sync::Mutex<Vec<&'static str>>,
+    fail: std::sync::Mutex<Option<&'static str>>,
+}
+
+#[cfg(test)]
+pub(super) fn gitlab_auth_test_session(
+    store: &std::sync::Arc<GitLabAuthTestStore>,
+) -> std::sync::Arc<GitLabSession> {
+    let storage: std::sync::Arc<dyn app_step2_update_gitlab_auth::GitLabCredentialStore> =
+        store.clone();
+    std::sync::Arc::new(GitLabSession::new(storage))
+}
 
 #[cfg(test)]
 mod language_names_tests;

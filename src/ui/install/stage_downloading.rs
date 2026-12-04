@@ -1353,6 +1353,7 @@ fn apply_manual_match(
             asset_name: store_name,
             asset_url: String::new(),
             installed_source_ref: None,
+            resolved_repository: None,
         });
     push_downloaded_entry_once(
         &mut orchestrator
@@ -4411,6 +4412,7 @@ mod tests {
         use crate::app::state::Step2UpdateAsset;
         let mut st = WizardState::default();
         let mk = |label: &str, src: &str| Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".into(),
             tp_file: format!("{label}/{label}.TP2"),
             label: label.into(),
@@ -4466,6 +4468,7 @@ mod tests {
     fn from_wizard_state_full_v3_classifies_lifecycle_and_sorts_rows() {
         let mut st = WizardState::default();
         let asset = |label: &str, src: &str| crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: format!("{label}/{label}.TP2"),
             label: label.to_string(),
@@ -4513,6 +4516,7 @@ mod tests {
     fn failed_row_leaves_downloading_the_frame_its_done_lands() {
         let mut st = WizardState::default();
         let asset = |label: &str| crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: format!("{label}/{label}.TP2"),
             label: label.to_string(),
@@ -4550,6 +4554,7 @@ mod tests {
     fn hashing_classification_drives_hashing_status_while_hash_pass_alive() {
         let mut st = WizardState::default();
         let asset = |label: &str| crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: format!("{label}/{label}.TP2"),
             label: label.to_string(),
@@ -4597,6 +4602,7 @@ mod tests {
     fn hashing_classification_off_after_pass_completes_no_more_hashing_rows() {
         let mut st = WizardState::default();
         let asset = |label: &str| crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: format!("{label}/{label}.TP2"),
             label: label.to_string(),
@@ -4635,6 +4641,7 @@ mod tests {
     fn render_outcome_chassis_stay_until_all_staged() {
         let mut st = WizardState::default();
         let asset = crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".into(),
             tp_file: "A/A.TP2".into(),
             label: "A".into(),
@@ -5010,6 +5017,7 @@ mod tests {
 
     fn test_asset(label: &str, url: &str) -> Step2UpdateAsset {
         Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: format!("{label}/setup-{label}.tp2"),
             label: label.to_string(),

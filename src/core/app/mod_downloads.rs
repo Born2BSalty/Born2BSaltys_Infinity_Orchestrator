@@ -71,7 +71,9 @@ pub(crate) struct ModDownloadSourceOverlay {
     pub(crate) source_default_explicit: bool,
     pub(crate) url: Option<String>,
     pub(crate) github: Option<String>,
+    pub(crate) gitlab: Option<String>,
     pub(crate) exact_github: Option<Vec<String>>,
+    pub(crate) exact_gitlab: Option<Vec<String>>,
     #[serde(default, rename = "type")]
     pub(crate) kind: Option<String>,
     pub(crate) channel: Option<String>,
@@ -97,7 +99,10 @@ struct ModDownloadSourceVariantOverlay {
     pub(crate) tp2_rename: Option<ModDownloadTp2Rename>,
     pub(crate) url: Option<String>,
     pub(crate) repo: Option<String>,
+    pub(crate) github: Option<String>,
+    pub(crate) gitlab: Option<String>,
     pub(crate) exact_github: Option<Vec<String>>,
+    pub(crate) exact_gitlab: Option<Vec<String>>,
     #[serde(default, rename = "type")]
     pub(crate) kind: Option<String>,
     pub(crate) channel: Option<String>,
@@ -143,7 +148,11 @@ pub(crate) struct ModDownloadSource {
     #[serde(default)]
     pub(crate) github: Option<String>,
     #[serde(default)]
+    pub(crate) gitlab: Option<String>,
+    #[serde(default)]
     pub(crate) exact_github: Vec<String>,
+    #[serde(default)]
+    pub(crate) exact_gitlab: Vec<String>,
     #[serde(default)]
     pub(crate) kind: Option<String>,
     #[serde(default)]
@@ -307,7 +316,30 @@ impl ModDownloadsLoad {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RepositoryProvider {
+    GitHub,
+    GitLab,
+}
+
+impl RepositoryProvider {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::GitHub => "github",
+            Self::GitLab => "gitlab",
+        }
+    }
+}
+
 impl ModDownloadSource {
+    pub(crate) fn repository(&self) -> Option<(RepositoryProvider, &str)> {
+        match (self.github.as_deref(), self.gitlab.as_deref()) {
+            (Some(repo), None) => Some((RepositoryProvider::GitHub, repo)),
+            (None, Some(repo)) => Some((RepositoryProvider::GitLab, repo)),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub(crate) fn declared_tp2_names(&self) -> Vec<String> {
         std::iter::once(self.tp2.trim())
@@ -1047,6 +1079,11 @@ pub(crate) fn load_source_tiers(modlist_text: &str) -> SourceTiers {
 }
 
 pub(crate) fn source_open_url(source: &ModDownloadSource) -> Option<String> {
+    if let Some((RepositoryProvider::GitLab, repo)) = source.repository() {
+        return normalize_gitlab_repository(repo)
+            .ok()
+            .map(|repo| format!("https://gitlab.com/{repo}"));
+    }
     let url = source.url.trim();
     if url.starts_with("http://") || url.starts_with("https://") {
         return Some(url.to_string());
@@ -1502,6 +1539,9 @@ const SOURCE_BLOCK_FIELD_ORDER: &[&str] = &[
     "url",
     "repo",
     "exact_github",
+    "exact_gitlab",
+    "github",
+    "gitlab",
     "commit",
     "tag",
     "branch",
@@ -1571,6 +1611,9 @@ pub(crate) fn mod_header_with_categories(tp2: &str, label: &str, categories: &[S
 }
 
 fn complete_block_type(source: &ModDownloadSource) -> String {
+    if let Some((provider, _)) = source.repository() {
+        return provider.as_str().to_string();
+    }
     if source.github.is_some() {
         return "github".to_string();
     }
@@ -1603,12 +1646,19 @@ pub(crate) fn complete_source_block(source: &ModDownloadSource) -> String {
         format!("url = \"{}\"", escape_toml_string(&source.url)),
         format!(
             "repo = \"{}\"",
-            escape_toml_string(source.github.as_deref().unwrap_or_default())
+            escape_toml_string(source.repository().map_or("", |(_, repo)| repo))
         ),
-        format!(
-            "exact_github = [{}]",
-            quoted_string_list(&source.exact_github)
-        ),
+        if source.gitlab.is_some() {
+            format!(
+                "exact_gitlab = [{}]",
+                quoted_string_list(&source.exact_gitlab)
+            )
+        } else {
+            format!(
+                "exact_github = [{}]",
+                quoted_string_list(&source.exact_github)
+            )
+        },
         format!(
             "commit = \"{}\"",
             escape_toml_string(source.commit.as_deref().unwrap_or_default())
@@ -1643,6 +1693,16 @@ pub(crate) fn complete_source_block(source: &ModDownloadSource) -> String {
             quoted_string_list(&source.config_files)
         ),
     ];
+    if source.github.is_some() && source.gitlab.is_some() {
+        lines.push(format!(
+            "github = \"{}\"",
+            escape_toml_string(source.github.as_deref().unwrap_or_default())
+        ));
+        lines.push(format!(
+            "gitlab = \"{}\"",
+            escape_toml_string(source.gitlab.as_deref().unwrap_or_default())
+        ));
+    }
     if let Some(tp2_rename) = source.tp2_rename.as_ref() {
         lines.push(format!(
             "tp2_rename = {{ from = \"{}\", to = \"{}\" }}",
@@ -1689,7 +1749,7 @@ pub(crate) fn source_matches_tp2(source: &ModDownloadSource, normalized_tp2: &st
 }
 
 pub(crate) fn source_is_auto_resolvable(source: &ModDownloadSource) -> bool {
-    source.github.is_some()
+    source.repository().is_some()
         || is_direct_archive_url(&source.url)
         || source_is_sentrizeal_download_url(&source.url)
         || source_is_page_archive_url(&source.url)
@@ -1816,13 +1876,48 @@ pub(crate) fn load_source_overlays_from_str(
             };
         }
     };
+    let declaration_error = parsed.mods.iter().find_map(|entry| {
+        entry.sources.iter().find_map(|variant| {
+            let explicit = if variant
+                .kind
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("gitlab"))
+            {
+                variant.gitlab.as_deref()
+            } else {
+                variant.github.as_deref()
+            };
+            match (variant.repo.as_deref(), explicit) {
+                (Some(repo), Some(explicit)) if repo != explicit => {
+                    Some("conflicting repository declarations")
+                }
+                _ => None,
+            }
+        })
+    });
+    let sources = parsed
+        .mods
+        .into_iter()
+        .flat_map(flatten_mod_overlay_entries)
+        .collect::<Vec<_>>();
+    let repository_error = sources.iter().find_map(|overlay| {
+        if overlay.github.is_none() && overlay.gitlab.is_none() {
+            return None;
+        }
+        let mut source = ModDownloadSource::default();
+        apply_source_overlay(&mut source, overlay.clone());
+        normalize_source(&mut source);
+        source_repository_error(&source)
+    });
     ModDownloadsOverlayLoad {
-        sources: parsed
-            .mods
-            .into_iter()
-            .flat_map(flatten_mod_overlay_entries)
-            .collect(),
-        error: None,
+        sources: if declaration_error.is_some() {
+            Vec::new()
+        } else {
+            sources
+        },
+        error: declaration_error.or(repository_error).map(|error| {
+            format!("mod downloads repository validation failed for {origin}: {error}")
+        }),
     }
 }
 
@@ -1838,7 +1933,10 @@ pub(crate) fn metadata_only_overlay(source: &ModDownloadSourceOverlay) -> bool {
         .name
         .as_deref()
         .is_some_and(|name| !name.trim().is_empty());
-    let no_location = source.source_id.is_none() && source.url.is_none() && source.github.is_none();
+    let no_location = source.source_id.is_none()
+        && source.url.is_none()
+        && source.github.is_none()
+        && source.gitlab.is_none();
     no_location && (source.categories.is_some() || (has_name && !carries_source_fields(source)))
 }
 
@@ -1849,6 +1947,7 @@ const fn carries_source_fields(source: &ModDownloadSourceOverlay) -> bool {
         || source.source_label.is_some()
         || source.source_default
         || source.exact_github.is_some()
+        || source.exact_gitlab.is_some()
         || source.kind.is_some()
         || source.channel.is_some()
         || source.tag.is_some()
@@ -1908,11 +2007,30 @@ pub(crate) fn apply_source_overlay(
     if let Some(url) = overlay.url {
         target.url = url;
     }
+    if overlay.gitlab.is_some() && overlay.github.is_none() {
+        target.github = None;
+        target.exact_github.clear();
+        if overlay.kind.is_none() {
+            target.kind = None;
+        }
+    } else if overlay.github.is_some() && overlay.gitlab.is_none() {
+        target.gitlab = None;
+        target.exact_gitlab.clear();
+        if target.kind.as_deref() == Some("gitlab") && overlay.kind.is_none() {
+            target.kind = None;
+        }
+    }
     if let Some(github) = overlay.github {
         target.github = Some(github);
     }
+    if let Some(gitlab) = overlay.gitlab {
+        target.gitlab = Some(gitlab);
+    }
     if let Some(exact_github) = overlay.exact_github {
         target.exact_github = exact_github;
+    }
+    if let Some(exact_gitlab) = overlay.exact_gitlab {
+        target.exact_gitlab = exact_gitlab;
     }
     if let Some(kind) = overlay.kind {
         target.kind = Some(kind);
@@ -2022,7 +2140,10 @@ fn apply_source_variant_overlay(
         tp2_rename,
         url,
         repo,
+        github,
+        gitlab,
         exact_github,
+        exact_gitlab,
         kind,
         channel,
         tag,
@@ -2054,26 +2175,18 @@ fn apply_source_variant_overlay(
     if let Some(tp2_rename) = tp2_rename {
         target.tp2_rename = Some(tp2_rename);
     }
-    if let Some(url) = url {
-        target.url = Some(url);
+    apply_variant_repository(target, kind.as_deref(), repo, url);
+    if let Some(github) = github {
+        target.github = Some(github);
     }
-    if let Some(repo) = repo {
-        let trimmed = repo.trim().to_string();
-        if trimmed.is_empty() {
-            target.github = None;
-        } else {
-            target.github = Some(trimmed.clone());
-            let current_url = target
-                .url
-                .as_deref()
-                .map_or_else(Default::default, str::trim);
-            if current_url.is_empty() {
-                target.url = Some(format!("https://github.com/{trimmed}"));
-            }
-        }
+    if let Some(gitlab) = gitlab {
+        target.gitlab = Some(gitlab);
     }
     if let Some(exact_github) = exact_github {
         target.exact_github = Some(exact_github);
+    }
+    if let Some(exact_gitlab) = exact_gitlab {
+        target.exact_gitlab = Some(exact_gitlab);
     }
     if let Some(kind) = kind {
         target.kind = Some(kind);
@@ -2110,6 +2223,44 @@ fn apply_source_variant_overlay(
     }
 }
 
+fn apply_variant_repository(
+    target: &mut ModDownloadSourceOverlay,
+    kind: Option<&str>,
+    repo: Option<String>,
+    url: Option<String>,
+) {
+    let has_own_url = url.is_some();
+    if let Some(url) = url {
+        target.url = Some(url);
+    }
+    if let Some(repo) = repo {
+        let is_gitlab = kind
+            .or(target.kind.as_deref())
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("gitlab"));
+        let provider_changed = if is_gitlab {
+            target.github.is_some()
+        } else {
+            target.gitlab.is_some()
+        };
+        let trimmed = repo.trim().to_string();
+        let host = if is_gitlab {
+            target.github = None;
+            target.exact_github = None;
+            target.gitlab = Some(repo);
+            "gitlab.com"
+        } else {
+            target.gitlab = None;
+            target.exact_gitlab = None;
+            target.github = (!trimmed.is_empty()).then(|| trimmed.clone());
+            "github.com"
+        };
+        let current_url = target.url.as_deref().unwrap_or_default().trim();
+        if current_url.is_empty() || (provider_changed && !has_own_url) {
+            target.url = Some(format!("https://{host}/{trimmed}"));
+        }
+    }
+}
+
 pub(crate) fn normalize_source(source: &mut ModDownloadSource) {
     normalize_source_identity(source);
     normalize_source_location(source);
@@ -2142,10 +2293,32 @@ fn normalize_source_identity(source: &mut ModDownloadSource) {
 }
 
 fn normalize_source_location(source: &mut ModDownloadSource) {
-    source.url = source.url.trim().to_string();
+    if source.gitlab.is_none() || !source.url.chars().any(char::is_control) {
+        source.url = source.url.trim().to_string();
+    }
     source.github = normalize_optional_string(source.github.take());
     source.kind =
         normalize_optional_string(source.kind.take()).map(|value| value.to_ascii_lowercase());
+    source.gitlab = source
+        .gitlab
+        .take()
+        .map(|value| normalize_gitlab_repository(&value).unwrap_or(value));
+    source.exact_gitlab = source
+        .exact_gitlab
+        .iter()
+        .map(|value| normalize_gitlab_repository(value).unwrap_or_else(|_| value.clone()))
+        .collect();
+    if let Some(primary) = source.gitlab.as_deref() {
+        source
+            .exact_gitlab
+            .retain(|repo| !repo.eq_ignore_ascii_case(primary));
+        if source.kind.is_none() {
+            source.kind = Some("gitlab".to_string());
+        }
+        if source.url.is_empty() && normalize_gitlab_repository(primary).is_ok() {
+            source.url = format!("https://gitlab.com/{primary}");
+        }
+    }
     source.exact_github = normalized_string_list(&source.exact_github);
     if let Some(primary) = source.github.as_deref() {
         source
@@ -2240,8 +2413,116 @@ fn normalize_optional_string(value: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+pub(crate) fn normalize_gitlab_repository(value: &str) -> Result<String, &'static str> {
+    const INVALID: &str = "invalid GitLab namespace/project";
+    if value
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\\' | '?' | '#'))
+    {
+        return Err(INVALID);
+    }
+    let value = value.trim();
+    let path = if let Some((scheme, location)) = value.split_once("://") {
+        let (host, path) = location.split_once('/').ok_or(INVALID)?;
+        if !scheme.eq_ignore_ascii_case("https") || !host.eq_ignore_ascii_case("gitlab.com") {
+            return Err(INVALID);
+        }
+        path.strip_suffix('/').unwrap_or(path)
+    } else {
+        value
+    };
+    let mut parts = path
+        .split('/')
+        .map(decode_repository_segment)
+        .collect::<Option<Vec<_>>>()
+        .ok_or(INVALID)?;
+    let last = parts.last_mut().ok_or(INVALID)?;
+    if let Some(project) = last.strip_suffix(".git") {
+        *last = project.to_string();
+    }
+    if parts.len() < 2
+        || parts.iter().any(|part| {
+            part.is_empty()
+                || matches!(part.as_str(), "." | "..")
+                || !part
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        })
+    {
+        return Err(INVALID);
+    }
+    Ok(parts.join("/"))
+}
+
+fn decode_repository_segment(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%' {
+            let high = repository_hex_digit(*bytes.get(index + 1)?)?;
+            let low = repository_hex_digit(*bytes.get(index + 2)?)?;
+            decoded.push(high * 16 + low);
+            index += 3;
+        } else {
+            decoded.push(byte);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+const fn repository_hex_digit(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_gitlab_repository_url(value: &str) -> bool {
+    value.contains("://")
+        && ureq::get(value)
+            .request_url()
+            .is_ok_and(|url| url.as_url().host_str() == Some("gitlab.com"))
+}
+
+fn source_repository_error(source: &ModDownloadSource) -> Option<&'static str> {
+    match (source.github.as_deref(), source.gitlab.as_deref()) {
+        (Some(_), Some(_)) => Some("conflicting GitHub and GitLab repositories"),
+        (None, Some(repo)) => {
+            if source.kind.as_deref().is_some_and(|kind| kind != "gitlab")
+                || !source.exact_github.is_empty()
+            {
+                return Some("conflicting GitLab provider fields");
+            }
+            if normalize_gitlab_repository(repo).is_err()
+                || (!source.url.is_empty() && normalize_gitlab_repository(&source.url).is_err())
+                || source
+                    .exact_gitlab
+                    .iter()
+                    .any(|repo| normalize_gitlab_repository(repo).is_err())
+            {
+                return Some("invalid GitLab repository location");
+            }
+            None
+        }
+        (Some(repo), None) => (source.kind.as_deref() == Some("gitlab")
+            || !source.exact_gitlab.is_empty()
+            || is_gitlab_repository_url(repo)
+            || is_gitlab_repository_url(&source.url))
+        .then_some("conflicting GitHub provider fields"),
+        (None, None) => (source.kind.as_deref() == Some("gitlab")
+            || !source.exact_gitlab.is_empty())
+        .then_some("GitLab source is missing its repository"),
+    }
+}
+
 pub(crate) fn source_is_valid(source: &ModDownloadSource) -> bool {
-    !normalize_mod_download_tp2(&source.tp2).is_empty() && !source.url.is_empty()
+    !normalize_mod_download_tp2(&source.tp2).is_empty()
+        && !source.url.is_empty()
+        && source_repository_error(source).is_none()
 }
 
 pub(crate) fn normalize_source_id(value: &str) -> String {
@@ -3895,6 +4176,210 @@ names.cdtweaks = \"My Tweaks\"
                     preserving_save_case(global, name, source_id);
                 }
             }
+        }
+    }
+
+    fn gitlab_test_source() -> ModDownloadSource {
+        ModDownloadSource {
+            name: "GitLab Mod".to_string(),
+            tp2: "gitlabmod".to_string(),
+            source_id: "maintainer".to_string(),
+            source_label: "Maintainer".to_string(),
+            kind: Some("gitlab".to_string()),
+            url: "https://gitlab.com/Team/Subgroup/Mod".to_string(),
+            gitlab: Some("Team/Subgroup/Mod".to_string()),
+            exact_gitlab: vec!["Other/Nested/Mod".to_string()],
+            release: Some("release/1.2".to_string()),
+            asset: Some("Mod-1.2.zip".to_string()),
+            aliases: vec!["oldgitlabmod".to_string()],
+            config_files: vec!["config/mod.ini".to_string()],
+            categories: vec!["Quest".to_string()],
+            source_default: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gitlab_complete_block_round_trips_provider_and_exact_alternatives() {
+        let source = gitlab_test_source();
+        let block = complete_source_block(&source);
+        assert!(block.contains("type = \"gitlab\""));
+        assert!(block.contains("repo = \"Team/Subgroup/Mod\""));
+        assert!(block.contains("exact_gitlab = [\"Other/Nested/Mod\"]"));
+        assert!(!block.contains("exact_github"));
+        let text = format!(
+            "{}\n\n{block}\n",
+            mod_header_with_categories(&source.tp2, &source.name, &source.categories)
+        );
+        let load = load_mod_download_sources_from_texts(&text, "", "");
+        assert!(load.error.is_none(), "{:?}", load.error);
+        assert_eq!(load.sources, vec![source]);
+    }
+
+    #[test]
+    fn gitlab_flat_and_variant_fields_survive_layered_pins_beside_github() {
+        let defaults = r#"format = 2
+[[mods]]
+name = "Repository Mod"
+tp2 = "gitlabmod"
+  [[mods.sources]]
+  id = "gitlab"
+  type = "gitlab"
+  repo = "Team/Subgroup/Mod"
+  url = "https://gitlab.com/Team/Subgroup/Mod"
+  exact_gitlab = ["Other/Nested/Mod"]
+  branch = "feature/KeepCase"
+  [[mods.sources]]
+  id = "github"
+  type = "github"
+  repo = "Team/Mod"
+  url = "https://github.com/Team/Mod"
+"#;
+        let user = r#"format = 2
+[[mods]]
+name = "User name"
+tp2 = "gitlabmod"
+  [[mods.sources]]
+  id = "gitlab"
+  type = "gitlab"
+  repo = "Team/Subgroup/Mod"
+  url = "https://gitlab.com/Team/Subgroup/Mod"
+  exact_gitlab = ["Other/Nested/Mod"]
+  tag = "release/2"
+"#;
+        let load = load_mod_download_sources_from_texts(defaults, user, "");
+        assert!(load.error.is_none(), "{:?}", load.error);
+        let gitlab = load.resolve_source("gitlabmod", Some("gitlab")).unwrap();
+        assert_eq!(gitlab.name, "User name");
+        assert_eq!(gitlab.gitlab.as_deref(), Some("Team/Subgroup/Mod"));
+        assert!(gitlab.github.is_none());
+        assert_eq!(gitlab.exact_gitlab, vec!["Other/Nested/Mod"]);
+        assert_eq!(gitlab.tag.as_deref(), Some("release/2"));
+        assert!(gitlab.branch.is_none());
+        let github = load.resolve_source("gitlabmod", Some("github")).unwrap();
+        assert_eq!(github.github.as_deref(), Some("Team/Mod"));
+        assert!(github.gitlab.is_none());
+        assert_eq!(github.exact_gitlab, Vec::<String>::new());
+        let flat = r#"[[mods]]
+name = "Flat GitLab"
+tp2 = "flatgitlab"
+gitlab = "Team/Subgroup/Mod"
+url = "https://gitlab.com/Team/Subgroup/Mod"
+exact_gitlab = ["Other/Nested/Mod"]
+"#;
+        let flat_load = load_mod_download_sources_from_texts(flat, "", "");
+        let flat_source = flat_load.resolve_source("flatgitlab", None).unwrap();
+        assert_eq!(flat_source.gitlab.as_deref(), Some("Team/Subgroup/Mod"));
+        assert_eq!(flat_source.exact_gitlab, vec!["Other/Nested/Mod"]);
+        assert!(flat_source.github.is_none());
+    }
+
+    #[test]
+    fn gitlab_repository_normalization_preserves_subgroups_unicode_and_ref_case() {
+        for (input, expected) in [
+            (
+                " https://gitlab.com/Team/Subgroup/Mod.git ",
+                "Team/Subgroup/Mod",
+            ),
+            ("Team/Équipe/Mod", "Team/Équipe/Mod"),
+        ] {
+            let mut source = gitlab_test_source();
+            source.gitlab = Some(input.to_string());
+            source.branch = Some("feature/KeepCase".to_string());
+            source.release = None;
+            normalize_source(&mut source);
+            assert_eq!(source.gitlab.as_deref(), Some(expected));
+            assert_eq!(source.branch.as_deref(), Some("feature/KeepCase"));
+            assert!(source_is_valid(&source), "{input:?}");
+            assert!(source_is_auto_resolvable(&source));
+        }
+    }
+
+    #[test]
+    fn gitlab_repository_validation_rejects_ambiguous_or_unsafe_paths() {
+        for input in [
+            "single",
+            "Team//Mod",
+            "Team/./Mod",
+            "Team/../Mod",
+            "https://user:password@gitlab.com/Team/Mod",
+            "https://gitlab.com.example/Team/Mod",
+            "https://github.com/Team/Mod",
+            "http://gitlab.com/Team/Mod",
+            "https://gitlab.com/Team/Mod?token=x",
+            "https://gitlab.com/Team/Mod#fragment",
+            "Team/Mod\nOther",
+            "Team/%2e%2e/Mod",
+        ] {
+            let mut source = gitlab_test_source();
+            source.gitlab = Some(input.to_string());
+            normalize_source(&mut source);
+            assert!(!source_is_valid(&source), "accepted {input:?}");
+        }
+    }
+
+    #[test]
+    fn gitlab_conflicting_provider_declarations_produce_a_load_error() {
+        let text = r#"[[mods]]
+name = "Conflicting provider"
+tp2 = "gitlabmod"
+type = "gitlab"
+url = "https://gitlab.com/Team/Mod"
+github = "Team/Mod"
+gitlab = "Team/Mod"
+"#;
+        let load = load_mod_download_sources_from_texts(text, "", "");
+        assert!(load.error.is_some(), "conflicting provider must be visible");
+        assert_eq!(load.sources, Vec::<ModDownloadSource>::new());
+        let mut source = gitlab_test_source();
+        source.github = Some("Team/Mod".to_string());
+        normalize_source(&mut source);
+        assert!(!source_is_valid(&source));
+    }
+
+    #[test]
+    fn gitlab_save_retains_identity_name_and_selectors_in_both_destinations() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for global in [false, true] {
+            let _ambient = AmbientGuard::acquire();
+            let root = ConfigDirGuard::new("gitlab_save_destinations");
+            let list_path = root.0.join("list/mod_downloads_user.toml");
+            set_active_modlist_dir(Some(list_path.parent().unwrap().to_path_buf()));
+            let source = gitlab_test_source();
+            let incoming = format!(
+                "{}\n\n{}\n",
+                mod_header_with_categories(&source.tp2, &source.name, &source.categories),
+                complete_source_block(&source)
+            );
+            save_source_block_with_context(
+                &source.tp2,
+                &source.source_label,
+                &source.source_id,
+                false,
+                &incoming,
+                (!global).then_some(list_path.as_path()),
+                SourceBlockSaveContext {
+                    global,
+                    categories: Some(&source.categories),
+                    name: Some("Requested GitLab name"),
+                },
+            )
+            .unwrap();
+            let saved = std::fs::read_to_string(if global {
+                mod_downloads_user_path()
+            } else {
+                list_path
+            })
+            .unwrap();
+            let load = load_mod_download_sources_from_texts("", &saved, "");
+            let actual = load
+                .resolve_source(&source.tp2, Some(&source.source_id))
+                .unwrap();
+            let mut expected = source;
+            expected.name = "Requested GitLab name".to_string();
+            assert_eq!(actual, expected);
         }
     }
 }

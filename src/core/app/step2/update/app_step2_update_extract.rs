@@ -454,6 +454,7 @@ mod tests {
 
     fn asset(index: usize) -> Step2UpdateAsset {
         Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: format!("MOD{index}/MOD{index}.TP2"),
             label: format!("MOD{index}"),
@@ -480,6 +481,7 @@ mod tests {
 
     fn job(root: &ExtractEngineRoot, label: &str) -> plan::Step2UpdateExtractJob {
         plan::Step2UpdateExtractJob {
+            resolved_repository: None,
             label: label.to_string(),
             tp_file: format!("{label}/{label}.tp2"),
             aliases: Vec::new(),
@@ -552,6 +554,7 @@ mod tests {
 
     fn installed(label: &str, source_ref: &str) -> InstalledRecord {
         InstalledRecord {
+            resolved_repository: None,
             tp2: format!("{label}/{label}.TP2"),
             source_id: Some("github".to_string()),
             source_ref: Some(source_ref.to_string()),

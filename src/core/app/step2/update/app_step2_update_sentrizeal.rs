@@ -432,6 +432,9 @@ pub mod test_support {
 
     pub(crate) fn request(source: &str) -> Step2UpdateCheckRequest {
         Step2UpdateCheckRequest {
+            provider: None,
+            exact_gitlab: Vec::new(),
+            gitlab_context: None,
             game_tab: "BGEE".to_string(),
             tp_file: "Sentrizeal_AA_Pack.tp2".to_string(),
             label: "Sentrizeal Animation Pack".to_string(),

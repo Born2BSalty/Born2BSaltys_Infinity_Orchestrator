@@ -257,6 +257,7 @@ pub struct OrchestratorApp {
     pub redesign_settings: RedesignSettings,
     pub settings_screen_state: SettingsScreenState,
     pub(crate) github_auth_rx: Option<Receiver<GitHubOAuthFlowResult>>,
+    pub(crate) gitlab_auth: crate::app::GitLabAuthRuntime,
     pub accounts_stub_hint: Option<String>,
     pub bio_settings_last_saved: AppSettings,
     pub bio_settings_last_dirty_at: Option<Instant>,
@@ -476,6 +477,7 @@ impl OrchestratorApp {
             redesign_settings,
             settings_screen_state: SettingsScreenState::default(),
             github_auth_rx: None,
+            gitlab_auth: crate::app::GitLabAuthRuntime::default(),
             accounts_stub_hint: None,
             bio_settings_last_saved: bio_settings_snapshot,
             bio_settings_last_dirty_at: None,
@@ -522,12 +524,29 @@ impl OrchestratorApp {
             isolated_test_config_root: None,
         };
 
-        if app.redesign_settings.validate_paths_on_startup {
-            app.settings_screen_state.path_validation_results =
-                crate::ui::settings::validate_now::run_now(&app.wizard_state.step1);
-        }
+        app.restore_startup_accounts_and_validate_paths();
 
         app
+    }
+
+    fn restore_startup_accounts_and_validate_paths(&mut self) {
+        oauth_glue::start_gitlab_restore(self);
+        if self.redesign_settings.validate_paths_on_startup {
+            self.settings_screen_state.path_validation_results =
+                crate::ui::settings::validate_now::run_now(&self.wizard_state.step1);
+        }
+    }
+
+    fn poll_sources_before_render(&mut self, ctx: &egui::Context) {
+        oauth_glue::poll_github_oauth_flow(self);
+        oauth_glue::poll_gitlab_oauth_flow(self, ctx);
+
+        self.catalog_runtime.poll(&mut self.catalog_screen_state);
+        self.poll_step2_channels();
+        self.reconcile_scan_and_advance_log_imports();
+        if self.step2_needs_repaint() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
     }
 
     pub const fn mark_workspace_dirty(&mut self) {
@@ -784,6 +803,14 @@ impl OrchestratorApp {
     }
 
     fn poll_step2_channels(&mut self) {
+        crate::app::github_release_list::synchronize_session(
+            &mut self.wizard_state.step2,
+            &self.gitlab_auth.session,
+        );
+        crate::app::github_release_list::synchronize_session(
+            &mut self.catalog_screen_state.editor_step2,
+            &self.gitlab_auth.session,
+        );
         if ((self.nav == NavDestination::Install
             && self.install_screen_state.pipeline_flags.armed())
             || self.archive_skip_rx.is_some()
@@ -1466,14 +1493,7 @@ impl eframe::App for OrchestratorApp {
             ctx.request_repaint_after(next_due_in);
         }
 
-        oauth_glue::poll_github_oauth_flow(self);
-
-        self.catalog_runtime.poll(&mut self.catalog_screen_state);
-        self.poll_step2_channels();
-        self.reconcile_scan_and_advance_log_imports();
-        if self.step2_needs_repaint() {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
+        self.poll_sources_before_render(ctx);
 
         let install_was_running = self.wizard_state.step5.install_running;
         let mut step5_requested_repaint = self.poll_step5_before_render();
@@ -1581,6 +1601,35 @@ impl eframe::App for OrchestratorApp {
 }
 
 #[cfg(test)]
+struct IsolatedAppRoot {
+    root: std::path::PathBuf,
+    transferred: bool,
+}
+
+#[cfg(test)]
+impl IsolatedAppRoot {
+    fn new(root: std::path::PathBuf) -> Self {
+        let guard = Self {
+            root,
+            transferred: false,
+        };
+        std::fs::create_dir_all(&guard.root).unwrap();
+        crate::platform_defaults::set_config_dir_override(Some(guard.root.clone()));
+        guard
+    }
+}
+
+#[cfg(test)]
+impl Drop for IsolatedAppRoot {
+    fn drop(&mut self) {
+        if !self.transferred {
+            crate::platform_defaults::clear_config_dir_override_if(&self.root);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+#[cfg(test)]
 impl OrchestratorApp {
     pub(crate) fn new_isolated_for_test(tag: &str) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1592,14 +1641,12 @@ impl OrchestratorApp {
         );
         let dir = std::env::temp_dir();
         let config_root = dir.join(format!("{stem}_config"));
-        crate::platform_defaults::set_config_dir_override(Some(config_root.clone()));
+        let mut guard = IsolatedAppRoot::new(config_root.clone());
         let mut app = Self::new(false);
-        app.registry_store =
-            RegistryStore::new_with_path(dir.join(format!("{stem}_registry.json")));
+        app.registry_store = RegistryStore::new_with_path(config_root.join("registry.json"));
         app.registry = ModlistRegistry::default();
-        app.settings_store = crate::settings::store::SettingsStore::new_with_path(
-            dir.join(format!("{stem}_settings.json")),
-        );
+        app.settings_store =
+            crate::settings::store::SettingsStore::new_with_path(config_root.join("settings.json"));
         app.wizard_state.step1 = crate::app::state::Step1State::default();
         app.path_validation = compute_path_validation_summary(&app.wizard_state);
         app.bio_settings_last_saved = AppSettings {
@@ -1608,6 +1655,7 @@ impl OrchestratorApp {
             general: app.redesign_settings.clone(),
         };
         app.isolated_test_config_root = Some(config_root);
+        guard.transferred = true;
         app
     }
 
@@ -1694,6 +1742,7 @@ impl OrchestratorApp {
 
     fn render_popups(&mut self, ctx: &egui::Context) {
         oauth_glue::render_github_popup_if_open(self, ctx);
+        oauth_glue::render_gitlab_popup_if_open(self, ctx);
         self.render_rename_mod_dialog(ctx);
     }
 
@@ -2743,6 +2792,7 @@ mod tests {
         let archive_dir = root.path.join("archives");
         std::fs::create_dir_all(&archive_dir).unwrap();
         let asset = crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: "cached/setup-cached.tp2".to_string(),
             label: "Cached".to_string(),
@@ -2844,3 +2894,46 @@ mod tests {
 #[cfg(test)]
 #[path = "orchestrator_selection_recovery_tests.rs"]
 mod selection_recovery_tests;
+
+#[cfg(test)]
+mod gitlab_gl6_fixture_tests {
+    use super::*;
+
+    #[test]
+    fn gitlab_gl6_app_root_owns_partial_setup_on_error_and_unwind() {
+        for unwind in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "bio_gl6_partial_{}_{}",
+                std::process::id(),
+                unwind
+            ));
+            let result = std::panic::catch_unwind(|| {
+                let guard = IsolatedAppRoot::new(root.clone());
+                std::fs::write(guard.root.join("partial.json"), b"partial").unwrap();
+                assert!(!unwind, "controlled app fixture setup unwind");
+                Err::<(), _>(std::io::Error::other("controlled setup error"))
+            });
+            assert_eq!(result.is_err(), unwind);
+            if let Ok(value) = result {
+                assert!(value.is_err());
+            }
+            assert!(!root.exists());
+            assert_ne!(crate::platform_defaults::app_config_dir(), Some(root));
+        }
+        let mut app = OrchestratorApp::new_isolated_for_test("gl6_success");
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.gitlab_auth.receiver.is_some() && std::time::Instant::now() < deadline {
+            oauth_glue::poll_gitlab_oauth_flow(&mut app, &ctx);
+            std::thread::yield_now();
+        }
+        assert!(app.gitlab_auth.receiver.is_none());
+        assert!(!app.wizard_state.gitlab_auth.running);
+        let root = app.isolated_test_config_root.clone().unwrap();
+        assert!(app.registry_store.path().starts_with(&root));
+        assert!(app.settings_store.path().starts_with(&root));
+        drop(app);
+        assert!(!root.exists());
+        assert_ne!(crate::platform_defaults::app_config_dir(), Some(root));
+    }
+}

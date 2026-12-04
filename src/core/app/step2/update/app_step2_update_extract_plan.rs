@@ -26,6 +26,7 @@ pub(crate) struct Step2UpdateExtractJob {
     pub(crate) backup_version_tag: String,
     pub(crate) installed_source_ref: Option<String>,
     pub(crate) installed_source_id: Option<String>,
+    pub(crate) resolved_repository: Option<String>,
     pub(crate) remote_file: Option<RemoteFileFacts>,
 }
 
@@ -79,12 +80,25 @@ pub(crate) fn build_extract_jobs(
         {
             continue;
         }
+        if asset.resolved_repository.is_some() && state.step2.download_asset_failed(asset) {
+            continue;
+        }
         let archive_path = archive_dir.join(app_step2_update_download::archive_file_name(asset));
         if !archive_path.exists() {
             continue;
         }
-        let source = resolve_selected_source(state, &source_load, &asset.tp_file);
-        let installed_source_id = source.as_ref().map(|source| source.source_id.clone());
+        let source = resolve_asset_source(&source_load, asset);
+        if source.is_none() {
+            state
+                .step2
+                .update_selected_extract_failed_sources
+                .push(format!(
+                    "{}: downloaded source is no longer available",
+                    asset.label
+                ));
+            continue;
+        }
+        let installed_source_id = Some(asset.source_id.clone());
         let tp2_rename = source.as_ref().and_then(|source| source.tp2_rename.clone());
         let subdir_require = source
             .as_ref()
@@ -105,6 +119,7 @@ pub(crate) fn build_extract_jobs(
             backup_version_tag: asset.tag.clone(),
             installed_source_ref: extract_source_ref(asset, source.as_ref()),
             installed_source_id,
+            resolved_repository: asset.resolved_repository.clone(),
             remote_file: state
                 .step2
                 .update_selected_remote_file_facts
@@ -135,25 +150,21 @@ pub(crate) fn build_global_extract_job(
         target_root: None,
         backup_version_tag: asset.tag.clone(),
         installed_source_ref: extract_source_ref(asset, Some(source)),
-        installed_source_id: Some(source.source_id.clone()),
+        installed_source_id: Some(asset.source_id.clone()),
+        resolved_repository: asset.resolved_repository.clone(),
         remote_file,
     }
 }
 
-fn resolve_selected_source(
-    state: &WizardState,
+fn resolve_asset_source(
     sources: &mod_downloads::ModDownloadsLoad,
-    tp_file: &str,
+    asset: &Step2UpdateAsset,
 ) -> Option<mod_downloads::ModDownloadSource> {
-    let tp2_key = mod_downloads::normalize_mod_download_tp2(tp_file);
-    sources.resolve_source(
-        tp_file,
-        state
-            .step2
-            .selected_source_ids
-            .get(&tp2_key)
-            .map(String::as_str),
-    )
+    let id = mod_downloads::normalize_source_id(&asset.source_id);
+    sources
+        .find_sources(&asset.tp_file)
+        .into_iter()
+        .find(|source| mod_downloads::normalize_source_id(&source.source_id) == id)
 }
 
 fn extract_source_ref(
@@ -161,7 +172,7 @@ fn extract_source_ref(
     source: Option<&mod_downloads::ModDownloadSource>,
 ) -> Option<String> {
     asset.installed_source_ref.clone().or_else(|| {
-        if source.is_some_and(|source| source.github.is_some()) {
+        if source.is_some_and(|source| source.repository().is_some()) {
             return Some(asset.tag.clone());
         }
         if source.is_some_and(|source| {
@@ -245,16 +256,40 @@ mod tests {
 
     impl TestRoot {
         fn new(label: &str) -> Self {
+            Self::try_new_with(label, |_| Ok(())).unwrap()
+        }
+
+        fn try_new_with(
+            label: &str,
+            setup: impl FnOnce(&Self) -> std::io::Result<()>,
+        ) -> std::io::Result<Self> {
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
+            let root = Self(std::env::temp_dir().join(format!(
                 "bio_extract_plan_{}_{}_{label}",
                 std::process::id(),
                 id
-            ));
-            fs::create_dir_all(&path).unwrap();
-            crate::platform_defaults::set_config_dir_override(Some(path.clone()));
-            Self(path)
+            )));
+            fs::create_dir_all(&root.0)?;
+            crate::platform_defaults::set_config_dir_override(Some(root.0.clone()));
+            setup(&root)?;
+            Ok(root)
+        }
+
+        fn write_sources(&self, tp2s: &[&str]) {
+            let text = tp2s
+                .iter()
+                .map(|tp2| {
+                    format!(
+                        "[[mods]]\nname = \"{tp2}\"\ntp2 = \"{tp2}\"\n[[mods.sources]]\nid = \"primary\"\ntype = \"url\"\nurl = \"https://example.test/asset.zip\"\n"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let path = mod_downloads::mod_downloads_user_path();
+            assert!(path.starts_with(&self.0));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("format = 2\n{text}")).unwrap();
         }
 
         fn archive_dir(&self) -> PathBuf {
@@ -273,6 +308,7 @@ mod tests {
 
     fn asset(tp_file: &str, label: &str, tag: &str) -> Step2UpdateAsset {
         Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: tp_file.to_string(),
             label: label.to_string(),
@@ -285,11 +321,51 @@ mod tests {
     }
 
     #[test]
+    fn extract_plan_fixture_cleans_owned_output_after_normal_error_and_unwind() {
+        use std::cell::RefCell;
+
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let normal = TestRoot::new("fixture_normal");
+        let normal_path = normal.0.clone();
+        fs::write(normal.0.join("partial"), b"normal").unwrap();
+        drop(normal);
+        assert!(!normal_path.exists());
+        assert!(!mod_downloads::mod_downloads_user_path().starts_with(&normal_path));
+
+        let error_path = RefCell::new(None);
+        let result = TestRoot::try_new_with("fixture_error", |root| {
+            *error_path.borrow_mut() = Some(root.0.clone());
+            fs::write(root.0.join("partial"), b"error")?;
+            Err(std::io::Error::other("controlled setup error"))
+        });
+        assert!(result.is_err());
+        let error_path = error_path.into_inner().unwrap();
+        assert!(!error_path.exists());
+        assert!(!mod_downloads::mod_downloads_user_path().starts_with(&error_path));
+
+        let unwind_path = RefCell::new(None);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _root = TestRoot::try_new_with("fixture_unwind", |root| {
+                *unwind_path.borrow_mut() = Some(root.0.clone());
+                fs::write(root.0.join("partial"), b"unwind")?;
+                panic!("controlled setup unwind")
+            });
+        }));
+        assert!(result.is_err());
+        let unwind_path = unwind_path.into_inner().unwrap();
+        assert!(!unwind_path.exists());
+        assert!(!mod_downloads::mod_downloads_user_path().starts_with(&unwind_path));
+    }
+
+    #[test]
     fn scoped_extract_plan_only_holds_the_scoped_assets() {
         let _lock = AMBIENT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = TestRoot::new("scoped_extract_plan");
+        root.write_sources(&["alpha", "beta"]);
         let archive_dir = root.archive_dir();
 
         let mut state = WizardState::default();
@@ -322,6 +398,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = TestRoot::new("folder_refs_path");
+        root.write_sources(&["alpha"]);
         let archive_dir = root.archive_dir();
 
         let mut state = WizardState::default();
@@ -373,6 +450,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = TestRoot::new("remembered_facts");
+        root.write_sources(&["alpha", "d0questpack"]);
         let archive_dir = root.archive_dir();
 
         let mut state = WizardState::default();
@@ -509,5 +587,330 @@ mod tests {
             extract_source_ref(&asset, Some(&github_source())).as_deref(),
             Some(preset)
         );
+    }
+}
+
+#[cfg(test)]
+mod gitlab_gl5_tests {
+    use super::*;
+    use crate::app::app_step2_update_download::gitlab_gl5_tests::Root;
+    use std::io::Write;
+
+    struct ConfigRoot {
+        root: Root,
+        active: Option<PathBuf>,
+    }
+
+    impl ConfigRoot {
+        fn new() -> Self {
+            let guard = Self {
+                root: Root::new(),
+                active: mod_downloads::active_modlist_dir(),
+            };
+            crate::platform_defaults::set_config_dir_override(Some(guard.root.0.clone()));
+            mod_downloads::set_active_modlist_dir(None);
+            guard
+        }
+    }
+
+    impl Drop for ConfigRoot {
+        fn drop(&mut self) {
+            crate::platform_defaults::clear_config_dir_override_if(&self.root.0);
+            mod_downloads::set_active_modlist_dir(self.active.take());
+        }
+    }
+
+    fn write_gitlab_test_source(root: &Path, source: &mod_downloads::ModDownloadSource) {
+        let text = format!(
+            "format = 2\n[[mods]]\nname = \"Chosen name\"\ntp2 = \"gl5mod\"\n{}\n[[mods.sources]]\nid = \"other-source\"\ntype = \"github\"\nrepo = \"Other/Source\"\n",
+            mod_downloads::complete_source_block(source)
+        );
+        let user_path = mod_downloads::mod_downloads_user_path();
+        let user_parent = user_path.parent().unwrap();
+        assert!(user_parent.starts_with(root));
+        fs::create_dir_all(user_parent).unwrap();
+        assert!(
+            user_parent
+                .canonicalize()
+                .unwrap()
+                .starts_with(root.canonicalize().unwrap())
+        );
+        fs::write(user_path, text).unwrap();
+    }
+
+    fn apply_download_outcomes(state: &mut WizardState, outcomes: &[(usize, bool, Option<&str>)]) {
+        use app_step2_update_download::{
+            DownloadPoll, Step2UpdateDownloadEvent, Step2UpdateDownloadResult,
+            poll_step2_update_download,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        for &(index, ok, error) in outcomes {
+            tx.send(Step2UpdateDownloadEvent::AssetDone {
+                index,
+                ok,
+                final_bytes: 10,
+                total: Some(10),
+                error: error.map(str::to_string),
+            })
+            .unwrap();
+        }
+        tx.send(Step2UpdateDownloadEvent::Finished(
+            Step2UpdateDownloadResult::default(),
+        ))
+        .unwrap();
+        assert_eq!(
+            poll_step2_update_download(state, &mut Some(rx)),
+            DownloadPoll::Finished
+        );
+    }
+
+    fn write_asset_archive(archives: &Path, asset: &Step2UpdateAsset) -> PathBuf {
+        let path = archives.join(app_step2_update_download::archive_file_name(asset));
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        zip.start_file(
+            format!("{0}/{0}.tp2", asset.tp_file),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"BACKUP ~backup~\nVERSION ~v1.2~\n").unwrap();
+        zip.finish().unwrap();
+        path
+    }
+
+    fn write_mixed_test_sources(root: &Path) {
+        let source = crate::app::mod_source_history::source();
+        write_gitlab_test_source(root, &source);
+        let failed_source = mod_downloads::ModDownloadSource {
+            tp2: "gl5failed".to_string(),
+            source_id: "failed-id".to_string(),
+            gitlab: Some("Failed/Mod".to_string()),
+            url: "https://gitlab.com/Failed/Mod".to_string(),
+            exact_gitlab: Vec::new(),
+            ..source
+        };
+        let user_path = mod_downloads::mod_downloads_user_path();
+        let text = fs::read_to_string(&user_path).unwrap();
+        fs::write(
+            user_path,
+            format!(
+                "{text}\n[[mods]]\ntp2 = \"gl5failed\"\n{}\n",
+                mod_downloads::complete_source_block(&failed_source)
+            ),
+        )
+        .unwrap();
+    }
+
+    fn failed_gitlab_asset(label: &str) -> Step2UpdateAsset {
+        Step2UpdateAsset {
+            game_tab: "BG2EE".to_string(),
+            tp_file: "gl5failed".to_string(),
+            label: label.to_string(),
+            source_id: "failed-id".to_string(),
+            tag: "v9".to_string(),
+            asset_name: "failed.zip".to_string(),
+            asset_url: "https://example.invalid/failed.zip".to_string(),
+            installed_source_ref: Some("v9".to_string()),
+            resolved_repository: Some("https://gitlab.com/Failed/Mod".to_string()),
+        }
+    }
+
+    fn mixed_success_extracts_only_its_exact_asset(failed_label: &str, error: Option<&str>) {
+        use crate::app::app_step2_update_extract::archive;
+        use crate::app::app_step2_update_source_refs::{
+            InstalledRefLookup, load_refs_file_at, save_installed_records,
+        };
+        let _lock = mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = ConfigRoot::new();
+        write_mixed_test_sources(&root.root.0);
+        let mut good = crate::app::app_step2_update_check::version_asset(
+            &crate::app::app_step2_update_check::alternative_outcome(),
+        );
+        good.label = "Shared".to_string();
+        let failed = failed_gitlab_asset(failed_label);
+        let archives = root.root.0.join("archives");
+        fs::create_dir(&archives).unwrap();
+        write_asset_archive(&archives, &good);
+        let failed_path = write_asset_archive(&archives, &failed);
+        let old_archive = fs::read(&failed_path).unwrap();
+        let mut state = WizardState::default();
+        let mods = root.root.0.join("mods");
+        state.step1.mods_folder = mods.to_string_lossy().into_owned();
+        state.step1.mods_archive_folder = archives.to_string_lossy().into_owned();
+        state.step1.mods_backup_folder = root.root.0.join("backups").to_string_lossy().into_owned();
+        state.step2.update_selected_update_assets = vec![failed, good];
+        apply_download_outcomes(&mut state, &[(0, false, error), (1, true, None)]);
+        let list = root.root.0.join("installed.toml");
+        let plan = build_extract_jobs(&mut state, &archives, Some(&list), None);
+        assert_eq!(
+            plan.jobs.len(),
+            1,
+            "{:?}",
+            state.step2.update_selected_extract_failed_sources
+        );
+        let job = &plan.jobs[0];
+        assert_eq!(job.tp_file, "gl5mod");
+        assert_eq!(job.installed_source_id.as_deref(), Some("kept-id"));
+        assert_eq!(job.installed_source_ref.as_deref(), Some("v1.2"));
+        assert_eq!(
+            job.resolved_repository.as_deref(),
+            Some("https://gitlab.com/Other/Sub/Mod")
+        );
+        let (installed, record) = archive::extract_one_archive_global(job).unwrap();
+        assert!(installed.join("gl5mod.tp2").exists());
+        save_installed_records(&[record], &plan.refs_targets).unwrap();
+        let lookup = InstalledRefLookup::from_files(None, load_refs_file_at(&list));
+        assert_eq!(
+            lookup.source_context("gl5mod"),
+            Some((
+                "kept-id".to_string(),
+                "v1.2".to_string(),
+                Some("https://gitlab.com/Other/Sub/Mod".to_string())
+            ))
+        );
+        assert_eq!(lookup.source_context("gl5failed"), None);
+        assert!(!mods.join("gl5failed").exists());
+        assert_eq!(fs::read(failed_path).unwrap(), old_archive);
+        assert_eq!(
+            state.step2.update_selected_download_failed_sources,
+            [format!(
+                "{failed_label}: {}",
+                error.unwrap_or("unknown error")
+            )]
+        );
+    }
+
+    #[test]
+    fn gitlab_mixed_success_equal_labels_extract_only_successful_asset() {
+        mixed_success_extracts_only_its_exact_asset("Shared", Some("transfer failed"));
+    }
+
+    #[test]
+    fn gitlab_mixed_success_colon_prefix_labels_extract_only_successful_asset() {
+        mixed_success_extracts_only_its_exact_asset("Shared: extra", None);
+    }
+
+    #[test]
+    fn gitlab_actual_changed_selection_extracts_and_saves_exact_resolved_identity_in_both_jobs() {
+        use crate::app::app_step2_update_extract::archive;
+        use crate::app::app_step2_update_source_refs::{
+            InstalledRefLookup, load_refs_file_at, save_installed_records,
+        };
+        let _lock = mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = ConfigRoot::new();
+        let source = crate::app::mod_source_history::source();
+        write_gitlab_test_source(&root.root.0, &source);
+        let outcome = crate::app::app_step2_update_check::alternative_outcome();
+        let asset = crate::app::app_step2_update_check::version_asset(&outcome);
+        let archives = root.root.0.join("archives");
+        fs::create_dir(&archives).unwrap();
+        let archive_path = archives.join(app_step2_update_download::archive_file_name(&asset));
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive_path).unwrap());
+        zip.start_file(
+            "gl5mod/gl5mod.tp2",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"BACKUP ~backup~\nVERSION ~v1.2~\n").unwrap();
+        zip.finish().unwrap();
+        let mut state = WizardState::default();
+        state.step1.mods_folder = root
+            .root
+            .0
+            .join("versions-mods")
+            .to_string_lossy()
+            .to_string();
+        state.step1.mods_backup_folder = root.root.0.join("backups").to_string_lossy().to_string();
+        state
+            .step2
+            .selected_source_ids
+            .insert("gl5mod".to_string(), "other-source".to_string());
+        state
+            .step2
+            .update_selected_update_assets
+            .push(asset.clone());
+        let list = root.root.0.join("installed.toml");
+        let plan = build_extract_jobs(&mut state, &archives, Some(&list), None);
+        assert_eq!(
+            plan.jobs.len(),
+            1,
+            "{:?}",
+            state.step2.update_selected_extract_failed_sources
+        );
+        let global = build_global_extract_job(
+            &asset,
+            &source,
+            &archives,
+            &root.root.0.join("catalog-mods"),
+            &root.root.0.join("backups"),
+            None,
+        );
+        for job in [&plan.jobs[0], &global] {
+            assert_eq!(job.installed_source_id.as_deref(), Some("kept-id"));
+            assert_eq!(job.installed_source_ref.as_deref(), Some("v1.2"));
+            assert_eq!(
+                job.resolved_repository.as_deref(),
+                Some("https://gitlab.com/Other/Sub/Mod")
+            );
+            let (installed, record) = archive::extract_one_archive_global(job).unwrap();
+            assert!(installed.join("gl5mod.tp2").exists());
+            save_installed_records(&[record], &plan.refs_targets).unwrap();
+            let lookup = InstalledRefLookup::from_files(None, load_refs_file_at(&list));
+            assert_eq!(
+                lookup.source_context("gl5mod"),
+                Some((
+                    "kept-id".to_string(),
+                    "v1.2".to_string(),
+                    Some("https://gitlab.com/Other/Sub/Mod".to_string())
+                ))
+            );
+        }
+        apply_download_outcomes(&mut state, &[(0, false, Some("transfer failed"))]);
+        assert!(
+            build_extract_jobs(&mut state, &archives, Some(&list), None)
+                .jobs
+                .is_empty()
+        );
+        apply_download_outcomes(&mut state, &[(0, true, None)]);
+        state.step2.update_selected_download_failed_sources.clear();
+        fs::write(mod_downloads::mod_downloads_user_path(), "format = 2\n[[mods]]\ntp2 = \"gl5mod\"\n[[mods.sources]]\nid = \"other-source\"\ntype = \"github\"\nrepo = \"Other/Source\"\n").unwrap();
+        assert!(
+            build_extract_jobs(&mut state, &archives, Some(&list), None)
+                .jobs
+                .is_empty()
+        );
+        assert!(
+            state
+                .step2
+                .update_selected_extract_failed_sources
+                .iter()
+                .any(|message| message.contains("downloaded source is no longer available"))
+        );
+    }
+
+    #[test]
+    fn gitlab_config_fixture_restores_override_and_owned_output_after_error_and_unwind() {
+        let _lock = mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = crate::platform_defaults::app_config_dir();
+        for unwind in [false, true] {
+            let path = std::cell::RefCell::new(None);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || -> std::io::Result<()> {
+                    let root = ConfigRoot::new();
+                    *path.borrow_mut() = Some(root.root.0.clone());
+                    fs::write(root.root.0.join("partial"), b"owned")?;
+                    assert!(!unwind, "controlled config fixture unwind");
+                    Err(std::io::Error::other("controlled setup error"))
+                },
+            ));
+            assert_eq!(result.is_err(), unwind);
+            assert!(!path.into_inner().unwrap().exists());
+            assert_eq!(crate::platform_defaults::app_config_dir(), previous);
+        }
     }
 }

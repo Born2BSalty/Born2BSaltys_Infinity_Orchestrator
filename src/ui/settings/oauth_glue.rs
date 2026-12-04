@@ -88,3 +88,124 @@ pub fn render_github_popup_if_open(orchestrator: &mut OrchestratorApp, ctx: &egu
         }
     }
 }
+
+pub(crate) fn start_gitlab_restore(orchestrator: &mut OrchestratorApp) {
+    use crate::app::{GitLabAuthOperation, public_client_id};
+    let state = &mut orchestrator.wizard_state.gitlab_auth;
+    state.available = public_client_id().is_some();
+    if state.available {
+        orchestrator
+            .gitlab_auth
+            .start(state, GitLabAuthOperation::Restore, public_client_id());
+    } else {
+        state.status = "GitLab sign-in is unavailable in this build.".to_string();
+    }
+}
+
+pub(super) fn apply_gitlab_action(
+    orchestrator: &mut OrchestratorApp,
+    action: super::tab_accounts::GitLabAccountAction,
+) {
+    apply_gitlab_action_with_client_id(orchestrator, action, crate::app::public_client_id());
+}
+
+fn apply_gitlab_action_with_client_id(
+    orchestrator: &mut OrchestratorApp,
+    action: super::tab_accounts::GitLabAccountAction,
+    client_id: Option<&str>,
+) {
+    use super::tab_accounts::GitLabAccountAction;
+    use crate::app::{GitLabAuthOperation, safe_gitlab_verification_uri};
+    let state = &mut orchestrator.wizard_state.gitlab_auth;
+    state.popup_open = true;
+    match action {
+        GitLabAccountAction::OpenPopup => {}
+        GitLabAccountAction::Connect | GitLabAccountAction::Reconnect => {
+            if !state.running {
+                state.available = client_id.is_some();
+                orchestrator
+                    .gitlab_auth
+                    .start(state, GitLabAuthOperation::Connect, client_id);
+            }
+        }
+        GitLabAccountAction::Cancel | GitLabAccountAction::Disconnect => {
+            orchestrator
+                .gitlab_auth
+                .start(state, GitLabAuthOperation::Disconnect, client_id);
+        }
+        GitLabAccountAction::OpenBrowser => {
+            if safe_gitlab_verification_uri(&state.verification_uri)
+                && crate::app::controller::util::open_in_shell(&state.verification_uri).is_err()
+            {
+                state.status = "The GitLab authorization page could not be opened.".to_string();
+            }
+        }
+    }
+}
+
+pub(crate) fn poll_gitlab_oauth_flow(orchestrator: &mut OrchestratorApp, ctx: &egui::Context) {
+    orchestrator
+        .gitlab_auth
+        .poll(&mut orchestrator.wizard_state.gitlab_auth);
+    if orchestrator.wizard_state.gitlab_auth.needs_repaint() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+}
+
+pub(crate) fn render_gitlab_popup_if_open(orchestrator: &mut OrchestratorApp, ctx: &egui::Context) {
+    if let Some(action) = super::gitlab_auth_popup::render(
+        ctx,
+        &mut orchestrator.wizard_state.gitlab_auth,
+        orchestrator.theme_palette,
+    ) {
+        apply_gitlab_action(orchestrator, action);
+    }
+}
+
+#[cfg(test)]
+mod gitlab_gl6_tests {
+    use super::*;
+    use crate::app::GitLabAuthTestStore as Store;
+    use crate::ui::settings::tab_accounts::GitLabAccountAction;
+    use std::sync::Arc;
+
+    #[test]
+    fn gitlab_gl6_full_app_account_action_dispatch_is_independent_and_drains() {
+        let mut app = OrchestratorApp::new_isolated_for_test("gitlab-gl6-actions");
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.gitlab_auth.receiver.is_some() && std::time::Instant::now() < deadline {
+            poll_gitlab_oauth_flow(&mut app, &ctx);
+            std::thread::yield_now();
+        }
+        assert!(app.gitlab_auth.receiver.is_none());
+        assert!(!app.wizard_state.gitlab_auth.running);
+        let store = Arc::new(Store::default());
+        app.gitlab_auth.session = crate::app::gitlab_auth_test_session(&store);
+        app.wizard_state.github_auth_login = "github-sentinel".to_string();
+        for action in [
+            GitLabAccountAction::OpenPopup,
+            GitLabAccountAction::Connect,
+            GitLabAccountAction::Reconnect,
+        ] {
+            apply_gitlab_action_with_client_id(&mut app, action, None);
+            assert!(app.wizard_state.gitlab_auth.popup_open);
+            assert!(!app.wizard_state.gitlab_auth.running);
+            assert!(app.gitlab_auth.receiver.is_none());
+            assert!(store.calls.lock().unwrap().is_empty());
+        }
+        for action in [GitLabAccountAction::Cancel, GitLabAccountAction::Disconnect] {
+            apply_gitlab_action_with_client_id(&mut app, action, None);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while app.gitlab_auth.receiver.is_some() && std::time::Instant::now() < deadline {
+                poll_gitlab_oauth_flow(&mut app, &ctx);
+                std::thread::yield_now();
+            }
+            assert!(app.gitlab_auth.receiver.is_none());
+            assert!(!app.wizard_state.gitlab_auth.running);
+            assert_eq!(app.wizard_state.gitlab_auth.login, "");
+        }
+        assert_eq!(*store.calls.lock().unwrap(), ["delete", "delete"]);
+        assert_eq!(app.wizard_state.github_auth_login, "github-sentinel");
+    }
+}

@@ -695,6 +695,13 @@ fn replace_label_entries(target: &mut Vec<String>, label: &str, replacement: Vec
     target.extend(replacement);
 }
 
+fn normalized_requested_version(requested_version: Option<&str>) -> Option<String> {
+    requested_version
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+}
+
 fn queue_source_request(
     game_tab: &str,
     tp_file: &str,
@@ -703,12 +710,15 @@ fn queue_source_request(
     source: &ModDownloadSource,
     update_requests: &mut Vec<super::app_step2_update_check::Step2UpdateCheckRequest>,
 ) {
-    if let Some(repo) = source.github.as_deref() {
+    if let Some((provider, repo)) = source.repository() {
         update_requests.push(super::app_step2_update_check::Step2UpdateCheckRequest {
             game_tab: game_tab.to_string(),
             tp_file: tp_file.to_string(),
             label: label.to_string(),
             source_id: source.source_id.clone(),
+            provider: Some(provider),
+            exact_gitlab: source.exact_gitlab.clone(),
+            gitlab_context: None,
             repo: repo.to_string(),
             exact_github: source.exact_github.clone(),
             source_url: String::new(),
@@ -727,10 +737,7 @@ fn queue_source_request(
             } else {
                 None
             },
-            requested_version: requested_version
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string),
+            requested_version: normalized_requested_version(requested_version),
         });
     } else if mod_downloads::source_is_page_archive_url(&source.url) {
         update_requests.push(super::app_step2_update_check::Step2UpdateCheckRequest {
@@ -738,6 +745,9 @@ fn queue_source_request(
             tp_file: tp_file.to_string(),
             label: label.to_string(),
             source_id: source.source_id.clone(),
+            provider: None,
+            exact_gitlab: Vec::new(),
+            gitlab_context: None,
             repo: String::new(),
             exact_github: Vec::new(),
             source_url: source.url.clone(),
@@ -748,10 +758,7 @@ fn queue_source_request(
             release: None,
             asset: None,
             pkg: None,
-            requested_version: requested_version
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string),
+            requested_version: normalized_requested_version(requested_version),
         });
     } else if mod_downloads::source_is_sentrizeal_download_url(&source.url) {
         update_requests.push(super::app_step2_update_check::Step2UpdateCheckRequest {
@@ -759,6 +766,9 @@ fn queue_source_request(
             tp_file: tp_file.to_string(),
             label: label.to_string(),
             source_id: source.source_id.clone(),
+            provider: None,
+            exact_gitlab: Vec::new(),
+            gitlab_context: None,
             repo: String::new(),
             exact_github: Vec::new(),
             source_url: super::app_step2_update_sentrizeal::PAGE_URL.to_string(),
@@ -769,10 +779,7 @@ fn queue_source_request(
             release: None,
             asset: None,
             pkg: None,
-            requested_version: requested_version
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string),
+            requested_version: normalized_requested_version(requested_version),
         });
     } else if mod_downloads::is_direct_archive_url(&source.url) {
         update_requests.push(super::app_step2_update_check::Step2UpdateCheckRequest {
@@ -780,6 +787,9 @@ fn queue_source_request(
             tp_file: tp_file.to_string(),
             label: label.to_string(),
             source_id: source.source_id.clone(),
+            provider: None,
+            exact_gitlab: Vec::new(),
+            gitlab_context: None,
             repo: String::new(),
             exact_github: Vec::new(),
             source_url: source.url.clone(),
@@ -790,10 +800,7 @@ fn queue_source_request(
             release: None,
             asset: None,
             pkg: None,
-            requested_version: requested_version
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string),
+            requested_version: normalized_requested_version(requested_version),
         });
     }
 }
@@ -1429,5 +1436,45 @@ mod tests {
             request.page_url,
             "https://www.nexusmods.com/baldursgateenhancededition/mods/1"
         );
+    }
+}
+
+#[cfg(test)]
+mod gitlab_gl4_tests {
+    use super::*;
+    #[test]
+    fn gitlab_actual_versions_queue_preserves_provider_alternatives_and_requested_version() {
+        let source = ModDownloadSource {
+            tp2: "setup-mod.tp2".to_string(),
+            source_id: "stable-id".to_string(),
+            name: "Chosen name".to_string(),
+            gitlab: Some("Group/Sub/Mod".to_string()),
+            exact_gitlab: vec!["Other/Sub/Mod".to_string()],
+            release: Some("v1".to_string()),
+            asset: Some("mod.zip".to_string()),
+            ..ModDownloadSource::default()
+        };
+        let mut requests = Vec::new();
+        queue_source_request(
+            "BGEE",
+            &source.tp2,
+            &source.name,
+            Some(" v2 "),
+            &source,
+            &mut requests,
+        );
+        let request = &requests[0];
+        assert_eq!(
+            request.provider,
+            Some(mod_downloads::RepositoryProvider::GitLab)
+        );
+        assert_eq!(request.repo, "Group/Sub/Mod");
+        assert_eq!(request.exact_gitlab, source.exact_gitlab);
+        assert_eq!(request.source_id, "stable-id");
+        assert_eq!(request.label, "Chosen name");
+        assert_eq!(request.release.as_deref(), Some("v1"));
+        assert_eq!(request.asset.as_deref(), Some("mod.zip"));
+        assert_eq!(request.requested_version.as_deref(), Some("v2"));
+        assert_eq!(request.exact_github, Vec::<String>::new());
     }
 }

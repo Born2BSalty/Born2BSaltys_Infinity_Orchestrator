@@ -97,6 +97,7 @@ fn installed_record(job: &Step2UpdateExtractJob) -> InstalledRecord {
         tp2: job.tp_file.clone(),
         source_id: job.installed_source_id.clone(),
         source_ref: job.installed_source_ref.clone(),
+        resolved_repository: job.resolved_repository.clone(),
         archive,
     }
 }
@@ -492,6 +493,7 @@ mod tests {
         remote_size: Option<u64>,
     ) -> Step2UpdateExtractJob {
         Step2UpdateExtractJob {
+            resolved_repository: None,
             label: "d0questpack".to_string(),
             tp_file: "d0questpack/setup-d0questpack.tp2".to_string(),
             aliases: Vec::new(),
@@ -609,5 +611,41 @@ mod tests {
         let found = find_extracted_mod_root(&root.0, "d0questpack.tp2", &[], None);
 
         assert_eq!(found, Ok(root.0.join("d0questpack")));
+    }
+}
+
+#[cfg(test)]
+mod gitlab_gl5_tests {
+    use super::*;
+    use crate::app::app_step2_update_download::gitlab_gl5_tests::Root;
+
+    #[test]
+    fn gitlab_installed_identity_survives_missing_archive_facts_and_failed_extract_preserves_old_mod()
+     {
+        let root = Root::new();
+        let outcome = crate::app::app_step2_update_check::alternative_outcome();
+        let asset = crate::app::app_step2_update_check::version_asset(&outcome);
+        let source = crate::app::mod_source_history::source();
+        let job = super::super::plan::build_global_extract_job(
+            &asset,
+            &source,
+            &root.0,
+            &root.0.join("mods"),
+            &root.0.join("backups"),
+            None,
+        );
+        let record = installed_record(&job);
+        assert!(record.archive.is_none());
+        assert_eq!(record.resolved_repository, asset.resolved_repository);
+        assert_eq!(record.source_id.as_deref(), Some("kept-id"));
+        assert_eq!(record.source_ref.as_deref(), Some("v1.2"));
+        fs::create_dir_all(job.mods_root.join("gl5mod")).unwrap();
+        fs::write(job.mods_root.join("gl5mod/gl5mod.tp2"), b"old-mod").unwrap();
+        fs::write(&job.archive_path, b"invalid-zip").unwrap();
+        assert!(extract_one_archive_global(&job).is_err());
+        assert_eq!(
+            fs::read(job.mods_root.join("gl5mod/gl5mod.tp2")).unwrap(),
+            b"old-mod"
+        );
     }
 }
