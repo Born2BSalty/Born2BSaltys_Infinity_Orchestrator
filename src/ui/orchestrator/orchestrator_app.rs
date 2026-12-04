@@ -2788,6 +2788,9 @@ mod tests {
 
     #[test]
     fn pipeline_nothing_to_download_refusal_kicks_the_pipeline_extract() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = EngineFinishRoot::new();
         let archive_dir = root.path.join("archives");
         std::fs::create_dir_all(&archive_dir).unwrap();
@@ -2811,6 +2814,14 @@ mod tests {
         .unwrap();
 
         let mut app = OrchestratorApp::new_isolated_for_test("dl-engine-pipeline-all-cached");
+        let sources_path = crate::app::mod_downloads::mod_downloads_user_path();
+        assert!(sources_path.starts_with(app.isolated_test_config_root.as_ref().unwrap()));
+        std::fs::create_dir_all(sources_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            sources_path,
+            "format = 2\n[[mods]]\nname = \"Cached\"\ntp2 = \"cached/setup-cached.tp2\"\n[[mods.sources]]\nid = \"github\"\ntype = \"url\"\nurl = \"http://127.0.0.1:9/cached.zip\"\n",
+        )
+        .unwrap();
         app.wizard_state.step1.download_archive = true;
         app.wizard_state.step1.mods_archive_folder = archive_dir.to_string_lossy().into_owned();
         app.wizard_state.step1.mods_folder = root.path.join("mods").to_string_lossy().into_owned();
@@ -2842,10 +2853,15 @@ mod tests {
                 .pipeline_flags
                 .download_phase_started()
         );
-        let extract_rx = app
-            .step2_update_extract_rx
-            .take()
-            .expect("the pipeline extractor started at once");
+        let extract_rx = app.step2_update_extract_rx.take().unwrap_or_else(|| {
+            panic!(
+                "the pipeline extractor started at once: {}: {:?}",
+                app.wizard_state.step2.scan_status,
+                app.wizard_state
+                    .step2
+                    .update_selected_extract_failed_sources
+            )
+        });
         assert_eq!(
             app.wizard_state.step2.update_selected_extract_progress,
             Some((0, 1)),

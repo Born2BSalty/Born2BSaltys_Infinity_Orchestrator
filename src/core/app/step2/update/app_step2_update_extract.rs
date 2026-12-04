@@ -466,9 +466,28 @@ mod tests {
         }
     }
 
-    fn seed_assets(state: &mut WizardState, count: usize, on_disk: usize) {
+    fn seed_assets(
+        root: &ExtractEngineRoot,
+        state: &mut WizardState,
+        count: usize,
+        on_disk: usize,
+    ) {
         let archive_dir = PathBuf::from(&state.step1.mods_archive_folder);
         let assets = (0..count).map(asset).collect::<Vec<_>>();
+        let sources = assets
+            .iter()
+            .map(|asset| {
+                format!(
+                    "[[mods]]\nname = \"{}\"\ntp2 = \"{}\"\n[[mods.sources]]\nid = \"{}\"\ntype = \"url\"\nurl = \"{}\"\n",
+                    asset.label, asset.tp_file, asset.source_id, asset.asset_url
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sources_path = crate::app::mod_downloads::mod_downloads_user_path();
+        assert!(sources_path.starts_with(&root.0));
+        fs::create_dir_all(sources_path.parent().unwrap()).unwrap();
+        fs::write(sources_path, format!("format = 2\n{sources}")).unwrap();
         for asset in assets.iter().take(on_disk) {
             fs::write(
                 archive_dir.join(archive_file_name(asset)),
@@ -792,10 +811,15 @@ mod tests {
         let _lock = ambient_lock();
         let root = ExtractEngineRoot::new();
         let mut state = root.state();
-        seed_assets(&mut state, 3, 2);
+        seed_assets(&root, &mut state, 3, 2);
         let mut rx = None;
 
-        assert!(start_step2_update_extract(&mut state, &mut rx, None));
+        assert!(
+            start_step2_update_extract(&mut state, &mut rx, None),
+            "{}: {:?}",
+            state.step2.scan_status,
+            state.step2.update_selected_extract_failed_sources
+        );
         assert_eq!(state.step2.update_selected_extract_progress, Some((0, 2)));
         assert!(state.step2.update_selected_extract_running);
         assert_eq!(state.step2.scan_status, "Extracting updates: 0/2");
@@ -810,17 +834,18 @@ mod tests {
         let _lock = ambient_lock();
         let root = ExtractEngineRoot::new();
         let mut state = root.state();
-        seed_assets(&mut state, 2, 2);
+        seed_assets(&root, &mut state, 2, 2);
         state.step2.update_selected_download_origin = DownloadOrigin::InstallPipeline;
         state.step2.update_selected_download_scope = Some("mod0".to_string());
         let refs_path = root.0.join("mod_installed_refs.toml");
         let mut rx = None;
 
-        assert!(start_step2_update_extract(
-            &mut state,
-            &mut rx,
-            Some(&refs_path)
-        ));
+        assert!(
+            start_step2_update_extract(&mut state, &mut rx, Some(&refs_path)),
+            "{}: {:?}",
+            state.step2.scan_status,
+            state.step2.update_selected_extract_failed_sources
+        );
 
         assert_eq!(
             state.step2.update_selected_extract_progress,
@@ -864,7 +889,7 @@ mod tests {
         let _lock = ambient_lock();
         let root = ExtractEngineRoot::new();
         let mut state = root.state();
-        seed_assets(&mut state, 3, 2);
+        seed_assets(&root, &mut state, 3, 2);
         state
             .step2
             .update_selected_extract_jobs
@@ -873,7 +898,12 @@ mod tests {
             .done = 4;
         let mut rx = None;
 
-        assert!(start_step2_update_extract(&mut state, &mut rx, None));
+        assert!(
+            start_step2_update_extract(&mut state, &mut rx, None),
+            "{}: {:?}",
+            state.step2.scan_status,
+            state.step2.update_selected_extract_failed_sources
+        );
 
         assert_eq!(
             tally(&state),
@@ -900,7 +930,12 @@ mod tests {
             .push(second_archive);
         let mut rx = None;
 
-        assert!(start_step2_update_extract(&mut state, &mut rx, None));
+        assert!(
+            start_step2_update_extract(&mut state, &mut rx, None),
+            "{}: {:?}",
+            state.step2.scan_status,
+            state.step2.update_selected_extract_failed_sources
+        );
 
         assert_eq!(
             tally(&state),

@@ -1786,7 +1786,12 @@ fn catalog_painted_columns_status_dots_and_detail_link_match() {
                 palette,
                 harness.state().content_rect,
             );
-            assert_catalog_search_and_filters(&shapes, width, harness.state().content_rect);
+            assert_catalog_search_and_filters(
+                &harness,
+                &shapes,
+                width,
+                harness.state().content_rect,
+            );
             assert_catalog_count_clips(&harness, width);
             assert_catalog_footer_fits(&harness, false);
             assert!(
@@ -2294,11 +2299,23 @@ fn catalog_footer_links_clear_selection_and_open_paths() {
     }
 }
 
-fn assert_catalog_search_and_filters(shapes: &[egui::Shape], width: u16, content: egui::Rect) {
-    let placeholder = shapes
+fn assert_catalog_search_and_filters(
+    harness: &Harness<'_, CatalogScene>,
+    shapes: &[egui::Shape],
+    width: u16,
+    content: egui::Rect,
+) {
+    let (placeholder, clip) = harness
+        .output()
+        .shapes
         .iter()
-        .find_map(|shape| text_bounds(shape, "Search mods, source labels or TP2\u{2026}"))
+        .find_map(|clipped| {
+            text_bounds(&clipped.shape, "Search mods, source labels or TP2\u{2026}")
+                .map(|bounds| (bounds, clipped.clip_rect))
+        })
         .unwrap();
+    let visible_placeholder = placeholder.intersect(clip);
+    assert!(visible_placeholder.is_positive());
     let title = shapes
         .iter()
         .find_map(|shape| text_bounds(shape, "Mod catalog"))
@@ -2308,7 +2325,7 @@ fn assert_catalog_search_and_filters(shapes: &[egui::Shape], width: u16, content
         .find_map(|shape| match shape {
             egui::Shape::Rect(rect)
                 if rect.stroke.width > 0.0
-                    && rect.rect.contains(placeholder.center())
+                    && rect.rect.contains(visible_placeholder.center())
                     && rect.rect.height() >= 36.0
                     && rect.rect.height() <= 40.0 =>
             {
@@ -2316,7 +2333,19 @@ fn assert_catalog_search_and_filters(shapes: &[egui::Shape], width: u16, content
             }
             _ => None,
         })
-        .unwrap_or_else(|| panic!("{width}: missing full-height native search border"));
+        .unwrap_or_else(|| {
+            let candidates = shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(rect.rect),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            panic!(
+                "{width}: missing full-height native search border: hint={placeholder:?} clip={clip:?} visible={visible_placeholder:?} candidates={candidates:?}"
+            )
+        });
+    assert!(search.contains_rect(visible_placeholder));
     assert!(
         search.left() >= title.left() && search.right() < content.right(),
         "{width}: search border {search:?} does not align to right page edge"
@@ -2338,6 +2367,14 @@ fn assert_catalog_search_and_filters(shapes: &[egui::Shape], width: u16, content
             _ => None,
         })
         .unwrap_or_else(|| panic!("missing native search magnifier beside {placeholder:?}"));
+    assert!(search.contains_rect(egui::Rect::from_center_size(
+        magnifier.center,
+        egui::Vec2::splat(magnifier.radius * 2.0),
+    )));
+    println!(
+        "SEARCH {width}: hint={placeholder:?} clip={clip:?} visible={visible_placeholder:?} border={search:?} magnifier={:?}",
+        magnifier.center
+    );
     assert!(shapes.iter().any(|shape| {
         match shape {
             egui::Shape::LineSegment { points, stroke } => {
@@ -2352,6 +2389,10 @@ fn assert_catalog_search_and_filters(shapes: &[egui::Shape], width: u16, content
             _ => false,
         }
     }));
+    assert_catalog_filters(shapes, width, content);
+}
+
+fn assert_catalog_filters(shapes: &[egui::Shape], width: u16, content: egui::Rect) {
     for label in [
         "All (1271)",
         "GitHub (1269)",
