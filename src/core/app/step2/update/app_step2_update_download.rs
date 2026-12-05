@@ -11,6 +11,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::app_step2_update_gitlab_http::{
+    GitLabClock, GitLabHttpRequest, RATE_LIMIT_HEADERS, SystemGitLabClock,
+    gitlab_download_bearer_allowed, rate_limit_error, safe_download_url,
+};
+use super::github_release_list::RepositorySession;
 use crate::app::mod_downloads;
 use crate::app::state::{DownloadOrigin, Step2UpdateAsset, WizardState};
 pub(crate) use crate::settings::working_folders::destination_key;
@@ -123,10 +128,11 @@ struct AssetOutcome {
     result: Result<PathBuf, String>,
 }
 
-struct StreamFailure {
-    bytes: u64,
-    total: Option<u64>,
-    error: String,
+#[derive(Debug)]
+pub(crate) struct StreamFailure {
+    pub(crate) bytes: u64,
+    pub(crate) total: Option<u64>,
+    pub(crate) error: String,
 }
 
 impl StreamFailure {
@@ -203,8 +209,13 @@ pub(crate) fn start_step2_update_download_scoped(
     state.step2.update_selected_download_running = true;
     state.step2.scan_status = format!("Downloading updates: 0/{pending}");
 
+    let context = state.step2.repository_session.clone();
     thread::spawn(move || {
-        let result = run_download(&archive_dir, &assets, &skip, &tx);
+        let result = if context.is_none() {
+            run_download(&archive_dir, &assets, &skip, &tx)
+        } else {
+            run_download_with_session(&archive_dir, &assets, &skip, &tx, None, context.as_ref())
+        };
         let _ = tx.send(Step2UpdateDownloadEvent::Finished(result));
     });
     Ok(())
@@ -219,6 +230,30 @@ pub(crate) fn spawn_global_download(
     thread::spawn(move || {
         let result =
             run_download_cancellable(&archive_dir, &assets, &HashSet::new(), &tx, Some(&cancel));
+        let _ = tx.send(Step2UpdateDownloadEvent::Finished(result));
+    });
+    rx
+}
+
+pub(crate) fn spawn_global_download_with_session(
+    archive_dir: PathBuf,
+    assets: Vec<Step2UpdateAsset>,
+    cancel: Arc<AtomicBool>,
+    context: Option<RepositorySession>,
+) -> Receiver<Step2UpdateDownloadEvent> {
+    let Some(context) = context else {
+        return spawn_global_download(archive_dir, assets, cancel);
+    };
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let result = run_download_with_session(
+            &archive_dir,
+            &assets,
+            &HashSet::new(),
+            &tx,
+            Some(&cancel),
+            Some(&context),
+        );
         let _ = tx.send(Step2UpdateDownloadEvent::Finished(result));
     });
     rx
@@ -266,6 +301,10 @@ fn reset_run_state(
         DownloadOrigin::InstallPipeline => clear_pipeline_result_buckets(state),
     }
     let step2 = &mut state.step2;
+    step2.reset_download_asset_failures(match origin {
+        DownloadOrigin::Workspace => scope_tp2.as_deref(),
+        DownloadOrigin::InstallPipeline => None,
+    });
     step2.update_selected_download_origin = origin;
     step2.update_selected_download_scope = scope_tp2;
     step2.update_selected_download_bytes.clear();
@@ -420,6 +459,7 @@ fn record_asset_done(
         .get(index)
         .cloned()
     {
+        state.step2.record_download_asset_outcome(&asset, ok);
         if ok {
             let destination = archive_dir.join(archive_file_name(&asset));
             state.step2.update_selected_downloaded_sources.push(format!(
@@ -467,6 +507,17 @@ fn run_download_cancellable(
     tx: &Sender<Step2UpdateDownloadEvent>,
     cancel: Option<&AtomicBool>,
 ) -> Step2UpdateDownloadResult {
+    run_download_with_session(archive_dir, assets, skipped, tx, cancel, None)
+}
+
+pub(crate) fn run_download_with_session(
+    archive_dir: &Path,
+    assets: &[Step2UpdateAsset],
+    skipped: &HashSet<usize>,
+    tx: &Sender<Step2UpdateDownloadEvent>,
+    cancel: Option<&AtomicBool>,
+    context: Option<&RepositorySession>,
+) -> Step2UpdateDownloadResult {
     let mut result = Step2UpdateDownloadResult::default();
     if let Err(err) = fs::create_dir_all(archive_dir) {
         let error = format!("Mods Archive: {err}");
@@ -497,7 +548,16 @@ fn run_download_cancellable(
         for _ in 0..DOWNLOAD_POOL_SIZE.min(groups.len()) {
             scope.spawn(|| {
                 while let Some(group) = groups.get(next.fetch_add(1, Ordering::SeqCst)) {
-                    let group_outcomes = download_group(&agent, group, tx, cancel);
+                    let group_outcomes = if group
+                        .streams
+                        .iter()
+                        .flat_map(|(_, members)| members)
+                        .any(|&index| assets[index].resolved_repository.is_some())
+                    {
+                        download_gitlab_group(&agent, group, assets, tx, cancel, context)
+                    } else {
+                        download_group(&agent, group, tx, cancel)
+                    };
                     outcomes
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -612,6 +672,322 @@ fn download_group(
         }
     }
     outcomes
+}
+
+fn download_gitlab_group(
+    agent: &ureq::Agent,
+    group: &DownloadGroup,
+    assets: &[Step2UpdateAsset],
+    tx: &Sender<Step2UpdateDownloadEvent>,
+    cancel: Option<&AtomicBool>,
+    context: Option<&RepositorySession>,
+) -> Vec<AssetOutcome> {
+    let mut outcomes = Vec::new();
+    for (url, members) in &group.streams {
+        let result = if members
+            .iter()
+            .any(|&index| assets[index].resolved_repository.is_some())
+        {
+            let token = AtomicBool::new(false);
+            let clock = SystemGitLabClock {
+                cancel: cancel.unwrap_or(&token),
+            };
+            let transport = UreqGitLabDownloadTransport::default();
+            let api = super::app_step2_update_gitlab_http::UreqGitLabTransport::default();
+            let oauth = super::app_step1_gitlab_oauth::UreqGitLabOAuthTransport::default();
+            context.map_or_else(
+                || {
+                    Err(StreamFailure::new(
+                        0,
+                        None,
+                        "GitLab session is unavailable".to_string(),
+                    ))
+                },
+                |context| {
+                    GitLabDownloadContext {
+                        session: context,
+                        client_id: super::public_client_id(),
+                        oauth: &oauth,
+                        api: &api,
+                        clock: &clock,
+                        transport: &transport,
+                    }
+                    .stream(url, &group.destination, members, tx)
+                },
+            )
+        } else {
+            stream_to_destination(agent, url, &group.destination, members, tx, cancel)
+        };
+        for &index in members {
+            let (bytes, total, error) = match &result {
+                Ok((bytes, total)) => (*bytes, *total, None),
+                Err(failure) => (failure.bytes, failure.total, Some(failure.error.clone())),
+            };
+            let _ = tx.send(Step2UpdateDownloadEvent::AssetDone {
+                index,
+                ok: error.is_none(),
+                final_bytes: bytes,
+                total,
+                error: error.clone(),
+            });
+            outcomes.push(AssetOutcome {
+                index,
+                result: error.map_or_else(|| Ok(group.destination.clone()), Err),
+            });
+        }
+    }
+    outcomes
+}
+
+struct GitLabDownloadContext<'a, T, A, C, D> {
+    session: &'a RepositorySession,
+    client_id: Option<&'a str>,
+    oauth: &'a T,
+    api: &'a A,
+    clock: &'a C,
+    transport: &'a D,
+}
+
+impl<T, A, C, D> GitLabDownloadContext<'_, T, A, C, D>
+where
+    T: super::app_step1_gitlab_oauth::GitLabOAuthTransport,
+    A: super::app_step2_update_gitlab_http::GitLabTransport,
+    C: GitLabClock,
+    D: GitLabDownloadTransport,
+{
+    fn stream(
+        &self,
+        url: &str,
+        destination: &Path,
+        members: &[usize],
+        tx: &Sender<Step2UpdateDownloadEvent>,
+    ) -> Result<AssetBytes, StreamFailure> {
+        let mut failure = None;
+        self.session
+            .with_credentials(
+                self.client_id,
+                self.oauth,
+                self.api,
+                self.clock,
+                |bearer, clock| {
+                    stream_gitlab_to_destination(
+                        self.transport,
+                        clock,
+                        bearer,
+                        url,
+                        destination,
+                        members,
+                        tx,
+                    )
+                    .map_err(|error| {
+                        let message = error.error.clone();
+                        failure = Some(error);
+                        message
+                    })
+                },
+            )
+            .map_err(|error| failure.unwrap_or_else(|| StreamFailure::new(0, None, error)))
+    }
+}
+
+pub(crate) struct GitLabDownloadResponse {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Box<dyn Read + Send>,
+}
+
+impl GitLabDownloadResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value.as_str()))
+    }
+}
+
+pub(crate) trait GitLabDownloadTransport {
+    fn get(&self, request: &GitLabHttpRequest<'_>) -> Result<GitLabDownloadResponse, String>;
+}
+
+pub(crate) struct UreqGitLabDownloadTransport {
+    agent: ureq::Agent,
+}
+
+impl Default for UreqGitLabDownloadTransport {
+    fn default() -> Self {
+        Self {
+            agent: ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(Duration::from_secs(20))
+                .timeout_read(Duration::from_mins(2))
+                .timeout(Duration::from_mins(10))
+                .build(),
+        }
+    }
+}
+
+impl UreqGitLabDownloadTransport {
+    pub(crate) fn request(&self, request: &GitLabHttpRequest<'_>) -> Result<ureq::Request, String> {
+        let mut outgoing = self
+            .agent
+            .get(request.url)
+            .set("User-Agent", "BIO-update-download");
+        if let Some(bearer) = request.bearer {
+            if !gitlab_download_bearer_allowed(request.url)
+                || bearer.is_empty()
+                || bearer
+                    .bytes()
+                    .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+            {
+                return Err(
+                    "GitLab download credentials require an approved API endpoint".to_string(),
+                );
+            }
+            outgoing = outgoing.set("Authorization", &format!("Bearer {bearer}"));
+        }
+        Ok(outgoing)
+    }
+}
+
+impl GitLabDownloadTransport for UreqGitLabDownloadTransport {
+    fn get(&self, request: &GitLabHttpRequest<'_>) -> Result<GitLabDownloadResponse, String> {
+        let response = match self.request(request)?.call() {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            Err(ureq::Error::Transport(_)) => {
+                return Err("GitLab download transport failed".to_string());
+            }
+        };
+        let headers = ["Location", "Content-Length"]
+            .into_iter()
+            .chain(RATE_LIMIT_HEADERS)
+            .filter_map(|name| {
+                response
+                    .header(name)
+                    .map(|value| (name.to_string(), value.to_string()))
+            })
+            .collect();
+        Ok(GitLabDownloadResponse {
+            status: response.status(),
+            headers,
+            body: response.into_reader(),
+        })
+    }
+}
+
+pub(crate) const GITLAB_DOWNLOAD_MAX_REDIRECTS: usize = 5;
+
+fn gitlab_stream_response<T: GitLabDownloadTransport, C: GitLabClock>(
+    transport: &T,
+    clock: &C,
+    bearer: Option<&str>,
+    initial: &str,
+) -> Result<GitLabDownloadResponse, String> {
+    let mut url = initial.to_string();
+    let mut visited = HashSet::new();
+    let mut credentials_allowed = gitlab_download_bearer_allowed(initial);
+    for hop in 0..=GITLAB_DOWNLOAD_MAX_REDIRECTS {
+        if !safe_download_url(&url) || !visited.insert(url.clone()) {
+            return Err("Unsafe or cyclic GitLab download redirect refused".to_string());
+        }
+        credentials_allowed &= gitlab_download_bearer_allowed(&url);
+        require_current_download(clock)?;
+        let response = transport
+            .get(&GitLabHttpRequest {
+                url: &url,
+                bearer: if credentials_allowed { bearer } else { None },
+            })
+            .map_err(|_| "GitLab download transport failed".to_string())?;
+        require_current_download(clock)?;
+        match response.status {
+            200..=299 => return Ok(response),
+            301 | 302 | 303 | 307 | 308 => {
+                if hop == GITLAB_DOWNLOAD_MAX_REDIRECTS { return Err("GitLab download redirect limit reached".to_string()); }
+                let location = response.header("Location").filter(|value| !value.is_empty())
+                    .ok_or_else(|| "GitLab download redirect has no destination".to_string())?;
+                if location.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\') {
+                    return Err("Unsafe GitLab download redirect refused".to_string());
+                }
+                let base = ureq::get(&url).request_url().map_err(|_| "Invalid GitLab download URL".to_string())?;
+                url = base.as_url().join(location).map_err(|_| "Invalid GitLab download redirect".to_string())?.to_string();
+            }
+            401 | 403 if !credentials_allowed => return Err("This external or registry download requires authentication unsupported by GitLab OAuth; choose a public link or download it manually".to_string()),
+            401 => return Err("GitLab download authentication was rejected; reconnect".to_string()),
+            403 => return Err("GitLab download access denied; check account permissions".to_string()),
+            404 => return Err("GitLab download not found or inaccessible to this account".to_string()),
+            429 => return Err(rate_limit_error(|name| response.header(name), clock.now_unix())),
+            _ => return Err(format!("GitLab download returned status {}", response.status)),
+        }
+    }
+    Err("GitLab download redirect limit reached".to_string())
+}
+
+fn require_current_download(clock: &impl GitLabClock) -> Result<(), String> {
+    if clock.cancelled() {
+        Err("GitLab download canceled or account changed".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn stream_gitlab_to_destination<T: GitLabDownloadTransport, C: GitLabClock>(
+    transport: &T,
+    clock: &C,
+    bearer: Option<&str>,
+    url: &str,
+    destination: &Path,
+    members: &[usize],
+    tx: &Sender<Step2UpdateDownloadEvent>,
+) -> Result<AssetBytes, StreamFailure> {
+    let part = part_path(destination);
+    let mut metrics = (0, None);
+    let outcome = (|| {
+        let response = gitlab_stream_response(transport, clock, bearer, url)?;
+        let total = response
+            .header("Content-Length")
+            .and_then(|value| value.parse::<u64>().ok());
+        metrics.1 = total;
+        let mut reader = response.body;
+        require_current_download(clock)?;
+        let mut file = fs::File::create(&part)
+            .map_err(|_| "GitLab download part file could not be created".to_string())?;
+        send_progress(tx, members, 0, total);
+        let mut buffer = vec![0_u8; READ_CHUNK];
+        let (mut done, mut sent_done, mut sent_at) = (0_u64, 0_u64, Instant::now());
+        loop {
+            require_current_download(clock)?;
+            let read = match reader.read(&mut buffer) {
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err("GitLab download body could not be read".to_string()),
+            };
+            require_current_download(clock)?;
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buffer[..read])
+                .map_err(|_| "GitLab download part file could not be written".to_string())?;
+            done = done.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+            metrics.0 = done;
+            if done - sent_done >= BYTES_EVENT_STEP || sent_at.elapsed() >= BYTES_EVENT_INTERVAL {
+                send_progress(tx, members, done, total);
+                (sent_done, sent_at) = (done, Instant::now());
+            }
+        }
+        if total.is_some_and(|total| total != done) {
+            return Err("GitLab download body was incomplete".to_string());
+        }
+        file.flush()
+            .map_err(|_| "GitLab download part file could not be flushed".to_string())?;
+        drop(file);
+        require_current_download(clock)?;
+        fs::rename(&part, destination)
+            .map_err(|_| "GitLab download archive could not be published".to_string())?;
+        send_progress(tx, members, done, total);
+        Ok((done, total))
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    outcome.map_err(|error| StreamFailure::new(metrics.0, metrics.1, error))
 }
 
 fn stream_to_destination(
@@ -942,6 +1318,7 @@ mod tests {
 
     fn asset(tp_file: &str, label: &str, url: String) -> Step2UpdateAsset {
         Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: tp_file.to_string(),
             label: label.to_string(),
@@ -1223,6 +1600,181 @@ mod tests {
             state.step2.scan_status,
             "Download updates finished: 1 downloaded, 1 failed"
         );
+    }
+
+    #[test]
+    fn failed_asset_identity_survives_finished_idle_reorder_and_label_changes() {
+        let failed = asset(
+            "dir/setup-alpha.tp2",
+            "Shared",
+            "https://example.invalid/alpha.zip".to_string(),
+        );
+        let other = asset(
+            "beta.tp2",
+            "Shared",
+            "https://example.invalid/beta.zip".to_string(),
+        );
+        let mut state = WizardState::default();
+        state.step2.update_selected_update_assets = vec![failed.clone(), other];
+        let (_tx, mut rx) = queued(vec![
+            done(0, false, None),
+            done(1, true, None),
+            Step2UpdateDownloadEvent::Finished(Step2UpdateDownloadResult::default()),
+        ]);
+        assert_eq!(
+            poll_step2_update_download(&mut state, &mut rx),
+            DownloadPoll::Finished
+        );
+        assert_eq!(
+            poll_step2_update_download(&mut state, &mut rx),
+            DownloadPoll::Idle
+        );
+        state.step2.update_selected_update_assets.swap(0, 1);
+        let retained = &mut state.step2.update_selected_update_assets[1];
+        retained.label = "Renamed: label".to_string();
+        retained.tp_file = "ALPHA.TP2".to_string();
+        retained.source_id = " GITHUB ".to_string();
+        assert!(
+            state
+                .step2
+                .download_asset_failed(&state.step2.update_selected_update_assets[1])
+        );
+        assert!(
+            !state
+                .step2
+                .download_asset_failed(&state.step2.update_selected_update_assets[0])
+        );
+        assert_eq!(
+            state.step2.update_selected_download_failed_sources,
+            ["Shared: unknown error"]
+        );
+        let (_tx, mut rx) = queued(vec![done(1, true, None)]);
+        assert_eq!(
+            poll_step2_update_download(&mut state, &mut rx),
+            DownloadPoll::Idle
+        );
+        assert!(!state.step2.download_asset_failed(&failed));
+    }
+
+    #[test]
+    fn failed_asset_identity_does_not_follow_replaced_transfer_context() {
+        let mut failed = asset(
+            "alpha.tp2",
+            "Shared",
+            "https://example.invalid/alpha.zip".to_string(),
+        );
+        failed.installed_source_ref = Some("Main/Case".to_string());
+        failed.resolved_repository = Some("https://gitlab.com/Group/Mod".to_string());
+        let mut state = WizardState::default();
+        state
+            .step2
+            .update_selected_update_assets
+            .push(failed.clone());
+        let (_tx, mut rx) = queued(vec![done(0, false, Some("failed")), done(99, false, None)]);
+        poll_step2_update_download(&mut state, &mut rx);
+        let replacements = [
+            Step2UpdateAsset {
+                game_tab: "BG2EE".to_string(),
+                ..failed.clone()
+            },
+            Step2UpdateAsset {
+                tp_file: "beta.tp2".to_string(),
+                ..failed.clone()
+            },
+            Step2UpdateAsset {
+                source_id: "different-source".to_string(),
+                ..failed.clone()
+            },
+            Step2UpdateAsset {
+                tag: "V1".to_string(),
+                ..failed.clone()
+            },
+            Step2UpdateAsset {
+                asset_name: "other.zip".to_string(),
+                ..failed.clone()
+            },
+            Step2UpdateAsset {
+                asset_url: "https://example.invalid/other.zip".to_string(),
+                ..failed.clone()
+            },
+            Step2UpdateAsset {
+                installed_source_ref: Some("main/Case".to_string()),
+                ..failed.clone()
+            },
+            Step2UpdateAsset {
+                installed_source_ref: None,
+                ..failed.clone()
+            },
+            Step2UpdateAsset {
+                resolved_repository: Some("https://gitlab.com/group/Mod".to_string()),
+                ..failed.clone()
+            },
+            Step2UpdateAsset {
+                resolved_repository: None,
+                ..failed.clone()
+            },
+        ];
+        for replacement in replacements {
+            state.step2.update_selected_update_assets[0] = replacement;
+            assert!(
+                !state
+                    .step2
+                    .download_asset_failed(&state.step2.update_selected_update_assets[0])
+            );
+            assert!(state.step2.download_asset_failed(&failed));
+        }
+    }
+
+    #[test]
+    fn scoped_retry_clears_only_target_failed_asset_identities() {
+        let alpha = asset("dir/setup-alpha.tp2", "Shared", String::new());
+        let beta = asset("beta.tp2", "Shared", String::new());
+        let mut state = WizardState::default();
+        state.step2.update_selected_update_assets = vec![alpha.clone(), beta.clone()];
+        let (_tx, mut rx) = queued(vec![done(0, false, None), done(1, false, None)]);
+        poll_step2_update_download(&mut state, &mut rx);
+        let mut retried = alpha.clone();
+        retried.source_id = "new-source".to_string();
+        retried.installed_source_ref = Some("new-ref".to_string());
+        let assets = vec![beta.clone(), retried.clone()];
+        state.step2.update_selected_update_assets = assets.clone();
+        reset_run_state(
+            &mut state,
+            &assets,
+            Some("alpha".to_string()),
+            DownloadOrigin::Workspace,
+            1,
+        );
+        assert!(!state.step2.download_asset_failed(&alpha));
+        assert!(!state.step2.download_asset_failed(&retried));
+        assert!(state.step2.download_asset_failed(&beta));
+        let (_tx, mut rx) = queued(vec![
+            done(1, true, None),
+            Step2UpdateDownloadEvent::Finished(Step2UpdateDownloadResult::default()),
+        ]);
+        assert_eq!(
+            poll_step2_update_download(&mut state, &mut rx),
+            DownloadPoll::Finished
+        );
+        assert!(!state.step2.download_asset_failed(&retried));
+        assert!(state.step2.download_asset_failed(&beta));
+    }
+
+    #[test]
+    fn full_and_pipeline_resets_clear_all_failed_asset_identities() {
+        for origin in [DownloadOrigin::Workspace, DownloadOrigin::InstallPipeline] {
+            let alpha = asset("alpha.tp2", "Shared", String::new());
+            let beta = asset("beta.tp2", "Shared", String::new());
+            let assets = vec![alpha.clone(), beta.clone()];
+            let mut state = WizardState::default();
+            state.step2.update_selected_update_assets = assets.clone();
+            let (_tx, mut rx) = queued(vec![done(0, false, None), done(1, false, None)]);
+            poll_step2_update_download(&mut state, &mut rx);
+            let scope = (origin == DownloadOrigin::InstallPipeline).then(|| "alpha".to_string());
+            reset_run_state(&mut state, &assets, scope, origin, 2);
+            assert!(!state.step2.download_asset_failed(&alpha));
+            assert!(!state.step2.download_asset_failed(&beta));
+        }
     }
 
     #[test]
@@ -2026,5 +2578,964 @@ mod tests {
             assert!(!root.archive_dir().exists());
             assert_eq!(fs::read_dir(&root.path).unwrap().count(), 0);
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod gitlab_gl5_tests {
+    use super::*;
+    use crate::app::app_step1_gitlab_oauth::gitlab_auth_tests::{
+        ACCESS, CLIENT, Clock, REFRESH, Script, record, token,
+    };
+    use crate::app::{GitLabAuthTestStore as Store, gitlab_auth_test_session as session};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    pub(in crate::app) struct Root(pub(in crate::app) PathBuf);
+
+    impl Root {
+        pub(in crate::app) fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let guard = Self(std::env::temp_dir().join(format!(
+                "bio_gitlab_gl5_{}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            )));
+            fs::create_dir_all(&guard.0).unwrap();
+            guard
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct Transport {
+        replies: RefCell<VecDeque<Result<GitLabDownloadResponse, String>>>,
+        calls: RefCell<Vec<(String, Option<String>)>>,
+    }
+
+    impl Transport {
+        fn reply(&self, status: u16, headers: &[(&str, &str)], bytes: &[u8]) {
+            self.replies
+                .borrow_mut()
+                .push_back(Ok(GitLabDownloadResponse {
+                    status,
+                    headers: headers
+                        .iter()
+                        .map(|(key, value)| (key.to_string(), value.to_string()))
+                        .collect(),
+                    body: Box::new(io::Cursor::new(bytes.to_vec())),
+                }));
+        }
+
+        fn finish(&self) {
+            assert!(self.replies.borrow().is_empty());
+        }
+    }
+
+    impl GitLabDownloadTransport for Transport {
+        fn get(&self, request: &GitLabHttpRequest<'_>) -> Result<GitLabDownloadResponse, String> {
+            let outgoing = UreqGitLabDownloadTransport::default()
+                .request(request)
+                .unwrap();
+            assert_eq!(outgoing.header("Cookie"), None);
+            let authorization = outgoing.header("Authorization").map(str::to_string);
+            assert_eq!(
+                authorization,
+                request.bearer.map(|value| format!("Bearer {value}"))
+            );
+            self.calls
+                .borrow_mut()
+                .push((request.url.to_string(), authorization));
+            self.replies
+                .borrow_mut()
+                .pop_front()
+                .expect("Unexpected transfer")
+        }
+    }
+
+    fn archive() -> String {
+        format!(
+            "https://gitlab.com/api/v4/projects/Group%2FMod/repository/archive.zip?sha={}",
+            "a".repeat(40)
+        )
+    }
+
+    fn release() -> &'static str {
+        "https://gitlab.com/api/v4/projects/Group%2FMod/releases/v1/downloads/mod.zip"
+    }
+
+    fn stream(
+        transport: &impl GitLabDownloadTransport,
+        clock: &impl GitLabClock,
+        url: &str,
+        destination: &Path,
+    ) -> Result<AssetBytes, StreamFailure> {
+        let (tx, _) = mpsc::channel();
+        stream_gitlab_to_destination(transport, clock, Some(ACCESS), url, destination, &[0], &tx)
+    }
+
+    #[test]
+    fn gitlab_actual_redirects_rebuild_headers_and_permanently_drop_bearer() {
+        for target in [
+            "https://files.example.invalid/mod.zip",
+            "https://gitlab.com/api/v4/user",
+            "https://gitlab.com/api/v4/projects/1/packages/generic/mod/v1/mod.zip",
+            "https://gitlab.com/Group/Mod/-/releases/v1/downloads/mod.zip",
+        ] {
+            let root = Root::new();
+            let transport = Transport::default();
+            transport.reply(302, &[("Location", target)], b"");
+            transport.reply(302, &[("Location", release())], b"");
+            transport.reply(200, &[], b"archive");
+            let destination = root.0.join("result.zip");
+            assert_eq!(
+                stream(&transport, &Clock::default(), &archive(), &destination).unwrap(),
+                (7, None)
+            );
+            assert_eq!(fs::read(destination).unwrap(), b"archive");
+            let calls = transport.calls.borrow();
+            assert_eq!(calls.len(), 3);
+            assert_eq!(
+                calls[0].1.as_deref(),
+                Some(format!("Bearer {ACCESS}").as_str())
+            );
+            assert_eq!(calls[1].1, None);
+            assert_eq!(calls[2].1, None);
+            transport.finish();
+        }
+        let transport = Transport::default();
+        transport.reply(302, &[("Location", "other.zip")], b"");
+        transport.reply(200, &[], b"zip");
+        let root = Root::new();
+        stream(
+            &transport,
+            &Clock::default(),
+            release(),
+            &root.0.join("relative.zip"),
+        )
+        .unwrap();
+        let calls = transport.calls.borrow();
+        assert!(calls[1].0.ends_with("/downloads/other.zip"));
+        assert!(calls.iter().all(|(_, header)| header.is_some()));
+        transport.finish();
+    }
+
+    #[test]
+    fn gitlab_actual_redirect_refusals_do_not_issue_unsafe_hops() {
+        for target in [
+            "http://files.example.invalid/mod.zip",
+            "https://user:pass@gitlab.com/mod.zip",
+            "https://files.example.invalid/mod.zip?access_token=hidden",
+            "ftp://files.example.invalid/mod.zip",
+            "https://[",
+            "https://gitlab.com\\evil/mod.zip",
+            "\nhttps://gitlab.com/mod.zip",
+            "",
+        ] {
+            let root = Root::new();
+            let transport = Transport::default();
+            transport.reply(302, &[("Location", target)], b"");
+            let failure = stream(
+                &transport,
+                &Clock::default(),
+                &archive(),
+                &root.0.join("bad.zip"),
+            )
+            .unwrap_err();
+            assert!(!failure.error.contains("hidden"));
+            assert_eq!(transport.calls.borrow().len(), 1, "{target:?}");
+            assert!(!root.0.join("bad.zip").exists());
+            assert!(!part_path(&root.0.join("bad.zip")).exists());
+            transport.finish();
+        }
+        for cycle in [false, true] {
+            let transport = Transport::default();
+            let redirects = if cycle {
+                1
+            } else {
+                GITLAB_DOWNLOAD_MAX_REDIRECTS + 1
+            };
+            for hop in 0..redirects {
+                let target = if cycle {
+                    archive()
+                } else {
+                    format!("https://files.example.invalid/{hop}.zip")
+                };
+                transport.reply(302, &[("Location", &target)], b"");
+            }
+            let root = Root::new();
+            let failure = stream(
+                &transport,
+                &Clock::default(),
+                &archive(),
+                &root.0.join("bad.zip"),
+            )
+            .unwrap_err();
+            assert!(
+                failure
+                    .error
+                    .contains(if cycle { "cyclic" } else { "limit" })
+            );
+            assert_eq!(transport.calls.borrow().len(), redirects);
+            transport.finish();
+        }
+        assert_eq!(GITLAB_DOWNLOAD_MAX_REDIRECTS, 5);
+    }
+
+    #[test]
+    fn gitlab_actual_status_transport_and_external_auth_errors_are_sanitized() {
+        for (status, expected) in [
+            (401, "reconnect"),
+            (403, "permissions"),
+            (404, "not found"),
+            (500, "status 500"),
+        ] {
+            let root = Root::new();
+            let transport = Transport::default();
+            transport.reply(status, &[], ACCESS.as_bytes());
+            let failure = stream(
+                &transport,
+                &Clock::default(),
+                &archive(),
+                &root.0.join("bad.zip"),
+            )
+            .unwrap_err();
+            assert!(failure.error.contains(expected));
+            assert!(!failure.error.contains(ACCESS));
+            assert!(!failure.error.contains("https://"));
+            assert_eq!(transport.calls.borrow().len(), 1);
+            transport.finish();
+        }
+        for status in [401, 403] {
+            let transport = Transport::default();
+            transport.reply(
+                302,
+                &[("Location", "https://files.example.invalid/mod.zip")],
+                b"",
+            );
+            transport.reply(status, &[], ACCESS.as_bytes());
+            let root = Root::new();
+            let failure = stream(
+                &transport,
+                &Clock::default(),
+                &archive(),
+                &root.0.join("bad.zip"),
+            )
+            .unwrap_err();
+            assert!(failure.error.contains("authentication unsupported"));
+            assert_eq!(transport.calls.borrow().len(), 2);
+            transport.finish();
+        }
+        let transport = Transport::default();
+        transport
+            .replies
+            .borrow_mut()
+            .push_back(Err(format!("https://private.invalid/?token={ACCESS}")));
+        let root = Root::new();
+        let failure = stream(
+            &transport,
+            &Clock::default(),
+            &archive(),
+            &root.0.join("bad.zip"),
+        )
+        .unwrap_err();
+        assert_eq!(failure.error, "GitLab download transport failed");
+        transport.finish();
+    }
+
+    #[test]
+    fn gitlab_archive_reports_rate_limit_without_waiting_or_retrying() {
+        for (headers, timing_available) in [
+            (&[("RateLimit-Reset", "1061")][..], true),
+            (&[("Retry-After", "malformed")][..], false),
+            (&[][..], false),
+        ] {
+            let transport = Transport::default();
+            transport.reply(429, headers, b"");
+            let clock = Clock::default();
+            let root = Root::new();
+            let destination = root.0.join("archive.zip");
+            let failure = stream(&transport, &clock, &archive(), &destination).unwrap_err();
+            assert!(failure.error.contains("rate limit exceeded (HTTP 429)"));
+            assert_eq!(failure.error.contains("Resets at"), timing_available);
+            assert_eq!(
+                failure.error.ends_with("Try again later."),
+                !timing_available
+            );
+            assert!(!destination.exists());
+            assert!(!part_path(&destination).exists());
+            assert!(clock.waits.lock().unwrap().is_empty());
+            assert_eq!(transport.calls.borrow().len(), 1);
+            transport.finish();
+        }
+    }
+
+    struct BrokenBody {
+        data: bool,
+        cancel: Option<Arc<crate::app::GitLabSession>>,
+    }
+
+    impl Read for BrokenBody {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            if self.data {
+                self.data = false;
+                bytes[..3].copy_from_slice(b"zip");
+                if let Some(session) = &self.cancel {
+                    let ticket = session.begin(false).unwrap();
+                    session.finish_empty(&ticket).unwrap();
+                }
+                Ok(3)
+            } else {
+                Err(io::Error::other(ACCESS))
+            }
+        }
+    }
+
+    #[test]
+    fn gitlab_actual_stream_failures_preserve_archive_and_siblings_and_remove_parts() {
+        for mode in ["read", "length", "create", "rename", "canceled"] {
+            let root = Root::new();
+            let destination = root.0.join("old.zip");
+            if mode == "rename" {
+                fs::create_dir(&destination).unwrap();
+            } else {
+                fs::write(&destination, b"old").unwrap();
+            }
+            fs::write(root.0.join("sibling.zip"), b"sibling").unwrap();
+            if mode == "create" {
+                fs::create_dir(part_path(&destination)).unwrap();
+            }
+            let transport = Transport::default();
+            if mode == "read" {
+                transport
+                    .replies
+                    .borrow_mut()
+                    .push_back(Ok(GitLabDownloadResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: Box::new(BrokenBody {
+                            data: true,
+                            cancel: None,
+                        }),
+                    }));
+            } else if mode != "canceled" {
+                transport.reply(
+                    200,
+                    &[("Content-Length", if mode == "length" { "10" } else { "3" })],
+                    b"zip",
+                );
+            }
+            let clock = Clock::default();
+            clock.cancel.store(mode == "canceled", Ordering::Release);
+            let failure = stream(&transport, &clock, &archive(), &destination).unwrap_err();
+            assert!(!failure.error.contains(ACCESS));
+            if mode != "rename" {
+                assert_eq!(fs::read(destination).unwrap(), b"old");
+            }
+            if mode == "create" {
+                assert!(part_path(&root.0.join("old.zip")).is_dir());
+            } else {
+                assert!(!part_path(&root.0.join("old.zip")).exists());
+            }
+            assert_eq!(fs::read(root.0.join("sibling.zip")).unwrap(), b"sibling");
+            if mode == "read" {
+                assert_eq!(failure.bytes, 3);
+            }
+            transport.finish();
+        }
+    }
+
+    #[test]
+    fn gitlab_actual_session_transfer_refreshes_and_never_retries_credential_failures_anonymously()
+    {
+        for mode in [
+            "public", "current", "refresh", "load", "pending", "failure", "expired", "revoked",
+            "store",
+        ] {
+            let root = Root::new();
+            let store = Arc::new(Store::default());
+            let session = session(&store);
+            let script = Script::default();
+            if mode == "load" {
+                *store.fail.lock().unwrap() = Some("load");
+            }
+            if !matches!(mode, "public" | "load") {
+                let ticket = session.begin(false).unwrap();
+                if mode == "failure" {
+                    session.fail(&ticket, "fixture denied");
+                } else if mode != "pending" {
+                    let expired = matches!(mode, "refresh" | "expired" | "revoked" | "store");
+                    session
+                        .commit(
+                            &ticket,
+                            record(
+                                if expired { 900 } else { 2000 },
+                                (expired && mode != "expired").then_some(REFRESH),
+                            ),
+                            "fixture-user".to_string(),
+                            false,
+                        )
+                        .unwrap();
+                }
+            }
+            if matches!(mode, "refresh" | "store") {
+                script.reply(200, &token("rotated-access", Some("rotated-refresh")));
+                script.user(200, &serde_json::json!({"username":"fixture-user"}));
+                if mode == "store" {
+                    *store.fail.lock().unwrap() = Some("write");
+                }
+            } else if mode == "revoked" {
+                script.reply(400, &serde_json::json!({"error":"invalid_grant"}));
+            }
+            let context = RepositorySession::new(Arc::clone(&session)).unwrap();
+            let transport = Transport::default();
+            let success = matches!(mode, "public" | "current" | "refresh");
+            if success {
+                transport.reply(200, &[], b"zip");
+            }
+            let clock = Clock::default();
+            let (tx, rx) = mpsc::channel();
+            let destination = root.0.join("mod.zip");
+            let result = GitLabDownloadContext {
+                session: &context,
+                client_id: Some(CLIENT),
+                oauth: &script,
+                api: &script,
+                clock: &clock,
+                transport: &transport,
+            }
+            .stream(&archive(), &destination, &[0, 1], &tx);
+            assert_eq!(result.is_ok(), success, "{mode}: {result:?}");
+            assert_eq!(
+                transport.calls.borrow().len(),
+                usize::from(success),
+                "{mode}"
+            );
+            if success {
+                let expected = match mode {
+                    "public" => None,
+                    "refresh" => Some("Bearer rotated-access".to_string()),
+                    _ => Some(format!("Bearer {ACCESS}")),
+                };
+                assert_eq!(transport.calls.borrow()[0].1, expected);
+                let events: Vec<_> = rx.try_iter().collect();
+                for member in [0, 1] {
+                    assert!(events.iter().any(|event| matches!(event, Step2UpdateDownloadEvent::AssetProgress { index, bytes: 3, total: None } if *index == member)));
+                }
+            } else {
+                assert!(!destination.exists());
+                let message = result.unwrap_err().error;
+                assert!(!message.contains(ACCESS));
+                assert!(!message.contains(REFRESH));
+            }
+            script.finish();
+            transport.finish();
+        }
+    }
+
+    #[test]
+    fn gitlab_actual_session_change_during_body_cannot_publish_or_report_success() {
+        let root = Root::new();
+        let store = Arc::new(Store::default());
+        let session = session(&store);
+        let ticket = session.begin(false).unwrap();
+        session
+            .commit(
+                &ticket,
+                record(2000, None),
+                "fixture-user".to_string(),
+                false,
+            )
+            .unwrap();
+        let context = RepositorySession::new(Arc::clone(&session)).unwrap();
+        let transport = Transport::default();
+        transport
+            .replies
+            .borrow_mut()
+            .push_back(Ok(GitLabDownloadResponse {
+                status: 200,
+                headers: vec![],
+                body: Box::new(BrokenBody {
+                    data: true,
+                    cancel: Some(session),
+                }),
+            }));
+        let destination = root.0.join("old.zip");
+        fs::write(&destination, b"old").unwrap();
+        let script = Script::default();
+        let clock = Clock::default();
+        let (tx, rx) = mpsc::channel();
+        let failure = GitLabDownloadContext {
+            session: &context,
+            client_id: Some(CLIENT),
+            oauth: &script,
+            api: &script,
+            clock: &clock,
+            transport: &transport,
+        }
+        .stream(&archive(), &destination, &[0], &tx)
+        .unwrap_err();
+        assert!(failure.error.contains("changed"));
+        assert_eq!(fs::read(&destination).unwrap(), b"old");
+        assert!(!part_path(&destination).exists());
+        assert!(
+            !rx.try_iter()
+                .any(|event| matches!(event, Step2UpdateDownloadEvent::AssetDone { ok: true, .. }))
+        );
+        transport.finish();
+        script.finish();
+    }
+
+    #[test]
+    fn gitlab_owned_fixture_removes_partial_output_on_success_error_and_unwind() {
+        for mode in ["success", "error", "unwind"] {
+            let path = RefCell::new(None);
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
+                    let root = Root::new();
+                    *path.borrow_mut() = Some(root.0.clone());
+                    fs::write(root.0.join("partial"), b"owned")?;
+                    assert!(mode != "unwind", "controlled fixture unwind");
+                    if mode == "error" {
+                        return Err(io::Error::other("controlled setup error"));
+                    }
+                    Ok(())
+                }));
+            assert_eq!(result.is_err(), mode == "unwind");
+            if let Ok(value) = result {
+                assert_eq!(value.is_err(), mode == "error");
+            }
+            assert!(!path.into_inner().unwrap().exists());
+        }
+    }
+
+    struct LocalHop {
+        listener: Option<std::net::TcpListener>,
+        worker: Option<std::thread::JoinHandle<io::Result<()>>>,
+        stop: Arc<AtomicBool>,
+        joined: Arc<AtomicBool>,
+        capture: mpsc::Receiver<String>,
+        ready: mpsc::Receiver<()>,
+    }
+
+    impl LocalHop {
+        fn new() -> Self {
+            Self::with_response(b"HTTP/1.1 302 Found\r\nLocation: /must-not-follow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        }
+
+        fn with_response(response: &'static [u8]) -> Self {
+            let (tx, capture) = mpsc::channel();
+            let (ready_tx, ready) = mpsc::channel();
+            let mut guard = Self {
+                listener: Some(std::net::TcpListener::bind("127.0.0.1:0").unwrap()),
+                worker: None,
+                stop: Arc::new(AtomicBool::new(false)),
+                joined: Arc::new(AtomicBool::new(false)),
+                capture,
+                ready,
+            };
+            let listener = guard.listener.as_ref().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let worker_listener = listener.try_clone().unwrap();
+            worker_listener.set_nonblocking(true).unwrap();
+            let stop = Arc::clone(&guard.stop);
+            guard.worker = Some(std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                ready_tx.send(()).map_err(io::Error::other)?;
+                while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                    match worker_listener.accept() {
+                        Ok((mut stream, _)) => {
+                            if stop.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+                            stream.set_write_timeout(Some(Duration::from_millis(100)))?;
+                            let mut bytes = [0; 4096];
+                            let count = stream.read(&mut bytes)?;
+                            if count == 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "local-hop request was empty",
+                                ));
+                            }
+                            tx.send(String::from_utf8_lossy(&bytes[..count]).into_owned())
+                                .map_err(io::Error::other)?;
+                            stream.write_all(response)?;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::park_timeout(Duration::from_millis(5));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(())
+            }));
+            guard
+        }
+
+        fn stage(message: &str) {
+            let _ = writeln!(io::stderr(), "GL5 local-hop {message}");
+        }
+
+        fn shutdown(&mut self) -> io::Result<()> {
+            Self::stage("shutdown beginning");
+            self.stop.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let Some(worker) = self.worker.take() else {
+                self.listener.take();
+                Self::stage("shutdown already completed");
+                return Ok(());
+            };
+            worker.thread().unpark();
+            if !worker.is_finished()
+                && let Some(address) = self
+                    .listener
+                    .as_ref()
+                    .and_then(|listener| listener.local_addr().ok())
+            {
+                let _ = std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100));
+            }
+            self.listener.take();
+            Self::stage("waiting for worker completion");
+            while !worker.is_finished() {
+                if Instant::now() >= deadline {
+                    Self::stage("worker completion timed out; detaching");
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "local-hop worker did not finish within one second; detached",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Self::stage("worker join beginning after completion");
+            let result = worker
+                .join()
+                .map_err(|_| io::Error::other("local-hop worker panicked"))?;
+            if result.is_ok() {
+                self.joined.store(true, Ordering::Release);
+            }
+            Self::stage("worker join returned");
+            result
+        }
+    }
+
+    impl Drop for LocalHop {
+        fn drop(&mut self) {
+            Self::stage(if std::thread::panicking() {
+                "Drop beginning during unwind"
+            } else {
+                "Drop beginning"
+            });
+            if let Err(error) = self.shutdown() {
+                let _ = writeln!(
+                    io::stderr(),
+                    "GL5 local-hop fallback teardown failed: {error}"
+                );
+            }
+            Self::stage("Drop returned");
+        }
+    }
+
+    #[test]
+    fn gitlab_actual_ureq_adapter_is_one_hop_and_local_worker_cleans_on_unwind() {
+        let mut fixture = LocalHop::new();
+        fixture.ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        eprintln!("GL5 default-request fixture ready");
+        let address = fixture.listener.as_ref().unwrap().local_addr().unwrap();
+        let url = format!("http://{address}/one");
+        let transport = UreqGitLabDownloadTransport::default();
+        eprintln!("GL5 production default Agent constructed");
+        let request = transport
+            .request(&GitLabHttpRequest {
+                url: &url,
+                bearer: None,
+            })
+            .unwrap();
+        eprintln!("GL5 production request built; bounded call beginning");
+        let response = request.timeout(Duration::from_secs(2)).call().unwrap();
+        eprintln!("GL5 bounded default request returned");
+        LocalHop::stage("status and header assertions beginning");
+        assert_eq!(response.status(), 302);
+        assert_eq!(response.header("Location"), Some("/must-not-follow"));
+        LocalHop::stage("status and header assertions passed; capture receive beginning");
+        let captured = fixture
+            .capture
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        LocalHop::stage("capture receive returned; capture assertions beginning");
+        assert!(captured.starts_with("GET /one HTTP/1.1"));
+        assert!(!captured.to_ascii_lowercase().contains("authorization:"));
+        assert!(!captured.to_ascii_lowercase().contains("cookie:"));
+        assert!(fixture.capture.try_recv().is_err());
+        LocalHop::stage("capture assertions passed; response drop beginning");
+        drop(response);
+        LocalHop::stage("response drop returned; checked fixture shutdown beginning");
+        fixture.shutdown().unwrap();
+        assert!(fixture.joined.load(Ordering::Acquire));
+        LocalHop::stage("checked fixture shutdown returned; fixture drop beginning");
+        drop(fixture);
+        LocalHop::stage("fixture drop returned; controlled unwind beginning");
+        let stop = RefCell::new(None);
+        let joined = RefCell::new(None);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let fixture = LocalHop::new();
+            *stop.borrow_mut() = Some(Arc::clone(&fixture.stop));
+            *joined.borrow_mut() = Some(Arc::clone(&fixture.joined));
+            LocalHop::stage("controlled unwind triggering fixture Drop");
+            panic!("controlled local-worker unwind");
+        }));
+        LocalHop::stage("controlled unwind caught; cleanup assertions beginning");
+        assert!(result.is_err());
+        assert!(stop.into_inner().unwrap().load(Ordering::Acquire));
+        assert!(joined.into_inner().unwrap().load(Ordering::Acquire));
+        LocalHop::stage("controlled unwind cleanup assertions passed");
+    }
+
+    #[test]
+    fn gitlab_shared_engine_groups_duplicate_streams_and_serializes_destination_urls() {
+        for duplicate in [false, true] {
+            let fixture =
+                LocalHop::with_response(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nzip");
+            let address = fixture.listener.as_ref().unwrap().local_addr().unwrap();
+            let root = Root::new();
+            let asset = Step2UpdateAsset {
+                game_tab: "BGEE".to_string(),
+                tp_file: "gl5mod".to_string(),
+                label: "Chosen".to_string(),
+                source_id: "kept-id".to_string(),
+                tag: "v1".to_string(),
+                asset_name: "mod.zip".to_string(),
+                asset_url: format!("http://{address}/one"),
+                installed_source_ref: None,
+                resolved_repository: None,
+            };
+            let mut second = asset.clone();
+            second.game_tab = "BG2EE".to_string();
+            if !duplicate {
+                second.asset_url = format!("http://{address}/two");
+            }
+            let assets = [asset, second];
+            let (tx, rx) = mpsc::channel();
+            let result =
+                run_download_with_session(&root.0, &assets, &HashSet::new(), &tx, None, None);
+            assert_eq!(result.failed, Vec::<String>::new());
+            let captures: Vec<_> = fixture.capture.try_iter().collect();
+            assert_eq!(captures.len(), if duplicate { 1 } else { 2 });
+            assert!(captures[0].starts_with("GET /one "));
+            if !duplicate {
+                assert!(captures[1].starts_with("GET /two "));
+            }
+            let events: Vec<_> = rx.try_iter().collect();
+            for member in [0, 1] {
+                assert!(events.iter().any(|event| matches!(event, Step2UpdateDownloadEvent::AssetDone { index, ok: true, total: None, .. } if *index == member)));
+            }
+            assert_eq!(
+                fs::read(root.0.join(archive_file_name(&assets[0]))).unwrap(),
+                b"zip"
+            );
+        }
+    }
+
+    #[test]
+    fn gitlab_shared_sentrizeal_stream_retains_referer_prefix_and_old_archive_on_rejection() {
+        for valid in [false, true] {
+            let fixture = LocalHop::with_response(if valid {
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nPK\x03\x04data"
+            } else {
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<html>denied</html>"
+            });
+            let address = fixture.listener.as_ref().unwrap().local_addr().unwrap();
+            let agent = ureq::AgentBuilder::new()
+                .try_proxy_from_env(false)
+                .resolver(move |host: &str| {
+                    if host == "www.sentrizeal.com:80" {
+                        Ok(vec![address])
+                    } else {
+                        Err(io::Error::other("unexpected fixture destination"))
+                    }
+                })
+                .timeout(Duration::from_secs(2))
+                .build();
+            let root = Root::new();
+            let destination = root.0.join("old.zip");
+            fs::write(&destination, b"old").unwrap();
+            let (tx, _) = mpsc::channel();
+            let result = stream_to_destination(
+                &agent,
+                "http://www.sentrizeal.com/downloaditm5",
+                &destination,
+                &[0],
+                &tx,
+                None,
+            );
+            assert_eq!(result.is_ok(), valid, "{result:?}");
+            assert_eq!(
+                fs::read(&destination).unwrap(),
+                if valid {
+                    b"PK\x03\x04data".as_slice()
+                } else {
+                    b"old".as_slice()
+                }
+            );
+            assert!(!part_path(&destination).exists());
+            let captured = fixture
+                .capture
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .to_ascii_lowercase();
+            assert!(captured.contains("referer: https://www.sentrizeal.com/pst_7.htm"));
+            assert!(!captured.contains("authorization:"));
+        }
+    }
+
+    #[test]
+    fn gitlab_actual_ureq_get_converts_status_headers_and_body_without_following() {
+        struct ResponseCase {
+            status: u16,
+            wire: &'static [u8],
+            location: Option<&'static str>,
+            retry_after: Option<&'static str>,
+            body: &'static [u8],
+        }
+
+        for case in [
+            ResponseCase {
+                status: 200,
+                wire: b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Discarded: fixture\r\nConnection: close\r\n\r\nhello",
+                location: None,
+                retry_after: None,
+                body: b"hello",
+            },
+            ResponseCase {
+                status: 302,
+                wire: b"HTTP/1.1 302 Found\r\nLocation: /must-not-follow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                location: Some("/must-not-follow"),
+                retry_after: None,
+                body: b"",
+            },
+            ResponseCase {
+                status: 429,
+                wire: b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nRateLimit-Reset: 1007\r\nRateLimit-ResetTime: Thu, 01 Jan 1970 00:16:47 GMT\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                location: None,
+                retry_after: Some("7"),
+                body: b"busy",
+            },
+        ] {
+            let mut fixture = LocalHop::with_response(case.wire);
+            fixture.ready.recv_timeout(Duration::from_secs(1)).unwrap();
+            let address = fixture.listener.as_ref().unwrap().local_addr().unwrap();
+            let url = format!("http://{address}/conversion");
+            let transport = UreqGitLabDownloadTransport::default();
+            let mut response = transport
+                .get(&GitLabHttpRequest {
+                    url: &url,
+                    bearer: None,
+                })
+                .unwrap();
+            assert_eq!(response.status, case.status);
+            assert_eq!(response.header("Location"), case.location);
+            assert_eq!(response.header("Retry-After"), case.retry_after);
+            assert_eq!(response.header("RateLimit-Reset"), (case.status == 429).then_some("1007"));
+            assert_eq!(
+                response.header("RateLimit-ResetTime"),
+                (case.status == 429).then_some("Thu, 01 Jan 1970 00:16:47 GMT")
+            );
+            let length = case.body.len().to_string();
+            assert_eq!(response.header("Content-Length"), Some(length.as_str()));
+            assert_eq!(response.header("X-Discarded"), None);
+            let mut body = Vec::new();
+            response.body.read_to_end(&mut body).unwrap();
+            assert_eq!(body, case.body);
+            let captured = fixture
+                .capture
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap();
+            assert!(captured.starts_with("GET /conversion HTTP/1.1"));
+            assert!(!captured.to_ascii_lowercase().contains("authorization:"));
+            assert!(!captured.to_ascii_lowercase().contains("cookie:"));
+            assert!(fixture.capture.try_recv().is_err());
+            drop(response);
+            fixture.shutdown().unwrap();
+            assert!(fixture.joined.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn gitlab_actual_eof_then_prepublication_cancel_preserves_archive_and_removes_part() {
+        struct EofBody {
+            data: io::Cursor<&'static [u8]>,
+            eof: Arc<AtomicBool>,
+        }
+
+        impl Read for EofBody {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                let count = self.data.read(bytes)?;
+                if count == 0 {
+                    self.eof.store(true, Ordering::Release);
+                }
+                Ok(count)
+            }
+        }
+
+        struct PublicationClock {
+            eof: Arc<AtomicBool>,
+            checks_after_eof: AtomicU64,
+        }
+
+        impl GitLabClock for PublicationClock {
+            fn now_unix(&self) -> i64 {
+                1000
+            }
+
+            fn wait(&self, _: Duration) -> bool {
+                false
+            }
+
+            fn cancelled(&self) -> bool {
+                self.eof.load(Ordering::Acquire)
+                    && self.checks_after_eof.fetch_add(1, Ordering::AcqRel) > 0
+            }
+        }
+
+        let root = Root::new();
+        let destination = root.0.join("kept.zip");
+        let sibling = root.0.join("sibling.zip");
+        fs::write(&destination, b"old archive").unwrap();
+        fs::write(&sibling, b"sibling").unwrap();
+        let eof = Arc::new(AtomicBool::new(false));
+        let clock = PublicationClock {
+            eof: Arc::clone(&eof),
+            checks_after_eof: AtomicU64::new(0),
+        };
+        let transport = Transport::default();
+        transport
+            .replies
+            .borrow_mut()
+            .push_back(Ok(GitLabDownloadResponse {
+                status: 200,
+                headers: vec![("Content-Length".to_string(), "3".to_string())],
+                body: Box::new(EofBody {
+                    data: io::Cursor::new(b"zip".as_slice()),
+                    eof: Arc::clone(&eof),
+                }),
+            }));
+        let failure = stream(&transport, &clock, &archive(), &destination).unwrap_err();
+        assert!(failure.error.contains("canceled or account changed"));
+        assert_eq!(failure.bytes, 3);
+        assert_eq!(failure.total, Some(3));
+        assert!(eof.load(Ordering::Acquire));
+        assert_eq!(clock.checks_after_eof.load(Ordering::Acquire), 2);
+        assert_eq!(fs::read(&destination).unwrap(), b"old archive");
+        assert_eq!(fs::read(&sibling).unwrap(), b"sibling");
+        assert!(!part_path(&destination).exists());
+        assert_eq!(transport.calls.borrow().len(), 1);
+        transport.finish();
     }
 }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Born2BSalty
 
+use super::Step2UpdateRunState;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -8,7 +10,7 @@ use crate::app::app_step2_update_source_refs::RemoteFileFacts;
 use crate::app::game_authority::GameSlot;
 use crate::app::github_forks_list::ForksListState;
 use crate::app::github_release_list::ReleaseListState;
-use crate::app::mod_downloads::normalize_mod_download_tp2;
+use crate::app::mod_downloads::{normalize_mod_download_tp2, normalize_source_id};
 use crate::app::scan::ModInstallLanguages;
 use crate::app::source_form::SourceForm;
 use crate::app::step2_action::ModSourceEditDestination;
@@ -160,8 +162,17 @@ pub struct Step2CategoriesState<Flag = bool> {
     pub filter: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Step2ForksPopupTarget {
+    pub title: String,
+    pub tp2: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step2State<Flag = bool> {
+    pub(crate) repository_session: Option<crate::app::github_release_list::RepositorySession>,
+    pub(crate) update_run: Step2UpdateRunState,
     pub search_query: String,
     pub categories: Step2CategoriesState<Flag>,
     pub scan_status: String,
@@ -229,9 +240,7 @@ pub struct Step2State<Flag = bool> {
     pub mod_download_source_editor_error: Option<String>,
     pub mod_download_source_editor_destination: ModSourceEditDestination,
     pub mod_download_forks_popup_open: Flag,
-    pub mod_download_forks_popup_title: String,
-    pub mod_download_forks_popup_tp2: String,
-    pub mod_download_forks_popup_label: String,
+    pub mod_download_forks_popup_target: Step2ForksPopupTarget,
     pub mod_download_forks_popup_error: Option<String>,
     pub mod_download_forks: Vec<Step2DiscoveredFork>,
     pub(crate) forks_list: ForksListState,
@@ -265,6 +274,8 @@ pub struct Step2State<Flag = bool> {
 impl Default for Step2State {
     fn default() -> Self {
         Self {
+            repository_session: None,
+            update_run: Step2UpdateRunState::default(),
             search_query: String::new(),
             categories: Step2CategoriesState::default(),
             scan_status: "Idle".to_string(),
@@ -332,9 +343,7 @@ impl Default for Step2State {
             mod_download_source_editor_error: None,
             mod_download_source_editor_destination: ModSourceEditDestination::GlobalDefault,
             mod_download_forks_popup_open: false,
-            mod_download_forks_popup_title: String::new(),
-            mod_download_forks_popup_tp2: String::new(),
-            mod_download_forks_popup_label: String::new(),
+            mod_download_forks_popup_target: Step2ForksPopupTarget::default(),
             mod_download_forks_popup_error: None,
             mod_download_forks: Vec::new(),
             forks_list: ForksListState::default(),
@@ -368,6 +377,37 @@ impl Default for Step2State {
 }
 
 impl Step2State {
+    pub(in crate::app) fn record_download_asset_outcome(
+        &mut self,
+        asset: &Step2UpdateAsset,
+        ok: bool,
+    ) {
+        self.update_run
+            .download_failed_assets
+            .retain(|failed| !failed.same_download_identity(asset));
+        if !ok {
+            self.update_run.download_failed_assets.push(asset.clone());
+        }
+    }
+
+    #[must_use]
+    pub(in crate::app) fn download_asset_failed(&self, asset: &Step2UpdateAsset) -> bool {
+        self.update_run
+            .download_failed_assets
+            .iter()
+            .any(|failed| failed.same_download_identity(asset))
+    }
+
+    pub(in crate::app) fn reset_download_asset_failures(&mut self, scope: Option<&str>) {
+        if let Some(scope) = scope {
+            self.update_run
+                .download_failed_assets
+                .retain(|asset| normalize_mod_download_tp2(&asset.tp_file) != scope);
+        } else {
+            self.update_run.download_failed_assets.clear();
+        }
+    }
+
     #[must_use]
     pub fn logged_missing_keys(&self) -> BTreeSet<String> {
         self.log_pending_downloads
@@ -403,6 +443,7 @@ impl Step2State {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step2DiscoveredFork {
+    pub(crate) provider: crate::app::mod_downloads::RepositoryProvider,
     pub full_name: String,
     pub html_url: String,
     pub owner_login: String,
@@ -420,6 +461,21 @@ pub struct Step2UpdateAsset {
     pub asset_name: String,
     pub asset_url: String,
     pub installed_source_ref: Option<String>,
+    pub resolved_repository: Option<String>,
+}
+
+impl Step2UpdateAsset {
+    fn same_download_identity(&self, other: &Self) -> bool {
+        self.game_tab == other.game_tab
+            && normalize_mod_download_tp2(&self.tp_file)
+                == normalize_mod_download_tp2(&other.tp_file)
+            && normalize_source_id(&self.source_id) == normalize_source_id(&other.source_id)
+            && self.tag == other.tag
+            && self.asset_name == other.asset_name
+            && self.asset_url == other.asset_url
+            && self.installed_source_ref == other.installed_source_ref
+            && self.resolved_repository == other.resolved_repository
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -471,6 +527,11 @@ pub struct Step2LogApplyState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step2UpdateRetryRequest {
+    pub(crate) provider: Option<crate::app::mod_downloads::RepositoryProvider>,
+    pub(crate) exact_github: Vec<String>,
+    pub(crate) exact_gitlab: Vec<String>,
+    pub(crate) release: Option<String>,
+    pub(crate) requested_version: Option<String>,
     pub game_tab: String,
     pub tp_file: String,
     pub label: String,
@@ -739,6 +800,10 @@ mod tests {
         assert_eq!(DownloadOrigin::default(), DownloadOrigin::Workspace);
         assert_eq!(step2.update_selected_download_bytes.len(), 0);
         assert_eq!(step2.update_selected_download_done.len(), 0);
+        assert_eq!(
+            step2.update_run.download_failed_assets,
+            Vec::<Step2UpdateAsset>::new()
+        );
         assert_eq!(step2.update_selected_download_total, 0);
         assert_eq!(step2.update_selected_download_finished.len(), 0);
         assert_eq!(step2.update_selected_download_scope, None);

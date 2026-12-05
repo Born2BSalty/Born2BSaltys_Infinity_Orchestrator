@@ -11,6 +11,7 @@ const DEFAULT_PKG_MACOS: &str = "mac,rar,7z,zip";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceKind {
     GitHub,
+    GitLab,
     WeaselMods,
     MorpheusMart,
     DirectLink,
@@ -36,6 +37,7 @@ pub(crate) enum AssetPick {
 pub(crate) struct KeptFields {
     pub(crate) categories: Vec<String>,
     pub(crate) exact_github: Vec<String>,
+    pub(crate) exact_gitlab: Vec<String>,
     pub(crate) tp2_rename: Option<ModDownloadTp2Rename>,
     pub(crate) source_default: bool,
     pub(crate) pkg_windows: Option<String>,
@@ -157,6 +159,14 @@ fn compute_follow(source: &ModDownloadSource, details: &mut FollowDetails) -> Fo
     let follow = match lower_channel.as_deref() {
         None => Follow::Release,
         Some("master") => Follow::Branch,
+        Some("pre" | "preonly" | "pre-release" | "ifeellucky") if source.gitlab.is_some() => {
+            details.channel_word = raw_channel.map(str::to_string);
+            details.notice = Some(
+                "GitLab does not support pre-release selection. Choose a published release or a ref."
+                    .to_string(),
+            );
+            Follow::Release
+        }
         Some("preonly") => {
             details.allow_pre = true;
             details.notice = Some(PREONLY_NOTICE.to_string());
@@ -200,6 +210,7 @@ pub(crate) fn from_source(
     let kind = source_kind(source);
     let (repo, link) = match kind {
         SourceKind::GitHub => (source.github.clone().unwrap_or_default(), String::new()),
+        SourceKind::GitLab => (source.gitlab.clone().unwrap_or_default(), String::new()),
         SourceKind::WeaselMods | SourceKind::MorpheusMart | SourceKind::DirectLink => {
             (String::new(), source.url.clone())
         }
@@ -256,6 +267,7 @@ pub(crate) fn from_source(
         kept: KeptFields {
             categories: source.categories.clone(),
             exact_github: source.exact_github.clone(),
+            exact_gitlab: source.exact_gitlab.clone(),
             tp2_rename: source.tp2_rename.clone(),
             source_default: source.source_default,
             pkg_windows: source.pkg_windows.clone(),
@@ -275,7 +287,6 @@ pub(crate) fn to_source(form: &SourceForm) -> ModDownloadSource {
         source_id: form.source_id.clone(),
         source_label: form.label.clone(),
         source_default: form.identity.is_new_mod || form.kept.source_default,
-        exact_github: form.kept.exact_github.clone(),
         tp2_rename: form.kept.tp2_rename.clone(),
         config_files: normalised_config_files(&form.config_files),
         aliases: parse_aliases(&form.aliases_text),
@@ -287,7 +298,17 @@ pub(crate) fn to_source(form: &SourceForm) -> ModDownloadSource {
         SourceKind::GitHub => {
             let repo = form.repo.trim();
             source.github = Some(repo.to_string());
+            source.exact_github.clone_from(&form.kept.exact_github);
             source.url = format!("https://github.com/{repo}");
+            apply_follow(&mut source, form);
+        }
+        SourceKind::GitLab => {
+            let repo = mod_downloads::normalize_gitlab_repository(&form.repo)
+                .unwrap_or_else(|_| form.repo.clone());
+            source.url = format!("https://gitlab.com/{repo}");
+            source.gitlab = Some(repo);
+            source.kind = Some("gitlab".to_string());
+            source.exact_gitlab.clone_from(&form.kept.exact_gitlab);
             apply_follow(&mut source, form);
         }
         SourceKind::WeaselMods | SourceKind::MorpheusMart => {
@@ -356,14 +377,14 @@ pub(crate) fn source_form_save_text(form: &SourceForm) -> String {
 
 pub(crate) fn will_fetch(form: &SourceForm) -> String {
     match form.kind {
-        SourceKind::GitHub => will_fetch_github(form),
+        SourceKind::GitHub | SourceKind::GitLab => will_fetch_repository(form),
         SourceKind::WeaselMods => will_fetch_link(form, "newest file on this Weasel Mods page"),
         SourceKind::MorpheusMart => will_fetch_link(form, "newest file on this Morpheus Mart page"),
         SourceKind::DirectLink => will_fetch_direct_link(form),
     }
 }
 
-fn will_fetch_github(form: &SourceForm) -> String {
+fn will_fetch_repository(form: &SourceForm) -> String {
     let repo = form.repo.trim();
     if repo.is_empty() {
         return "add a repository".to_string();
@@ -426,7 +447,9 @@ fn will_fetch_direct_link(form: &SourceForm) -> String {
 }
 
 fn source_kind(source: &ModDownloadSource) -> SourceKind {
-    if source.github.is_some() {
+    if source.gitlab.is_some() {
+        SourceKind::GitLab
+    } else if source.github.is_some() {
         SourceKind::GitHub
     } else if mod_downloads::source_is_weaselmods_page_url(&source.url) {
         SourceKind::WeaselMods
@@ -511,6 +534,7 @@ mod tests {
     fn base_form(kind: SourceKind) -> SourceForm {
         let (repo, link) = match kind {
             SourceKind::GitHub => ("owner/repo".to_string(), String::new()),
+            SourceKind::GitLab => ("group/subgroup/repo".to_string(), String::new()),
             SourceKind::WeaselMods => (
                 String::new(),
                 "https://downloads.weaselmods.net/download/mod".to_string(),
@@ -1089,5 +1113,71 @@ mod tests {
 
         let blank = base_form_with(|f| f.config_files = vec![String::new()]);
         assert_eq!(config_files_error(&blank), None);
+    }
+
+    #[test]
+    fn gitlab_source_form_preserves_repository_and_kept_fields_for_both_destinations() {
+        let source = ModDownloadSource {
+            name: "GitLab source name".to_string(),
+            tp2: "gitlabmod".to_string(),
+            source_id: "authored-id".to_string(),
+            source_label: "Maintainer".to_string(),
+            kind: Some("gitlab".to_string()),
+            gitlab: Some("Team/Subgroup/Mod".to_string()),
+            url: "https://gitlab.com/Team/Subgroup/Mod".to_string(),
+            exact_gitlab: vec!["Other/Nested/Mod".to_string()],
+            branch: Some("feature/KeepCase".to_string()),
+            config_files: vec!["config/mod.ini".to_string()],
+            categories: vec!["Quest".to_string()],
+            ..Default::default()
+        };
+        for destination in [
+            ModSourceEditDestination::ThisModlist,
+            ModSourceEditDestination::GlobalDefault,
+        ] {
+            let form = from_source(&source, SourceFormIdentity::default(), destination, "card");
+            assert_eq!(form.kind, SourceKind::GitLab);
+            assert_eq!(form.repo, "Team/Subgroup/Mod");
+            assert_eq!(form.kept.exact_gitlab, source.exact_gitlab);
+            assert_eq!(form.save_to, destination);
+            assert_eq!(form.source_id, "authored-id");
+            let actual = to_source(&form);
+            assert_eq!(actual.gitlab, source.gitlab);
+            assert_eq!(actual.exact_gitlab, source.exact_gitlab);
+            assert_eq!(actual.name, source.name);
+            assert_eq!(actual.config_files, source.config_files);
+            assert_eq!(actual.branch, source.branch);
+            assert!(actual.github.is_none());
+            assert_eq!(actual.exact_github, Vec::<String>::new());
+            let text = source_form_save_text(&form);
+            assert!(text.contains("type = \"gitlab\""));
+            assert!(text.contains("exact_gitlab = [\"Other/Nested/Mod\"]"));
+            assert!(!text.contains("exact_github"));
+        }
+    }
+
+    #[test]
+    fn gitlab_source_form_provider_switch_discards_previous_provider_alternatives() {
+        let mut github = base_form(SourceKind::GitHub);
+        github.kept.exact_github = vec!["Other/GitHubFork".to_string()];
+        github.kind = SourceKind::GitLab;
+        github.repo = "Team/Subgroup/Mod".to_string();
+        let gitlab = to_source(&github);
+        assert_eq!(gitlab.gitlab.as_deref(), Some("Team/Subgroup/Mod"));
+        assert!(gitlab.github.is_none());
+        assert_eq!(gitlab.exact_github, Vec::<String>::new());
+        let mut form = from_source(
+            &gitlab,
+            SourceFormIdentity::default(),
+            ModSourceEditDestination::ThisModlist,
+            "card",
+        );
+        form.kept.exact_gitlab = vec!["Other/Nested/Mod".to_string()];
+        form.kind = SourceKind::GitHub;
+        form.repo = "Owner/Mod".to_string();
+        let source = to_source(&form);
+        assert_eq!(source.github.as_deref(), Some("Owner/Mod"));
+        assert!(source.gitlab.is_none());
+        assert_eq!(source.exact_gitlab, Vec::<String>::new());
     }
 }

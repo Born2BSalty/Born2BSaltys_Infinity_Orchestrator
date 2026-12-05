@@ -3,7 +3,7 @@
 
 pub(crate) const UNTAGGED_LANGUAGE: &str = "english";
 
-const LANGUAGE_NAMES: [(&str, &str); 12] = [
+const LANGUAGE_NAMES: [(&str, &str); 15] = [
     ("de", "german"),
     ("ru", "russian"),
     ("fr", "french"),
@@ -14,6 +14,9 @@ const LANGUAGE_NAMES: [(&str, &str); 12] = [
     ("cs", "czech"),
     ("tr", "turkish"),
     ("uk", "ukrainian"),
+    ("hu", "hungarian"),
+    ("ja", "japanese"),
+    ("ko", "korean"),
     ("zh", "chinese"),
     ("en", "english"),
 ];
@@ -45,6 +48,8 @@ fn native_script_hints(locale_key: &str) -> &'static [&'static str] {
         "cs" => &["čeština"],
         "tr" => &["türkçe"],
         "uk" => &["україн"],
+        "ja" => &["日本語"],
+        "ko" => &["한국어"],
         "zh" => &["中文", "简体", "繁體"],
         _ => &[],
     }
@@ -132,6 +137,9 @@ pub(crate) fn language_hints_for_locale(locale_key: &str) -> Vec<&'static str> {
         "cs" => vec!["czech", "cs_cz", "čeština", "cestina"],
         "tr" => vec!["turkish", "tr_tr", "türkçe", "turkce"],
         "uk" => vec!["ukrainian", "uk_ua", "україн"],
+        "hu" => vec!["hungarian", "hu_hu", "magyar"],
+        "ja" => vec!["japanese", "ja_jp"],
+        "ko" => vec!["korean", "ko_kr"],
         "zh" => vec!["zh", "zh_cn", "zh_tw", "chinese", "schinese", "tchinese"],
         _ => vec![],
     }

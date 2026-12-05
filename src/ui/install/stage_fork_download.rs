@@ -524,6 +524,7 @@ mod tests {
 
     fn fork_asset(label: &str) -> crate::app::state::Step2UpdateAsset {
         crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: format!("{label}/setup-{label}.tp2"),
             label: label.to_string(),

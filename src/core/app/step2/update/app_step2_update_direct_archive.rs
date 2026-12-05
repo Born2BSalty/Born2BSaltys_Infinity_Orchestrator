@@ -125,6 +125,9 @@ mod tests {
 
     fn questpack_request() -> Step2UpdateCheckRequest {
         Step2UpdateCheckRequest {
+            provider: None,
+            exact_gitlab: Vec::new(),
+            gitlab_context: None,
             game_tab: "BGEE".to_string(),
             tp_file: "d0questpack/setup-d0questpack.tp2".to_string(),
             label: "d0questpack".to_string(),

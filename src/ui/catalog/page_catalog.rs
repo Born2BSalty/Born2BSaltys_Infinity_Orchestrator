@@ -64,24 +64,17 @@ pub(crate) fn render(ui: &mut egui::Ui, app: &mut OrchestratorApp, ctx: &egui::C
                 egui::Layout::left_to_right(egui::Align::Min),
                 |ui| {
                     let table_width = ui.available_width().mul_add(0.64, -8.0).max(240.0);
-                    let table = ui.allocate_ui_with_layout(
+                    ui.allocate_ui_with_layout(
                         egui::vec2(table_width, body_height),
                         egui::Layout::top_down(egui::Align::Min),
-                        |ui| render_table(ui, app, palette, body_height),
+                        |ui| render_table(ui, app, palette, body_height, true),
                     );
                     ui.add_space(8.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), body_height),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            render_details(
-                                ui,
-                                app,
-                                ctx,
-                                palette,
-                                &destination,
-                                Some(table.inner.rect.height()),
-                            );
+                            render_details(ui, app, ctx, palette, &destination, Some(body_height));
                         },
                     );
                 },
@@ -92,7 +85,7 @@ pub(crate) fn render(ui: &mut egui::Ui, app: &mut OrchestratorApp, ctx: &egui::C
                 .auto_shrink([false, false])
                 .max_height(body_height)
                 .show(ui, |ui| {
-                    render_table(ui, app, palette, 240.0);
+                    render_table(ui, app, palette, 240.0, false);
                     ui.add_space(12.0);
                     render_details(ui, app, ctx, palette, &destination, None);
                 });
@@ -145,25 +138,29 @@ fn render_header(ui: &mut egui::Ui, app: &mut OrchestratorApp, palette: ThemePal
             app.catalog_screen_state.kind_count(kind)
         )
     });
-    let tabs_width = ui.spacing().item_spacing.x.mul_add(
-        4.0,
-        labels
-            .iter()
-            .map(|label| catalog_text_width(ui, label, 14.0, "poppins_medium") + 32.0)
-            .sum::<f32>(),
-    );
+    let tab_widths = labels
+        .each_ref()
+        .map(|label| catalog_text_width(ui, label, 14.0, "poppins_medium") + 32.0);
+    let tabs_spacing = ui.spacing().item_spacing.x * 4.0;
     let filter_caption = if app.catalog_screen_state.selected_types.is_empty() {
         "Filter".to_string()
     } else {
         format!("Filter ({})", app.catalog_screen_state.selected_types.len())
     };
     let filter_width = catalog_text_width(ui, &filter_caption, 14.0, "poppins_medium") + 32.0;
-    let inline = ui.available_width()
-        >= ui
-            .spacing()
-            .item_spacing
-            .x
-            .mul_add(2.0, tabs_width + 140.0 + filter_width);
+    let controls_width = ui
+        .spacing()
+        .item_spacing
+        .x
+        .mul_add(2.0, 140.0 + filter_width);
+    let padding_reduction =
+        ((tab_widths.iter().sum::<f32>() + tabs_spacing + controls_width + 2.0
+            - ui.available_width())
+            / 5.0)
+            .clamp(0.0, 20.0);
+    let tab_widths = tab_widths.map(|width| width - padding_reduction);
+    let tabs_width = tab_widths.iter().sum::<f32>() + tabs_spacing + 2.0;
+    let inline = ui.available_width() >= tabs_width + controls_width;
     let height = redesign_btn_height(ui, false).max(36.0);
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
@@ -175,23 +172,16 @@ fn render_header(ui: &mut egui::Ui, app: &mut OrchestratorApp, palette: ThemePal
                 },
                 height,
             ),
-            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(!inline),
             |ui| {
-                for (kind, label) in kinds.into_iter().zip(&labels) {
-                    if redesign_btn(
-                        ui,
-                        palette,
-                        label,
-                        BtnOpts {
-                            primary: app.catalog_screen_state.kind == kind,
-                            ..Default::default()
-                        },
-                    )
-                    .clicked()
-                    {
-                        app.catalog_screen_state.kind = kind;
-                    }
-                }
+                render_kind_tabs(
+                    ui,
+                    &mut app.catalog_screen_state,
+                    palette,
+                    kinds,
+                    &labels,
+                    tab_widths,
+                );
             },
         );
         if inline {
@@ -215,6 +205,38 @@ fn render_header(ui: &mut egui::Ui, app: &mut OrchestratorApp, palette: ThemePal
     }
     ui.add_space(12.0);
     render_load_error(ui, app, palette);
+}
+
+fn render_kind_tabs(
+    ui: &mut egui::Ui,
+    state: &mut CatalogScreenState,
+    palette: ThemePalette,
+    kinds: [CatalogKind; 5],
+    labels: &[String; 5],
+    widths: [f32; 5],
+) {
+    let height = redesign_btn_height(ui, false).max(36.0);
+    for ((kind, label), width) in kinds.into_iter().zip(labels).zip(widths) {
+        let response = ui.allocate_ui_with_layout(
+            egui::vec2(width, height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                redesign_btn(
+                    ui,
+                    palette,
+                    label,
+                    BtnOpts {
+                        primary: state.kind == kind,
+                        block: true,
+                        ..Default::default()
+                    },
+                )
+            },
+        );
+        if response.inner.clicked() {
+            state.kind = kind;
+        }
+    }
 }
 
 fn render_load_error(ui: &mut egui::Ui, app: &mut OrchestratorApp, palette: ThemePalette) {
@@ -439,10 +461,16 @@ fn render_table(
     app: &mut OrchestratorApp,
     palette: ThemePalette,
     height: f32,
+    fixed_height: bool,
 ) -> egui::Response {
-    panel(palette)
+    let frame = panel(palette);
+    let margin = frame.total_margin().sum().y;
+    frame
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if fixed_height {
+                ui.set_height((height - margin).max(0.0));
+            }
             let scroll = ui.spacing().scroll;
             let scrollbar = scroll.bar_width + scroll.bar_inner_margin + scroll.bar_outer_margin;
             let columns = CatalogColumns::new((ui.available_width() - scrollbar).max(0.0));
@@ -484,10 +512,16 @@ fn render_table(
                 ));
                 return;
             }
+            let rows_height = if fixed_height {
+                ui.available_height().max(0.0)
+            } else {
+                (height - 70.0).max(80.0)
+            };
             egui::ScrollArea::vertical()
                 .id_salt("catalog_rows")
                 .auto_shrink([false, false])
-                .max_height((height - 70.0).max(80.0))
+                .min_scrolled_height(0.0)
+                .max_height(rows_height)
                 .show_rows(ui, 56.0, visible.len(), |ui, range| {
                     for index in range {
                         render_row(ui, app, palette, visible[index], columns);
@@ -579,9 +613,8 @@ fn render_row_name(
         app.catalog_screen_state.focus(&row.tp2);
     }
     let owner = source
-        .github
-        .as_deref()
-        .and_then(|repo| repo.split('/').next())
+        .repository()
+        .and_then(|(_, repo)| repo.rsplit_once('/').map(|(namespace, _)| namespace))
         .unwrap_or(&source.source_label);
     if ui
         .add(
@@ -640,6 +673,7 @@ fn render_details(
             egui::ScrollArea::vertical()
                 .id_salt("catalog_details")
                 .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
                 .max_height(inner_height)
                 .show(ui, |ui| {
                     render_details_content(ui, app, ctx, palette, destination);
@@ -764,7 +798,7 @@ fn render_source_actions(
             "Find forks\u{2026}",
             BtnOpts {
                 small: true,
-                disabled: source.github.is_none(),
+                disabled: source.repository().is_none(),
                 ..Default::default()
             },
         )
@@ -1224,9 +1258,9 @@ fn render_sheet(app: &mut OrchestratorApp, ctx: &egui::Context, palette: ThemePa
             }
         }
         match outcome.action {
-            Some(Step2Action::RequestReleaseList { repo }) => app
+            Some(Step2Action::RequestReleaseList { repo, provider }) => app
                 .catalog_runtime
-                .request_releases(&mut app.catalog_screen_state, repo),
+                .request_releases(&mut app.catalog_screen_state, repo, provider),
             Some(Step2Action::SaveSourceForm) => {
                 let previous_status = app.catalog_screen_state.status.clone();
                 if app

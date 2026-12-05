@@ -119,6 +119,23 @@ fn group_update_check_requests(
 }
 
 fn update_check_request_key(request: &Step2UpdateCheckRequest) -> String {
+    if request.provider == Some(super::mod_downloads::RepositoryProvider::GitLab) {
+        return format!(
+            "gitlab|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            request.repo,
+            request.exact_gitlab,
+            request.source_url,
+            request.channel,
+            request.tag,
+            request.commit,
+            request.branch,
+            request.release,
+            request.asset,
+            request.pkg,
+            request.requested_version,
+        );
+    }
+
     let exact_github = if request.exact_github.is_empty() {
         String::new()
     } else {
@@ -194,4 +211,55 @@ fn fan_out_update_check_outcome(
             expanded
         })
         .collect()
+}
+
+#[cfg(test)]
+mod gitlab_gl4_tests {
+    use super::*;
+    use crate::app::github_release_list::gitlab_gl4_tests::{context, request, session};
+    use crate::app::mod_downloads::RepositoryProvider;
+    #[test]
+    fn gitlab_grouping_uses_provider_and_selectors_without_session_generation() {
+        let session = session();
+        let mut base = request();
+        base.gitlab_context = Some(context(&session));
+        let mut identical = base.clone();
+        identical.tp_file = "another.tp2".to_string();
+        identical.source_id = "second-source".to_string();
+        let mut variants = vec![base.clone(), identical];
+        let mut github = base.clone();
+        github.provider = Some(RepositoryProvider::GitHub);
+        variants.push(github);
+        let mut alternate = base.clone();
+        alternate.exact_gitlab.push("Third/Sub/Mod".to_string());
+        variants.push(alternate);
+        let mut version = base.clone();
+        version.requested_version = Some("v2".to_string());
+        variants.push(version);
+        let mut selector = base.clone();
+        selector.commit = Some("DifferentCase".to_string());
+        variants.push(selector);
+        let ticket = session.begin(false).unwrap();
+        session.finish_empty(&ticket).unwrap();
+        let mut generation = base.clone();
+        generation.gitlab_context = Some(context(&session));
+        generation.source_id = "new-generation".to_string();
+        variants.push(generation);
+        let groups = group_update_check_requests(variants);
+        assert_eq!(groups.len(), 5);
+        let group = groups
+            .iter()
+            .find(|group| group.targets.len() == 3)
+            .unwrap();
+        let outcome = crate::app::app_step2_update_check::failed_outcome(base, "fixture");
+        let fanout = fan_out_update_check_outcome(&outcome, &group.targets);
+        assert_eq!(fanout.len(), 3);
+        assert_eq!(
+            fanout
+                .iter()
+                .map(|value| value.source_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["kept-id", "second-source", "new-generation"]
+        );
+    }
 }

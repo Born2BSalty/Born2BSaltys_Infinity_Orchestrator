@@ -179,6 +179,7 @@ pub(crate) enum FetchPhase {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct VersionCard {
+    pub(crate) provider: Option<mod_downloads::RepositoryProvider>,
     pub(crate) tp2: String,
     pub(crate) name: String,
     pub(crate) status: CardStatus,
@@ -757,7 +758,9 @@ fn current_source(
 }
 
 fn location_for(source: &ModDownloadSource) -> String {
-    if let Some(repo) = source.github.as_deref().map(str::trim)
+    if let Some((_, repo)) = source
+        .repository()
+        .map(|(provider, repo)| (provider, repo.trim()))
         && !repo.is_empty()
     {
         return repo.to_string();
@@ -769,16 +772,17 @@ pub(crate) fn bookmark_label(state: &WizardState, tp2: &str) -> Option<String> {
     let loaded = mod_downloads::load_mod_download_sources();
     let selected_source_id = state.step2.selected_source_ids.get(tp2).cloned();
     let current = loaded.resolve_source(tp2, selected_source_id.as_deref())?;
-    current.github.as_ref()?;
-    let (installed_source_id, installed_ref) =
+    current.repository()?;
+    let (installed_source_id, installed_ref, repository) =
         crate::app::app_step2_update_source_refs::InstalledRefLookup::load(
             state.step1.mods_folder.trim(),
         )
-        .source_id_and_ref(tp2)?;
-    let (_, label) = mod_source_history::bookmark_block(
+        .source_context(tp2)?;
+    let (_, label) = mod_source_history::bookmark_block_with_repository(
         &current,
         Some(&installed_source_id),
         Some(&installed_ref),
+        repository.as_deref(),
     )?;
     Some(format!("Bookmark {label}"))
 }
@@ -819,7 +823,7 @@ fn build_source_options(
     candidates.extend(past_rows(extras, tp2_key));
     candidates.extend(fork_rows(
         &state.step2.mod_download_forks,
-        &state.step2.mod_download_forks_popup_tp2,
+        &state.step2.mod_download_forks_popup_target.tp2,
         tp2_key,
         name,
     ));
@@ -985,8 +989,11 @@ fn fork_rows(
                 name: name.to_string(),
                 source_id: fork.owner_login.clone(),
                 source_label: fork.owner_login.clone(),
-                github: Some(fork.full_name.clone()),
-                url: format!("https://github.com/{}", fork.full_name),
+                github: (fork.provider == mod_downloads::RepositoryProvider::GitHub)
+                    .then(|| fork.full_name.clone()),
+                gitlab: (fork.provider == mod_downloads::RepositoryProvider::GitLab)
+                    .then(|| fork.full_name.clone()),
+                url: fork.html_url.clone(),
                 branch: Some(fork.default_branch.clone()),
                 ..ModDownloadSource::default()
             };
@@ -1036,7 +1043,12 @@ fn build_card(
             )
         },
     );
-    let repo = source.as_ref().and_then(|source| source.github.clone());
+    let provider = source
+        .as_ref()
+        .and_then(|source| source.repository().map(|(provider, _)| provider));
+    let repo = source
+        .as_ref()
+        .and_then(|source| source.repository().map(|(_, repo)| repo.to_string()));
     let open_url = source.as_ref().and_then(mod_downloads::source_open_url);
     let source_id = source.as_ref().map(|source| source.source_id.clone());
     let offer = if outcome.status == CardStatus::Fetch && !basis.locked {
@@ -1066,6 +1078,7 @@ fn build_card(
     );
 
     VersionCard {
+        provider,
         tp2: basis.tp2_key,
         name: basis.name,
         status: outcome.status,
@@ -1112,7 +1125,7 @@ fn rule_words_with(source: &ModDownloadSource, include_asset: bool) -> String {
                 |asset| format!("Release {release} \u{b7} {asset}"),
             );
     }
-    if source.github.is_some() {
+    if source.repository().is_some() {
         return match source.channel.as_deref().map(str::trim) {
             Some("preonly") => "Newest pre-release".to_string(),
             Some("pre-release") => "Newest release + pre-releases".to_string(),
@@ -1135,7 +1148,10 @@ fn rule_words_with(source: &ModDownloadSource, include_asset: bool) -> String {
 
 pub(crate) fn selector_words(source: &ModDownloadSource) -> String {
     let rule = rule_words_without_asset(source);
-    match non_empty(source.github.as_deref()) {
+    match source
+        .repository()
+        .and_then(|(_, repo)| non_empty(Some(repo)))
+    {
         Some(repo) => format!("{repo} \u{b7} {rule}"),
         None => rule,
     }
@@ -1143,7 +1159,10 @@ pub(crate) fn selector_words(source: &ModDownloadSource) -> String {
 
 pub(crate) fn selector_hover(source: &ModDownloadSource) -> String {
     let rule = rule_words(source);
-    match non_empty(source.github.as_deref()) {
+    match source
+        .repository()
+        .and_then(|(_, repo)| non_empty(Some(repo)))
+    {
         Some(repo) => format!("{rule} \u{b7} {repo}"),
         None => rule,
     }
@@ -1216,6 +1235,7 @@ mod tests {
 
     fn asset(tp_file: &str, label: &str, tag: &str) -> Step2UpdateAsset {
         Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: tp_file.to_string(),
             label: label.to_string(),

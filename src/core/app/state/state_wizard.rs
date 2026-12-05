@@ -9,6 +9,7 @@ pub struct WizardState<Flag = bool> {
     pub step1: Step1State,
     pub step1_path_check: Option<(bool, String)>,
     pub step1_mods_folder_has_tp2: Option<bool>,
+    pub(crate) gitlab_auth: crate::app::GitLabAuthState,
     pub github_auth_popup_open: Flag,
     pub github_auth_running: Flag,
     pub github_auth_login: String,

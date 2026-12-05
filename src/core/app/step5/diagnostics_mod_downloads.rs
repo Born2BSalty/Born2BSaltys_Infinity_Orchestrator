@@ -105,8 +105,11 @@ fn write_mod_download_sources_effective_json(
             "source_label": source.source_label,
             "source_default": source.source_default,
             "url": source.url,
-            "repo": source.github,
+            "repo": source.repository().map(|(_, repo)| repo),
+            "repository_provider": source.repository().map(|(provider, _)| provider.as_str()),
+            "gitlab": source.gitlab,
             "exact_github": source.exact_github,
+            "exact_gitlab": source.exact_gitlab,
             "channel": source.channel,
             "tag": source.tag,
             "branch": source.branch,
@@ -311,6 +314,7 @@ fn update_asset_json(asset: &Step2UpdateAsset) -> serde_json::Value {
         "asset_name": asset.asset_name,
         "asset_url": asset.asset_url,
         "installed_source_ref": asset.installed_source_ref,
+        "resolved_repository": asset.resolved_repository,
     })
 }
 

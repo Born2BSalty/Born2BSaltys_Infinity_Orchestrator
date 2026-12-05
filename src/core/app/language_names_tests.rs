@@ -19,6 +19,9 @@ fn canonical_names_cover_every_step1_language() {
         ("tr_TR", "turkish"),
         ("uk_UA", "ukrainian"),
         ("ru_RU", "russian"),
+        ("hu_HU", "hungarian"),
+        ("ja_JP", "japanese"),
+        ("ko_KR", "korean"),
         ("zh_CN", "chinese"),
     ] {
         assert_eq!(preferred_language_name(locale), name, "locale {locale}");
@@ -41,6 +44,22 @@ fn canonical_names_cover_every_step1_language() {
         ("Português", "portuguese"),
         ("Español", "spanish"),
         ("English (UK)", "english"),
+        ("Hungarian", "hungarian"),
+        ("Magyar", "hungarian"),
+        ("hu_HU", "hungarian"),
+        (" HU-hu ", "hungarian"),
+        ("Japanese", "japanese"),
+        ("日本語", "japanese"),
+        ("ja_JP", "japanese"),
+        (" JA-jp ", "japanese"),
+        ("Korean", "korean"),
+        ("한국어", "korean"),
+        ("ko_KR", "korean"),
+        (" KO-kr ", "korean"),
+        ("zh_CN", "chinese"),
+        ("ZH-tw", "chinese"),
+        ("schinese", "chinese"),
+        ("tchinese", "chinese"),
     ] {
         assert_eq!(canonical_language_name(label), name, "label {label}");
     }

@@ -107,8 +107,10 @@ fn build_and_export_share_code(
     {
         build_per_modlist_installed_refs(state, &lookup, &include)
     } else {
-        installed_refs_copy_without_archives(
+        installed_refs_copy_for_export(
             &crate::app::app_step2_update_source_refs::installed_source_refs_path(),
+            &installed,
+            &include,
         )
     };
 
@@ -1525,6 +1527,9 @@ pub(crate) fn pin_source_to_installed_ref(
     installed_source_id: Option<&str>,
     installed_ref: Option<&str>,
 ) {
+    if source.gitlab.is_some() {
+        return;
+    }
     let Some(installed_ref) = installed_ref else {
         return;
     };
@@ -1542,6 +1547,28 @@ pub(crate) fn pin_source_to_installed_ref(
     };
     source.commit = Some(sha);
     source.branch = None;
+}
+
+fn pin_source_with_repository(
+    source: &mut crate::app::mod_downloads::ModDownloadSource,
+    installed_source_id: Option<&str>,
+    installed_ref: Option<&str>,
+    repository: Option<&str>,
+) -> bool {
+    if source.gitlab.is_some() || repository.is_some() {
+        let Some((pinned, _)) = crate::app::mod_source_history::bookmark_block_with_repository(
+            source,
+            installed_source_id,
+            installed_ref,
+            repository,
+        ) else {
+            return false;
+        };
+        *source = pinned;
+        return true;
+    }
+    pin_source_to_installed_ref(source, installed_source_id, installed_ref);
+    true
 }
 
 pub(crate) struct ResolvedSources {
@@ -1591,6 +1618,17 @@ fn installed_refs_folder_first(
             continue;
         };
         list.sources.insert(tp2.clone(), source_id);
+        match lookup
+            .source_context(tp2)
+            .and_then(|(_, _, repository)| repository)
+        {
+            Some(repository) => {
+                list.resolved_repositories.insert(tp2.clone(), repository);
+            }
+            None => {
+                list.resolved_repositories.remove(tp2);
+            }
+        }
         match lookup.source_id_and_ref(tp2) {
             Some((_, source_ref)) => list.refs.insert(tp2.clone(), source_ref),
             None => list.refs.remove(tp2),
@@ -1643,11 +1681,18 @@ pub(crate) fn build_resolved_source_overrides_from_texts(
             continue;
         };
         let installed_ref = refs_file.refs.get(&normalized_tp2);
-        pin_source_to_installed_ref(
+        if !pin_source_with_repository(
             &mut source,
             installed_ids.get(&normalized_tp2).map(String::as_str),
             installed_ref.map(String::as_str),
-        );
+            refs_file
+                .resolved_repositories
+                .get(&normalized_tp2)
+                .map(String::as_str),
+        ) {
+            unresolved.push(display_mod_name(mod_state));
+            continue;
+        }
         let shown_name = Some(source.name.trim())
             .filter(|name| !name.is_empty())
             .unwrap_or(&mod_state.name);
@@ -1690,17 +1735,10 @@ fn serialize_resolved_mod(
     } else {
         label.trim()
     };
-    let header = format!(
-        "[[mods]]\nname = \"{}\"\ntp2 = \"{}\"",
-        escape_for_toml(name),
-        escape_for_toml(tp2.trim()),
-    );
+    let header =
+        crate::app::mod_downloads::mod_header_with_categories(tp2, name, &source.categories);
     let source_block = crate::app::mod_downloads::complete_source_block(source);
     format!("{header}\n\n{source_block}")
-}
-
-fn escape_for_toml(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn build_per_modlist_installed_refs(
@@ -1708,20 +1746,72 @@ fn build_per_modlist_installed_refs(
     lookup: &crate::app::app_step2_update_source_refs::InstalledRefLookup,
     include: &std::collections::BTreeSet<String>,
 ) -> Option<String> {
-    refs_copy_text(
-        lookup.refs_for_export(include),
-        state.step2.selected_source_ids.clone(),
-    )
+    let mut sources = state.step2.selected_source_ids.clone();
+    let mut repositories = std::collections::BTreeMap::new();
+    for tp2 in include {
+        if let Some((id, _, Some(repository))) = lookup.source_context(tp2)
+            && let Some(repository) =
+                crate::app::app_step2_update_source_refs::canonical_resolved_repository(&repository)
+        {
+            sources.insert(tp2.clone(), id);
+            repositories.insert(tp2.clone(), repository);
+        }
+    }
+    refs_copy_with_repositories(lookup.refs_for_export(include), sources, repositories)
+}
+
+fn installed_refs_copy_for_export(
+    path: &std::path::Path,
+    installed: &crate::app::app_step2_update_source_refs::ModSourceRefsFile,
+    include: &std::collections::BTreeSet<String>,
+) -> Option<String> {
+    use crate::app::app_step2_update_source_refs::{
+        canonical_resolved_repository, parse_refs_file_text,
+    };
+    let text = installed_refs_copy_without_archives(path);
+    let mut copy = text.as_deref().map_or_default(parse_refs_file_text);
+    for tp2 in include {
+        let context = installed
+            .resolved_repositories
+            .get(tp2)
+            .and_then(|value| canonical_resolved_repository(value))
+            .zip(installed.sources.get(tp2))
+            .zip(installed.refs.get(tp2));
+        if let Some(((repository, id), source_ref)) = context {
+            copy.sources.insert(tp2.clone(), id.clone());
+            copy.refs.insert(tp2.clone(), source_ref.clone());
+            copy.resolved_repositories.insert(tp2.clone(), repository);
+        } else {
+            copy.resolved_repositories.remove(tp2);
+        }
+    }
+    refs_copy_with_repositories(copy.refs, copy.sources, copy.resolved_repositories)
 }
 
 fn installed_refs_copy_without_archives(path: &std::path::Path) -> Option<String> {
     let refs_file = crate::app::app_step2_update_source_refs::load_refs_file_at(path);
-    refs_copy_text(refs_file.refs, refs_file.sources)
+    if refs_file.resolved_repositories.is_empty() {
+        refs_copy_text(refs_file.refs, refs_file.sources)
+    } else {
+        refs_copy_with_repositories(
+            refs_file.refs,
+            refs_file.sources,
+            refs_file.resolved_repositories,
+        )
+    }
 }
 
 fn refs_copy_text(
     refs: std::collections::BTreeMap<String, String>,
     sources: std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    refs_copy_with_repositories(refs, sources, std::collections::BTreeMap::new())
+}
+
+fn refs_copy_with_repositories(
+    refs: std::collections::BTreeMap<String, String>,
+    sources: std::collections::BTreeMap<String, String>,
+    resolved_repositories: std::collections::BTreeMap<String, String>,
 ) -> Option<String> {
     if refs.is_empty() && sources.is_empty() {
         return None;
@@ -1731,6 +1821,7 @@ fn refs_copy_text(
         refs,
         sources,
         archives: std::collections::BTreeMap::new(),
+        resolved_repositories,
     };
     toml::to_string_pretty(&combined)
         .ok()
@@ -2182,15 +2273,43 @@ mod tests {
                 std::process::id(),
                 id
             ));
-            std::fs::create_dir_all(&path).unwrap();
-            crate::platform_defaults::set_config_dir_override(Some(path.clone()));
-            Self(path)
+            let guard = Self(path);
+            std::fs::create_dir_all(&guard.0).unwrap();
+            crate::platform_defaults::set_config_dir_override(Some(guard.0.clone()));
+            guard
         }
     }
     impl Drop for ConfigDirGuard {
         fn drop(&mut self) {
             crate::platform_defaults::clear_config_dir_override_if(&self.0);
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn config_dir_guard_cleans_owned_output_after_normal_and_unwind() {
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous_config = crate::platform_defaults::app_config_dir();
+        for unwind in [false, true] {
+            let path = std::cell::RefCell::new(None);
+            let marker_written = std::cell::Cell::new(false);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let guard = ConfigDirGuard::new("guard_cleanup");
+                *path.borrow_mut() = Some(guard.0.clone());
+                assert_eq!(
+                    crate::platform_defaults::app_config_dir().as_deref(),
+                    Some(guard.0.as_path())
+                );
+                std::fs::write(guard.0.join("partial-output"), "fixture").unwrap();
+                marker_written.set(true);
+                assert!(!unwind, "controlled config fixture unwind");
+            }));
+            assert_eq!(result.is_err(), unwind);
+            assert!(marker_written.get());
+            assert!(!path.into_inner().unwrap().exists());
+            assert_eq!(crate::platform_defaults::app_config_dir(), previous_config);
         }
     }
 
@@ -3934,6 +4053,149 @@ mod tests {
             ..Default::default()
         };
         assert!(shared_answer_book(&no_local_path, &ShareAnswers::parse(&section)).is_err());
+    }
+    mod gitlab_gl5_tests {
+        use super::*;
+        use crate::app::app_step2_update_source_refs::{
+            InstalledRecord, RefsTargets, installed_source_refs_path, load_refs_file_at,
+            save_installed_records,
+        };
+
+        fn save_gitlab_test_installed_record() {
+            save_installed_records(
+                &[InstalledRecord {
+                    tp2: "gl5mod".to_string(),
+                    source_id: Some("kept-id".to_string()),
+                    source_ref: Some("v1/Case".to_string()),
+                    resolved_repository: Some("https://gitlab.com/Other/Sub/Mod".to_string()),
+                    archive: None,
+                }],
+                &RefsTargets {
+                    list: installed_source_refs_path(),
+                    folder: None,
+                    folder_label: None,
+                },
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn gitlab_actual_resolved_export_share_encode_decode_import_and_reload_keep_tuple() {
+            let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ambient = AmbientGuard::acquire();
+            let mut root = PromotionShareRoot::new();
+            let sharer_list = root.activate("gl5-sharer");
+            let source = crate::app::mod_source_history::source();
+            let source_text = format!(
+                "format = 2\n{}",
+                serialize_resolved_mod("gl5mod", "Chosen name", &source)
+            );
+            fs::write(sharer_list.join("mod_downloads_user.toml"), &source_text).unwrap();
+            let mut state = state_with_one_bgee_component();
+            state.step1.game_install = "BGEE".to_string();
+            state.step1.install_mode = "start_from_scratch".to_string();
+            state.step1.bgee_log_folder = sharer_list.to_string_lossy().to_string();
+            state.step1.mods_folder = sharer_list.join("mods").to_string_lossy().to_string();
+            state.step2.bgee_mods = vec![make_step2_mod("gl5mod", "Chosen name")];
+            state
+                .step2
+                .selected_source_ids
+                .insert("gl5mod".to_string(), "changed-selection".to_string());
+            state.step3.bgee_items[0].tp_file = "gl5mod/gl5mod.tp2".to_string();
+            state.step3.bgee_items[0].mod_name = "Chosen name".to_string();
+            save_gitlab_test_installed_record();
+            let code = export_modlist_share_code(&state).unwrap();
+            assert!(code.starts_with(SHARE_CODE_PREFIX));
+            let payload = decode_share_payload(&code).unwrap();
+            let exported = payload
+                .source_overrides
+                .mod_downloads_user_toml
+                .as_deref()
+                .unwrap();
+            let source_load =
+                crate::app::mod_downloads::load_mod_download_sources_from_texts("", exported, "");
+            let pinned = source_load.find_sources("gl5mod")[0].clone();
+            assert_eq!(pinned.gitlab.as_deref(), Some("Other/Sub/Mod"));
+            assert_eq!(pinned.release.as_deref(), Some("v1/Case"));
+            assert_eq!(pinned.exact_gitlab, vec!["Third/Mod".to_string()]);
+            assert_eq!(pinned.url, "https://gitlab.com/Other/Sub/Mod");
+            assert_eq!(pinned.name, source.name);
+            assert_eq!(pinned.categories, source.categories);
+            assert_eq!(pinned.source_id, "kept-id");
+            let refs_text = payload
+                .installed_refs
+                .mod_installed_refs_toml
+                .as_deref()
+                .unwrap();
+            let refs = crate::app::app_step2_update_source_refs::parse_refs_file_text(refs_text);
+            assert_eq!(
+                refs.sources.get("gl5mod").map(String::as_str),
+                Some("kept-id")
+            );
+            assert_eq!(refs.refs.get("gl5mod").map(String::as_str), Some("v1/Case"));
+            assert_eq!(
+                refs.resolved_repositories.get("gl5mod").map(String::as_str),
+                Some("https://gitlab.com/Other/Sub/Mod")
+            );
+            assert!(refs.archives.is_empty());
+            let recipient_list = root.activate("gl5-recipient");
+            let mut recipient = WizardState::default();
+            recipient.step1.bgee_log_folder = recipient_list.to_string_lossy().to_string();
+            import_modlist_share_code(&mut recipient, &code).unwrap();
+            let imported = crate::app::mod_downloads::load_mod_download_sources();
+            let restored = imported.find_sources("gl5mod")[0].clone();
+            assert_eq!(restored.gitlab, pinned.gitlab);
+            assert_eq!(restored.url, "https://gitlab.com/Other/Sub/Mod");
+            assert_eq!(restored.release, pinned.release);
+            assert_eq!(restored.source_id, pinned.source_id);
+            assert_eq!(restored.exact_gitlab, pinned.exact_gitlab);
+            assert_eq!(restored.categories, pinned.categories);
+            assert_eq!(
+                load_refs_file_at(&installed_source_refs_path()).resolved_repositories,
+                refs.resolved_repositories
+            );
+            assert!(installed_source_refs_path().starts_with(&recipient_list));
+            let lookup = crate::app::app_step2_update_source_refs::InstalledRefLookup::from_files(
+                None, refs,
+            );
+            assert_eq!(
+                lookup.source_context("gl5mod"),
+                Some((
+                    "kept-id".to_string(),
+                    "v1/Case".to_string(),
+                    Some("https://gitlab.com/Other/Sub/Mod".to_string())
+                ))
+            );
+        }
+
+        #[test]
+        fn gitlab_resolved_export_refuses_unproven_or_foreign_context() {
+            let mut state = WizardState::default();
+            state.step2.bgee_mods = vec![make_step2_mod("gl5mod", "Chosen name")];
+            let source = crate::app::mod_source_history::source();
+            let source_text = format!(
+                "format = 2\n{}",
+                serialize_resolved_mod("gl5mod", "Chosen name", &source)
+            );
+            for repository in [None, Some("https://github.com/Other/Mod")] {
+                let mut refs =
+                    crate::app::app_step2_update_source_refs::ModSourceRefsFile::default();
+                refs.refs.insert("gl5mod".to_string(), "v1".to_string());
+                refs.sources
+                    .insert("gl5mod".to_string(), "kept-id".to_string());
+                if let Some(repository) = repository {
+                    refs.resolved_repositories
+                        .insert("gl5mod".to_string(), repository.to_string());
+                }
+                let resolved =
+                    build_resolved_source_overrides_from_texts(&state, "", "", &source_text, &refs)
+                        .unwrap();
+                assert!(resolved.toml.is_none());
+                assert_eq!(resolved.unresolved, vec!["Chosen name"]);
+            }
+        }
     }
 }
 

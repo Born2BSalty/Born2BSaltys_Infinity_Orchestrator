@@ -1223,6 +1223,7 @@ mod tests {
 
     fn asset(tp_file: &str) -> Step2UpdateAsset {
         Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: tp_file.to_string(),
             label: tp_file.to_string(),

@@ -134,9 +134,20 @@ pub(crate) fn with_writable_store<T>(
 }
 
 pub(crate) fn rule_signature(source: &ModDownloadSource) -> String {
-    let repo_or_url = source.github.as_deref().map_or_else(
-        || source.url.trim().to_string(),
-        |repo| repo.trim().to_ascii_lowercase(),
+    let repo_or_url = source.gitlab.as_deref().map_or_else(
+        || {
+            source.github.as_deref().map_or_else(
+                || source.url.trim().to_string(),
+                |repo| repo.trim().to_ascii_lowercase(),
+            )
+        },
+        |repo| {
+            format!(
+                "gitlab:{}",
+                mod_downloads::normalize_gitlab_repository(repo)
+                    .unwrap_or_else(|_| repo.trim().to_string())
+            )
+        },
     );
     format!(
         "{}|{}|{}|{}|{}|{}|{}",
@@ -216,15 +227,24 @@ pub(crate) fn record_history(
     }
 }
 
+fn complete_mod_source_block(tp2: &str, source: &ModDownloadSource) -> String {
+    let header = mod_downloads::mod_header_with_categories(tp2, &source.name, &source.categories);
+    let block = mod_downloads::complete_source_block(source);
+    format!("{header}\n\n{block}\n")
+}
+
 pub(crate) fn source_from_block(tp2: &str, block: &str) -> Option<ModDownloadSource> {
-    let header = mod_downloads::template_mod_header(tp2, tp2);
-    let wrapped = format!("{header}\n\n{block}\n");
-    let loaded = mod_downloads::load_mod_download_sources_from_texts("", &wrapped, "");
-    loaded.find_sources(tp2).into_iter().next()
+    let loaded = mod_downloads::load_mod_download_sources_from_texts("", block, "");
+    loaded.find_sources(tp2).into_iter().next().or_else(|| {
+        let header = mod_downloads::template_mod_header(tp2, tp2);
+        let wrapped = format!("{header}\n\n{block}\n");
+        let loaded = mod_downloads::load_mod_download_sources_from_texts("", &wrapped, "");
+        loaded.find_sources(tp2).into_iter().next()
+    })
 }
 
 pub(crate) fn normalize_source(tp2: &str, source: &ModDownloadSource) -> ModDownloadSource {
-    let block = mod_downloads::complete_source_block(source);
+    let block = complete_mod_source_block(tp2, source);
     let mut normalized = source_from_block(tp2, &block).unwrap_or_else(|| source.clone());
     normalized.categories.clone_from(&source.categories);
     normalized
@@ -235,15 +255,57 @@ pub(crate) fn bookmark_block(
     installed_source_id: Option<&str>,
     installed_ref: Option<&str>,
 ) -> Option<(ModDownloadSource, String)> {
+    bookmark_block_with_repository(source, installed_source_id, installed_ref, None)
+}
+
+pub(crate) fn bookmark_block_with_repository(
+    source: &ModDownloadSource,
+    installed_source_id: Option<&str>,
+    installed_ref: Option<&str>,
+    resolved_repository: Option<&str>,
+) -> Option<(ModDownloadSource, String)> {
+    let mut resolved = source.clone();
+    if source.gitlab.is_some() {
+        if source.repository()?.0 != mod_downloads::RepositoryProvider::GitLab
+            || source
+                .kind
+                .as_deref()
+                .is_some_and(|kind| !kind.eq_ignore_ascii_case("gitlab"))
+        {
+            return None;
+        }
+        let url = super::app_step2_update_source_refs::canonical_resolved_repository(
+            resolved_repository?,
+        )?;
+        let repo = mod_downloads::normalize_gitlab_repository(&url).ok()?;
+        resolved.gitlab = Some(repo);
+        resolved.url = url;
+    } else if resolved_repository.is_some() {
+        return None;
+    }
+    let source = &resolved;
     let current_key = mod_downloads::normalize_source_id(&source.source_id);
     let installed_key = installed_source_id.map(mod_downloads::normalize_source_id);
-    if installed_key.as_deref() != Some(current_key.as_str()) {
+    if current_key.is_empty() || installed_key.as_deref() != Some(current_key.as_str()) {
         return None;
     }
     let installed_ref = installed_ref
         .map(str::trim)
         .filter(|value| !value.is_empty())?;
+    if source.gitlab.is_some()
+        && (installed_ref
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+            || installed_ref.starts_with('-')
+            || installed_ref.contains("..")
+            || installed_ref.contains("@{"))
+    {
+        return None;
+    }
     if let Some(sha) = crate::app::modlist_share::commit_sha_from_installed_ref(installed_ref) {
+        if source.gitlab.is_some() && sha.len() != 40 {
+            return None;
+        }
         let mut pinned = source.clone();
         pinned.commit = Some(sha.clone());
         pinned.tag = None;
@@ -278,7 +340,7 @@ pub(crate) fn bookmark_block(
 
 fn follows_releases(source: &ModDownloadSource) -> bool {
     let has_release = !trimmed(source.release.as_deref()).is_empty();
-    let channel_based = source.github.is_some()
+    let channel_based = source.repository().is_some()
         && trimmed(source.commit.as_deref()).is_empty()
         && trimmed(source.tag.as_deref()).is_empty()
         && trimmed(source.branch.as_deref()).is_empty();
@@ -305,9 +367,10 @@ pub(crate) fn add_bookmark(
     if already_bookmarked {
         return;
     }
+    let block = complete_mod_source_block(&normalized_tp2, source);
     store.bookmarks.push(BookmarkEntry {
         tp2: normalized_tp2,
-        block: mod_downloads::complete_source_block(source),
+        block,
         version: version.to_string(),
         date: date.to_string(),
     });
@@ -571,5 +634,187 @@ mod tests {
         let after = std::fs::read_to_string(&path).unwrap();
         assert_eq!(after, "not json");
         drop(guard);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn source() -> ModDownloadSource {
+    ModDownloadSource {
+        name: "Chosen name".to_string(),
+        tp2: "gl5mod".to_string(),
+        source_id: "kept-id".to_string(),
+        source_label: "Authored".to_string(),
+        kind: Some("gitlab".to_string()),
+        gitlab: Some("Primary/Mod".to_string()),
+        url: "https://gitlab.com/Primary/Mod".to_string(),
+        exact_gitlab: vec!["Other/Sub/Mod".to_string(), "Third/Mod".to_string()],
+        categories: vec!["Quest".to_string()],
+        channel: Some("stable".to_string()),
+        asset: Some("mod.zip".to_string()),
+        ..ModDownloadSource::default()
+    }
+}
+
+#[cfg(test)]
+mod gitlab_gl5_tests {
+    use super::*;
+
+    #[test]
+    fn gitlab_actual_bookmark_roundtrip_retains_alternate_identity_selectors_and_case() {
+        for reference in [
+            "v1/Case".to_string(),
+            format!("Main/Case@{}", "a".repeat(40)),
+        ] {
+            let original = source();
+            let (pinned, label) = bookmark_block_with_repository(
+                &original,
+                Some("kept-id"),
+                Some(&reference),
+                Some("https://gitlab.com/Other/Sub/Mod"),
+            )
+            .unwrap();
+            assert_eq!(pinned.gitlab.as_deref(), Some("Other/Sub/Mod"));
+            assert_eq!(pinned.source_id, original.source_id);
+            assert_eq!(pinned.exact_gitlab, original.exact_gitlab);
+            assert_eq!(pinned.name, original.name);
+            assert_eq!(pinned.categories, original.categories);
+            assert!(pinned.channel.is_none());
+            assert!(pinned.branch.is_none());
+            if reference.contains('@') {
+                assert_eq!(pinned.commit.as_deref(), Some("a".repeat(40).as_str()));
+                assert!(pinned.asset.is_none());
+            } else {
+                assert_eq!(pinned.release.as_deref(), Some(reference.as_str()));
+                assert_eq!(pinned.asset, original.asset);
+            }
+            let mut store = ModSourceHistoryStore::default();
+            add_bookmark(&mut store, "gl5mod", &pinned, &label, "2026-12-03");
+            let loaded: ModSourceHistoryStore =
+                serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+            let restored = source_from_block("gl5mod", &loaded.bookmarks[0].block).unwrap();
+            assert_eq!(restored.gitlab, pinned.gitlab);
+            assert_eq!(restored.exact_gitlab, vec!["Third/Mod".to_string()]);
+            assert_eq!(restored.url, "https://gitlab.com/Other/Sub/Mod");
+            assert_eq!(restored.source_id, "kept-id");
+            assert_eq!(restored.commit, pinned.commit);
+            assert_eq!(restored.release, pinned.release);
+            assert_eq!(restored.asset, pinned.asset);
+            assert_eq!(restored.name, pinned.name);
+            assert_eq!(restored.categories, pinned.categories);
+            assert_eq!(rule_signature(&restored), rule_signature(&pinned));
+            let normalized = normalize_source("gl5mod", &pinned);
+            assert_eq!(normalized.name, pinned.name);
+            assert_eq!(normalized.categories, pinned.categories);
+            let legacy =
+                source_from_block("gl5mod", &mod_downloads::complete_source_block(&pinned))
+                    .unwrap();
+            assert_eq!(legacy.name, "gl5mod");
+            assert_eq!(legacy.categories, Vec::<String>::new());
+            assert_eq!(rule_signature(&legacy), rule_signature(&pinned));
+        }
+    }
+
+    #[test]
+    fn gitlab_bookmark_rejects_unproven_conflicting_or_mismatched_identity() {
+        for repository in [
+            None,
+            Some("https://github.com/Other/Mod"),
+            Some("https://gitlab.com/user:pass@bad"),
+        ] {
+            assert!(
+                bookmark_block_with_repository(&source(), Some("kept-id"), Some("v1"), repository)
+                    .is_none()
+            );
+        }
+        assert!(
+            bookmark_block_with_repository(
+                &source(),
+                Some("other-id"),
+                Some("v1"),
+                Some("https://gitlab.com/Other/Mod")
+            )
+            .is_none()
+        );
+        let mut conflicting = source();
+        conflicting.kind = Some("github".to_string());
+        assert!(
+            bookmark_block_with_repository(
+                &conflicting,
+                Some("kept-id"),
+                Some("v1"),
+                Some("https://gitlab.com/Other/Mod")
+            )
+            .is_none()
+        );
+        let github = ModDownloadSource {
+            github: Some("Owner/Repo".to_string()),
+            tag: Some("v1/Case".to_string()),
+            ..ModDownloadSource::default()
+        };
+        assert_eq!(rule_signature(&github), "owner/repo||v1/Case||||");
+        let mut gitlab = source();
+        gitlab.gitlab = Some("Owner/Repo".to_string());
+        gitlab.channel = None;
+        gitlab.asset = None;
+        gitlab.tag = github.tag.clone();
+        assert_ne!(rule_signature(&github), rule_signature(&gitlab));
+    }
+}
+
+#[cfg(test)]
+mod gitlab_gl6_tests {
+    use super::*;
+
+    struct Root(PathBuf);
+    impl Drop for Root {
+        fn drop(&mut self) {
+            crate::platform_defaults::clear_config_dir_override_if(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn gitlab_gl6_history_real_disk_roundtrip_keeps_provider_pins_names_and_notes() {
+        let root =
+            Root(std::env::temp_dir().join(format!("bio_gl6_history_{}", std::process::id())));
+        fs::create_dir_all(&root.0).unwrap();
+        crate::platform_defaults::set_config_dir_override(Some(root.0.clone()));
+        let source = super::source();
+        let (pinned, label) = bookmark_block_with_repository(
+            &source,
+            Some("kept-id"),
+            Some("Feature/Case@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            Some("https://gitlab.com/Other/Sub/Mod"),
+        )
+        .unwrap();
+        let mut store = ModSourceHistoryStore::default();
+        add_bookmark(&mut store, "gl5mod", &pinned, &label, "2026-12-03");
+        let block = store.bookmarks[0].block.clone();
+        record_history(&mut store, "gl5mod", block, "My default", "2026-12-03");
+        let key = note_key("gl5mod", &rule_signature(&pinned));
+        set_note(
+            &mut store,
+            &key,
+            "Retain chosen repository",
+            "My default",
+            "2026-12-03",
+        );
+        save_store(&store).unwrap();
+        let loaded = load_store();
+        assert_eq!(loaded, store);
+        assert!(!history_path().with_extension("json.tmp").exists());
+        let restored = source_from_block("gl5mod", &loaded.bookmarks[0].block).unwrap();
+        assert_eq!(restored.gitlab.as_deref(), Some("Other/Sub/Mod"));
+        assert_eq!(restored.source_id, "kept-id");
+        assert_eq!(
+            restored.commit.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(restored.name, source.name);
+        assert_eq!(restored.categories, source.categories);
+        let mut github = restored.clone();
+        github.gitlab = None;
+        github.github = Some("Other/Sub/Mod".to_string());
+        assert_ne!(rule_signature(&github), rule_signature(&restored));
     }
 }

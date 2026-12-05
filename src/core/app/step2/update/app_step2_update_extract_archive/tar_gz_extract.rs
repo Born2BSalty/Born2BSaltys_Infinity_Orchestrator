@@ -23,15 +23,65 @@ pub fn is_tar_gz_archive(path: &Path) -> bool {
 }
 
 pub(super) fn extract_tar_gz_archive(archive_path: &Path, out_dir: &Path) -> Result<(), String> {
-    let file = fs::File::open(archive_path).map_err(|err| err.to_string())?;
+    let file = fs::File::open(archive_path).map_err(|error| {
+        format!(
+            "open TAR.GZ {} for output {}: {error}",
+            archive_path.display(),
+            out_dir.display()
+        )
+    })?;
     let decoder = GzDecoder::new(file);
     let mut archive = TarArchive::new(decoder);
-    let entries = archive.entries().map_err(|err| err.to_string())?;
+    let entries = archive.entries().map_err(|error| {
+        format!(
+            "read TAR.GZ {} for output {}: {error}",
+            archive_path.display(),
+            out_dir.display()
+        )
+    })?;
     for entry in entries {
-        let mut entry = entry.map_err(|err| err.to_string())?;
-        let unpacked = entry.unpack_in(out_dir).map_err(|err| err.to_string())?;
+        let mut entry = entry.map_err(|error| {
+            format!(
+                "read TAR.GZ member header in {} for output {}: {error}",
+                archive_path.display(),
+                out_dir.display()
+            )
+        })?;
+        let relative = entry
+            .path()
+            .map_err(|error| {
+                format!(
+                    "read TAR.GZ member name in {} for output {}: {error}",
+                    archive_path.display(),
+                    out_dir.display()
+                )
+            })?
+            .into_owned();
+        crate::mods::member_destination(out_dir, &relative)?;
+        let kind = entry.header().entry_type();
+        if !kind.is_file() && !kind.is_dir() {
+            return Err(format!(
+                "unsupported linked/special TAR.GZ member {} in {} under {}",
+                relative.display(),
+                archive_path.display(),
+                out_dir.display()
+            ));
+        }
+        let unpacked = entry.unpack_in(out_dir).map_err(|error| {
+            format!(
+                "unpack TAR.GZ member {} from {} under {}: {error}",
+                relative.display(),
+                archive_path.display(),
+                out_dir.display()
+            )
+        })?;
         if !unpacked {
-            return Err("tar entry escaped output directory".to_string());
+            return Err(format!(
+                "TAR.GZ member {} escaped output root {} in {}",
+                relative.display(),
+                out_dir.display(),
+                archive_path.display()
+            ));
         }
     }
     Ok(())

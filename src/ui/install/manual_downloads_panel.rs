@@ -124,14 +124,18 @@ fn render_grid(
                             "poppins_medium",
                             redesign_text_primary(palette),
                         );
-                        sized_label(
-                            ui,
-                            from_w,
-                            &row.from,
-                            13.0,
-                            "poppins_light",
+                        let mut source_text = egui::text::LayoutJob::simple(
+                            row.from.clone(),
+                            egui::FontId::new(13.0, egui::FontFamily::Name("poppins_light".into())),
                             redesign_text_faint(palette),
+                            from_w,
                         );
+                        source_text.wrap.max_rows = 3;
+                        ui.add_sized(
+                            egui::vec2(from_w, 18.0),
+                            egui::Label::new(source_text).wrap(),
+                        )
+                        .on_hover_text(&row.from);
                         render_status_cell(ui, palette, status_w, &row.status);
 
                         let disabled = matches!(
@@ -259,7 +263,55 @@ fn render_actions_cell(
 
 #[cfg(test)]
 mod tests {
-    use super::{capped_unmatched_list, watching_line};
+    use super::*;
+    use crate::ui::install::state_install::ManualDownloadRow;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn source_check_error_panel_renders_saved_message() {
+        let error = "gitlab.com\nsource check failed: HTTP 403: access denied while checking the pinned commit for this repository";
+        for (palette, theme) in [(ThemePalette::Dark, "dark"), (ThemePalette::Light, "light")] {
+            let state = ManualDownloadsState {
+                rows: vec![ManualDownloadRow {
+                    label: "Forgotten Armament".to_string(),
+                    tp_file: String::new(),
+                    from: error.to_string(),
+                    page_url: "https://gitlab.com/example/mod".to_string(),
+                    status: ManualRowStatus::Waiting,
+                }],
+                ..ManualDownloadsState::default()
+            };
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1100.0, 360.0))
+                .with_max_steps(12)
+                .build_state(
+                    move |ctx, fonts_ready| {
+                        if !*fonts_ready {
+                            crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
+                            *fonts_ready = true;
+                            ctx.request_repaint();
+                            return;
+                        }
+                        ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(palette));
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = render(ui, palette, &state, egui::Frame::NONE, None);
+                        });
+                    },
+                    false,
+                );
+            harness.run_steps(3);
+            harness.get_by_label(error);
+            if let Some(output) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR") {
+                let output = std::path::PathBuf::from(output);
+                std::fs::create_dir_all(&output).unwrap();
+                harness
+                    .render()
+                    .unwrap()
+                    .save(output.join(format!("source-check-error-{theme}.png")))
+                    .unwrap();
+            }
+        }
+    }
 
     #[test]
     fn watching_line_copy_with_and_without_folder() {

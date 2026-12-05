@@ -36,9 +36,7 @@ pub(crate) fn initialize(dev_mode: bool) -> AppBootstrap {
     });
     let general = loaded.general;
     let mut step1 = Step1State::from(loaded.step1);
-    if !dev_mode {
-        scrub_dev_settings(&mut step1);
-    }
+    prepare_bootstrap_staging(&mut step1, dev_mode, crate::mods::sweep_roots_in_background);
     let github_auth_login =
         match crate::app::app_step1_github_oauth::load_github_login_from_stored_token() {
             Ok(Some(login)) => login,
@@ -56,3 +54,32 @@ pub(crate) fn initialize(dev_mode: bool) -> AppBootstrap {
         github_auth_login,
     }
 }
+
+fn prepare_bootstrap_staging(
+    step1: &mut Step1State,
+    dev_mode: bool,
+    sweep: impl FnOnce(Vec<std::path::PathBuf>),
+) {
+    if !dev_mode {
+        scrub_dev_settings(step1);
+    }
+    sweep(bootstrap_staging_roots(step1));
+}
+
+fn bootstrap_staging_roots(step1: &Step1State) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    for value in [&step1.mods_folder, &step1.global_mods_folder] {
+        let value = value.trim();
+        if !value.is_empty() {
+            let root = std::path::PathBuf::from(value);
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    roots
+}
+
+#[cfg(test)]
+#[path = "app_bootstrap_staging_tests.rs"]
+mod staging_tests;

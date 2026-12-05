@@ -1305,6 +1305,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let mk = |tp: &str, src: &str, tag: &str, name: &str| Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: tp.to_string(),
             label: tp.to_string(),

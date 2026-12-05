@@ -187,11 +187,16 @@ fn handle_step2_download_source_action(
     action: Step2Action,
 ) {
     match action {
-        Step2Action::DiscoverModDownloadForks { tp2, label, repo } => {
+        Step2Action::DiscoverModDownloadForks {
+            tp2,
+            label,
+            repo,
+            provider,
+        } => {
             if crate::app::state::update_pipeline_busy(&state.step2) {
                 state.step2.scan_status = "Wait for the current check to finish".to_string();
             } else {
-                discover_mod_download_forks(state, tp2, label, &repo);
+                discover_mod_download_forks(state, tp2, label, &repo, provider);
             }
         }
         Step2Action::OpenModDownloadsUserSource => open_mod_downloads_user_source(state),
@@ -203,7 +208,9 @@ fn handle_step2_download_source_action(
                 save_source_form(state, step2_update_check_rx);
             }
         }
-        Step2Action::RequestReleaseList { repo } => request_release_list(state, &repo),
+        Step2Action::RequestReleaseList { repo, provider } => {
+            request_release_list(state, &repo, provider);
+        }
         Step2Action::SetModDownloadSource { tp2, source_id } => {
             if crate::app::state::update_pipeline_busy(&state.step2) {
                 state.step2.scan_status = "Wait for the current check to finish".to_string();
@@ -284,6 +291,22 @@ fn accept_latest_for_exact_version_misses(
         Receiver<super::app_step2_update_check_worker::Step2UpdateCheckEvent>,
     >,
 ) {
+    accept_latest_for_exact_version_misses_with_worker(
+        state,
+        step2_update_check_rx,
+        super::app_step2_update_check_worker::spawn_update_check_worker,
+    );
+}
+
+fn accept_latest_for_exact_version_misses_with_worker(
+    state: &mut WizardState,
+    step2_update_check_rx: &mut Option<
+        Receiver<super::app_step2_update_check_worker::Step2UpdateCheckEvent>,
+    >,
+    spawn: impl FnOnce(
+        Vec<super::app_step2_update_check::Step2UpdateCheckRequest>,
+    ) -> Receiver<super::app_step2_update_check_worker::Step2UpdateCheckEvent>,
+) {
     let requests = state
         .step2
         .update_selected_exact_version_retry_requests
@@ -294,8 +317,11 @@ fn accept_latest_for_exact_version_misses(
                 tp_file: request.tp_file.clone(),
                 label: request.label.clone(),
                 source_id: request.source_id.clone(),
+                provider: request.provider,
+                exact_gitlab: request.exact_gitlab.clone(),
+                gitlab_context: state.step2.repository_session.clone(),
                 repo: request.repo.clone(),
-                exact_github: Vec::new(),
+                exact_github: request.exact_github.clone(),
                 source_url: request.source_url.clone(),
                 channel: request.channel.clone(),
                 tag: request.tag.clone(),
@@ -323,7 +349,12 @@ fn accept_latest_for_exact_version_misses(
     state.step2.update_selected_check_done_count = 0;
     state.step2.update_selected_check_total_count = requests.len();
     state.step2.scan_status = format!("Checking latest fallback sources: {}", requests.len());
-    super::app_step2_update_check::start_step2_update_check(state, step2_update_check_rx, requests);
+    super::app_step2_update_check::start_step2_update_check_with_worker(
+        state,
+        step2_update_check_rx,
+        requests,
+        spawn,
+    );
 }
 
 fn open_selected_path(state: &mut WizardState, path: &str) {
@@ -332,17 +363,24 @@ fn open_selected_path(state: &mut WizardState, path: &str) {
     }
 }
 
-fn discover_mod_download_forks(state: &mut WizardState, tp2: String, label: String, repo: &str) {
+fn discover_mod_download_forks(
+    state: &mut WizardState,
+    tp2: String,
+    label: String,
+    repo: &str,
+    provider: mod_downloads::RepositoryProvider,
+) {
     state.step2.mod_download_forks_popup_open = true;
-    state.step2.mod_download_forks_popup_title = format!("Forks for {label}");
-    state.step2.mod_download_forks_popup_tp2 = tp2;
-    state.step2.mod_download_forks_popup_label = label;
+    state.step2.mod_download_forks_popup_target.title = format!("Forks for {label}");
+    state.step2.mod_download_forks_popup_target.tp2 = tp2;
+    state.step2.mod_download_forks_popup_target.label = label;
     state.step2.mod_download_forks.clear();
     state.step2.mod_download_forks_popup_error = None;
-    state.step2.forks_list = super::github_forks_list::ForksListState {
-        repo: repo.to_string(),
-        status: super::github_forks_list::ForksStatus::Loading,
-    };
+    state.step2.forks_list = super::github_forks_list::ForksListState::begin(
+        repo.to_string(),
+        provider,
+        state.step2.repository_session.clone(),
+    );
 }
 
 fn open_mod_downloads_user_source(state: &mut WizardState) {
@@ -898,20 +936,25 @@ fn bookmark_on_disk(state: &mut WizardState, tp2: &str, card_key: &str) {
         state.step2.scan_status = "Nothing to bookmark".to_string();
         return;
     };
-    if current.github.is_none() {
+    if current.repository().is_none() {
         state.step2.scan_status = "Nothing to bookmark".to_string();
         return;
     }
     let installed = super::app_step2_update_source_refs::InstalledRefLookup::load(
         state.step1.mods_folder.trim(),
     )
-    .source_id_and_ref(tp2);
-    let Some((bookmarked_source, label)) = mod_source_history::bookmark_block(
+    .source_context(tp2);
+    let Some((bookmarked_source, label)) = mod_source_history::bookmark_block_with_repository(
         &current,
-        installed.as_ref().map(|(source_id, _)| source_id.as_str()),
         installed
             .as_ref()
-            .map(|(_, source_ref)| source_ref.as_str()),
+            .map(|(source_id, _, _)| source_id.as_str()),
+        installed
+            .as_ref()
+            .map(|(_, source_ref, _)| source_ref.as_str()),
+        installed
+            .as_ref()
+            .and_then(|(_, _, repository)| repository.as_deref()),
     ) else {
         state.step2.scan_status = "Nothing to bookmark".to_string();
         return;
@@ -931,15 +974,23 @@ fn bookmark_on_disk(state: &mut WizardState, tp2: &str, card_key: &str) {
     }
 }
 
-fn request_release_list(state: &mut WizardState, repo: &str) {
+fn request_release_list(
+    state: &mut WizardState,
+    repo: &str,
+    provider: mod_downloads::RepositoryProvider,
+) {
     let repo = repo.trim();
-    if repo.is_empty() || state.github_auth_login.trim().is_empty() {
+    if repo.is_empty()
+        || (provider == mod_downloads::RepositoryProvider::GitHub
+            && state.github_auth_login.trim().is_empty())
+    {
         return;
     }
-    state.step2.versions_ui.release_list = super::github_release_list::ReleaseListState {
-        repo: repo.to_string(),
-        status: super::github_release_list::ReleaseListStatus::Loading,
-    };
+    state.step2.versions_ui.release_list = super::github_release_list::ReleaseListState::begin(
+        repo.to_string(),
+        provider,
+        state.step2.repository_session.clone(),
+    );
 }
 
 fn finish_saving_mod_download_source_editor(
@@ -1696,6 +1747,91 @@ mod tests {
     }
 
     #[test]
+    fn gitlab_gl6_versions_actual_save_promote_and_blank_name_destination_matrix() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for save_to in [
+            ModSourceEditDestination::ThisModlist,
+            ModSourceEditDestination::GlobalDefault,
+        ] {
+            for name in ["Chosen GitLab name", ""] {
+                let _ambient = AmbientGuard::acquire();
+                let _config = SourceFormConfigDirGuard::new("gitlab-gl6-dest");
+                let target = TargetDirGuard::create("gitlab-gl6-list");
+                crate::app::mod_downloads::set_active_modlist_dir(Some(target.0.clone()));
+                let global = destination_text("Global name", "Global/Repository");
+                let list = destination_text("EEex test", "List/Repository");
+                let global_path = write_destination_user(&global);
+                let list_path = target.0.join("mod_downloads_user.toml");
+                std::fs::write(&list_path, &list).unwrap();
+                let mut form = destination_form(&global, &list, save_to);
+                form.name = name.to_string();
+                form.kind = crate::app::source_form::SourceKind::GitLab;
+                form.repo = "Group/Sub/Edited".to_string();
+                form.kept.exact_github.clear();
+                form.kept.exact_gitlab = vec!["Other/Sub/Edited".to_string()];
+                let mut state = WizardState::default();
+                state.step2.versions_ui.source_form = Some(form);
+                super::handle_step2_action(
+                    &mut state,
+                    &mut None,
+                    &mut None,
+                    &mut std::collections::VecDeque::new(),
+                    &mut None,
+                    &mut None,
+                    crate::app::step2_action::Step2Action::SaveSourceForm,
+                );
+                assert!(
+                    state.step2.versions_ui.source_form.is_none(),
+                    "{}",
+                    state.step2.scan_status
+                );
+                let user_after = std::fs::read_to_string(&global_path).unwrap();
+                let list_after = std::fs::read_to_string(&list_path).unwrap();
+                let loaded = crate::app::mod_downloads::load_mod_download_sources_from_texts(
+                    "",
+                    &user_after,
+                    &list_after,
+                );
+                assert!(loaded.error.is_none(), "{:?}", loaded.error);
+                let source = loaded
+                    .resolve_source("biodestination", Some("main"))
+                    .unwrap();
+                assert_eq!(source.gitlab.as_deref(), Some("Group/Sub/Edited"));
+                assert_eq!(source.exact_gitlab, ["Other/Sub/Edited"]);
+                assert!(source.github.is_none());
+                assert_eq!(source.release.as_deref(), Some("v3"));
+                assert_eq!(source.asset.as_deref(), Some("payload.zip"));
+                assert_eq!(source.aliases, ["destination-alias"]);
+                assert_eq!(source.config_files, ["config/settings.ini"]);
+                assert_eq!(source.subdir_require.as_deref(), Some("required-folder"));
+                assert!(
+                    source
+                        .categories
+                        .iter()
+                        .any(|value| value == "Edited category")
+                );
+                if !name.is_empty() {
+                    assert_eq!(loaded.mod_name("biodestination").as_deref(), Some(name));
+                }
+                if save_to == ModSourceEditDestination::GlobalDefault {
+                    assert_eq!(promotion_entries(&list_after), Vec::<toml::Value>::new());
+                } else {
+                    assert_eq!(user_after, global);
+                    assert_eq!(
+                        promotion_entries(&list_after)[0]["sources"]
+                            .as_array()
+                            .unwrap()
+                            .len(),
+                        2
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn source_form_selected_destination_receives_name_and_source_fields() {
         let _lock = AMBIENT_TEST_LOCK
             .lock()
@@ -2131,6 +2267,11 @@ mod tests {
             .step2
             .update_selected_exact_version_retry_requests
             .push(crate::app::state::Step2UpdateRetryRequest {
+                provider: None,
+                exact_github: Vec::new(),
+                exact_gitlab: Vec::new(),
+                release: None,
+                requested_version: None,
                 game_tab: "BGEE".to_string(),
                 tp_file: "setup-buffbot.tp2".to_string(),
                 label: "buffbot".to_string(),
@@ -3196,6 +3337,7 @@ mod tests {
 
     fn eefixpack_asset(tag: &str) -> crate::app::state::Step2UpdateAsset {
         crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: "EEFixPack/setup-EEFixPack.tp2".to_string(),
             label: "EEFixPack".to_string(),
@@ -3384,5 +3526,57 @@ mod tests {
             loaded.mod_name("biodestination").as_deref(),
             Some("EEex test")
         );
+    }
+}
+
+#[cfg(test)]
+mod gitlab_gl5_tests {
+    use super::*;
+
+    #[test]
+    fn gitlab_actual_explicit_latest_dispatch_clears_only_the_exact_version_pins() {
+        let mut state = WizardState::default();
+        state
+            .step2
+            .update_selected_exact_version_retry_requests
+            .push(crate::app::state::Step2UpdateRetryRequest {
+                provider: Some(crate::app::mod_downloads::RepositoryProvider::GitLab),
+                exact_gitlab: vec!["Other/Sub/Mod".to_string()],
+                exact_github: vec!["Legacy/Other".to_string()],
+                game_tab: "BGEE".to_string(),
+                tp_file: "gl5mod".to_string(),
+                label: "Chosen".to_string(),
+                source_id: "kept-id".to_string(),
+                repo: "Primary/Mod".to_string(),
+                source_url: "https://gitlab.com/Primary/Mod".to_string(),
+                channel: Some("stable".to_string()),
+                tag: None,
+                commit: None,
+                branch: None,
+                release: Some("v1/Case".to_string()),
+                asset: Some("mod.zip".to_string()),
+                pkg: Some("*.zip".to_string()),
+                requested_version: Some("1.2".to_string()),
+            });
+        let mut rx = None;
+        accept_latest_for_exact_version_misses_with_worker(&mut state, &mut rx, |requests| {
+            assert_eq!(requests.len(), 1);
+            let request = &requests[0];
+            assert!(request.release.is_none());
+            assert!(request.requested_version.is_none());
+            assert_eq!(request.exact_gitlab, vec!["Other/Sub/Mod"]);
+            assert_eq!(request.exact_github, vec!["Legacy/Other"]);
+            assert_eq!(request.repo, "Primary/Mod");
+            assert_eq!(request.source_id, "kept-id");
+            assert_eq!(request.asset.as_deref(), Some("mod.zip"));
+            assert_eq!(request.pkg.as_deref(), Some("*.zip"));
+            std::sync::mpsc::channel().1
+        });
+        assert_eq!(
+            state.step2.update_selected_exact_version_retry_requests,
+            Vec::<crate::app::state::Step2UpdateRetryRequest>::new()
+        );
+        assert!(state.step2.update_selected_merge_latest_fallback);
+        assert!(rx.is_some());
     }
 }
