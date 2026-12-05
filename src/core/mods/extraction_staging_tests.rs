@@ -102,7 +102,10 @@ impl Drop for Fixture {
     }
 }
 
-use super::{Fixture, StagingJob, abandon, discovery_fixture, should_scan_path, sweep_abandoned};
+use super::{
+    Fixture, StagingJob, abandon, discovery_fixture, exclusive_job_path, should_scan_path,
+    sweep_abandoned,
+};
 use std::io;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -181,6 +184,36 @@ fn collision_never_reuses_foreign_owned_or_retained_candidates() {
 }
 
 #[test]
+fn another_jobs_last_cleanup_does_not_prevent_exclusive_creation() {
+    let fixture = Fixture::new("parent-race");
+    let mods = fixture.dir("mods");
+    let first = StagingJob::create_inner(
+        &mods,
+        "first",
+        Path::new("a.zip"),
+        ["j_000000000001".to_string()],
+        |_| Ok(()),
+    )
+    .unwrap();
+    let parent = first.path().parent().unwrap().to_path_buf();
+    let candidates =
+        std::iter::once("j_000000000001".to_string()).chain(std::iter::once_with(|| {
+            first.finish().unwrap();
+            assert!(!parent.exists());
+            "j_000000000002".to_string()
+        }));
+    let created = exclusive_job_path(&parent, candidates).unwrap();
+    let sibling = StagingJob::create(&mods, "sibling", Path::new("a.zip")).unwrap();
+    assert_eq!(created.file_name().unwrap(), "j_000000000002");
+    assert!(sweep_abandoned(&mods).unwrap().preserved.contains(&created));
+    assert!(sibling.path().exists());
+    fs::remove_dir(&created).unwrap();
+    sibling.finish().unwrap();
+    assert!(!parent.exists());
+    fixture.finish();
+}
+
+#[test]
 fn setup_error_and_unwind_remove_owned_job_and_preserve_sibling() {
     let fixture = Fixture::new("setup-lifecycle");
     let mods = fixture.dir("mods");
@@ -235,7 +268,7 @@ fn simultaneous_jobs_and_unwind_preserve_active_sibling() {
     second.finish().unwrap();
     assert!(!mods.join(".bio-tmp").exists());
     assert!(!mods.join(".bio-tmp.lock").exists());
-    assert!(fixture.root.join(".bio-tmp.lock").is_file());
+    assert!(!fixture.root.join(".bio-tmp.lock").exists());
     fixture.finish();
 }
 
@@ -248,9 +281,18 @@ fn cleanup_failure_reports_exact_retained_path_without_deleting_siblings() {
     let retained = job.path().to_path_buf();
     let locked = job.payload().join("locked-member");
     fs::write(&locked, b"locked").unwrap();
+    let mut recovery = StagingJob::create(&mods, "recovery", Path::new("recover.zip")).unwrap();
+    recovery.retain("backup must survive").unwrap();
+    let recovery = abandon(recovery);
+    let recovery_record = fs::read(recovery.join("recovery.txt")).unwrap();
+    let owner = fs::read(retained.join("owner.json")).unwrap();
     let error = job
         .finish_with(|path, directory| {
             if path == locked {
+                let report = sweep_abandoned(&mods).unwrap();
+                assert_eq!(report.removed, [] as [PathBuf; 0]);
+                assert!(report.preserved.contains(&retained));
+                assert!(report.preserved.contains(&recovery));
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "injected sharing denial",
@@ -265,8 +307,23 @@ fn cleanup_failure_reports_exact_retained_path_without_deleting_siblings() {
     assert_eq!(error.retained_path, retained);
     assert!(error.to_string().contains("injected sharing denial"));
     assert!(error.to_string().contains(&retained.display().to_string()));
-    assert_eq!(fs::read(sibling).unwrap(), b"keep");
+    assert_eq!(fs::read(&sibling).unwrap(), b"keep");
     assert_eq!(fs::read(locked).unwrap(), b"locked");
+    assert_eq!(fs::read(retained.join("owner.json")).unwrap(), owner);
+    assert_eq!(
+        fs::read(retained.join("lease")).unwrap(),
+        b"BIO-STAGING-LEASE-1\n"
+    );
+    assert_eq!(
+        sweep_abandoned(&mods).unwrap().removed.as_slice(),
+        std::slice::from_ref(&retained)
+    );
+    assert!(!retained.exists());
+    assert_eq!(fs::read(sibling).unwrap(), b"keep");
+    assert_eq!(
+        fs::read(recovery.join("recovery.txt")).unwrap(),
+        recovery_record
+    );
     fixture.finish();
 }
 
@@ -298,7 +355,7 @@ fn sweep_removes_only_proven_abandoned_disposable_jobs() {
 }
 
 #[test]
-fn sweep_does_not_create_unknown_roots_or_overwrite_foreign_control() {
+fn jobs_and_sweeps_leave_legacy_locks_alone_and_do_not_create_unknown_roots() {
     let fixture = Fixture::new("missing-sweep");
     let missing = fixture.root.join("missing");
     assert_eq!(
@@ -307,9 +364,14 @@ fn sweep_does_not_create_unknown_roots_or_overwrite_foreign_control() {
     );
     assert!(!missing.exists());
     let mods = fixture.dir("mods");
-    let lock = fixture.file(".bio-tmp.lock", b"foreign contents");
-    assert!(StagingJob::create(&mods, "blocked", Path::new("a.zip")).is_err());
-    assert_eq!(fs::read(lock).unwrap(), b"foreign contents");
+    let profile_lock = fixture.file(".bio-tmp.lock", b"legacy profile bytes");
+    let mods_lock = fixture.file("mods/.bio-tmp.lock", b"legacy Mods bytes");
+    let live = StagingJob::create(&mods, "live", Path::new("a.zip")).unwrap();
+    let stale = abandon(StagingJob::create(&mods, "stale", Path::new("a.zip")).unwrap());
+    assert_eq!(sweep_abandoned(&mods).unwrap().removed, [stale]);
+    live.finish().unwrap();
+    assert_eq!(fs::read(profile_lock).unwrap(), b"legacy profile bytes");
+    assert_eq!(fs::read(mods_lock).unwrap(), b"legacy Mods bytes");
     assert!(!mods.join(".bio-tmp").exists());
     fixture.finish();
 }
@@ -401,7 +463,6 @@ fn independent_process_lease_blocks_sweep_until_owner_exits() {
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &filter, "--nocapture"])
             .env("BIO_STAGING_CHILD_ROOT", &mods)
-            .env("BIO_STAGING_CHILD_APPDATA", &fixture.root)
             .env("BIO_STAGING_CHILD_READY", &ready)
             .env("BIO_STAGING_CHILD_RELEASE", &release)
             .current_dir(&fixture.root)
@@ -451,9 +512,6 @@ fn child_process_lease_helper() {
     let ready = PathBuf::from(std::env::var_os("BIO_STAGING_CHILD_READY").unwrap());
     let release = PathBuf::from(std::env::var_os("BIO_STAGING_CHILD_RELEASE").unwrap());
     let root = PathBuf::from(root);
-    let appdata = PathBuf::from(std::env::var_os("BIO_STAGING_CHILD_APPDATA").unwrap());
-    assert_eq!(ready.parent(), Some(appdata.as_path()));
-    crate::platform_defaults::set_config_dir_override(Some(appdata));
     assert!(
         ready
             .parent()

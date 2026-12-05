@@ -10,7 +10,8 @@ use serde::de::DeserializeOwned;
 const API_ROOT: &str = "https://gitlab.com/api/v4";
 const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
 const PAGE_SIZE: usize = 100;
-const MAX_RETRIES: usize = 2;
+pub(super) const RATE_LIMIT_HEADERS: [&str; 3] =
+    ["RateLimit-Reset", "RateLimit-ResetTime", "Retry-After"];
 
 pub(crate) struct GitLabHttpRequest<'a> {
     pub(crate) url: &'a str,
@@ -72,8 +73,8 @@ impl GitLabTransport for UreqGitLabTransport {
             Err(ureq::Error::Transport(_)) => return Err("GitLab transport failed".to_string()),
         };
         let status = response.status();
-        let headers = ["X-Next-Page", "Retry-After"]
-            .into_iter()
+        let headers = std::iter::once("X-Next-Page")
+            .chain(RATE_LIMIT_HEADERS)
             .filter_map(|name| {
                 response
                     .header(name)
@@ -81,6 +82,13 @@ impl GitLabTransport for UreqGitLabTransport {
             })
             .collect();
         let mut body = Vec::new();
+        if status == 429 {
+            return Ok(GitLabHttpResponse {
+                status,
+                headers,
+                body,
+            });
+        }
         response
             .into_reader()
             .take(MAX_BODY_BYTES + 1)
@@ -229,29 +237,26 @@ impl<'a, T: GitLabTransport, C: GitLabClock> GitLabClient<'a, T, C> {
         if !gitlab_bearer_allowed(&url) {
             return Err("Unapproved GitLab API endpoint".to_string());
         }
-        for attempt in 0..=MAX_RETRIES {
-            if self.clock.cancelled() {
-                return Err("GitLab request canceled".to_string());
-            }
-            let response = self.transport.get(&GitLabHttpRequest {
-                url: &url,
-                bearer: self.token,
-            })?;
-            if self.clock.cancelled() {
-                return Err("GitLab request canceled".to_string());
-            }
-            if u64::try_from(response.body.len()).unwrap_or(u64::MAX) > MAX_BODY_BYTES {
-                return Err("GitLab response exceeds the size limit".to_string());
-            }
-            if response.status != 429 || attempt == MAX_RETRIES {
-                return Ok(response);
-            }
-            let seconds = retry_after(response.header("Retry-After"), self.clock.now_unix())?;
-            if !self.clock.wait(Duration::from_secs(seconds)) {
-                return Err("GitLab request canceled".to_string());
-            }
+        if self.clock.cancelled() {
+            return Err("GitLab request canceled".to_string());
         }
-        Err("GitLab rate limit exceeded".to_string())
+        let response = self.transport.get(&GitLabHttpRequest {
+            url: &url,
+            bearer: self.token,
+        })?;
+        if self.clock.cancelled() {
+            return Err("GitLab request canceled".to_string());
+        }
+        if response.status == 429 {
+            return Err(rate_limit_error(
+                |name| response.header(name),
+                self.clock.now_unix(),
+            ));
+        }
+        if u64::try_from(response.body.len()).unwrap_or(u64::MAX) > MAX_BODY_BYTES {
+            return Err("GitLab response exceeds the size limit".to_string());
+        }
+        Ok(response)
     }
 }
 
@@ -271,22 +276,38 @@ fn parse_json<V: DeserializeOwned>(body: &[u8]) -> Result<V, String> {
     serde_json::from_slice(body).map_err(|_| "Invalid GitLab API response".to_string())
 }
 
-pub(crate) fn retry_after(value: Option<&str>, now: i64) -> Result<u64, String> {
-    let seconds = value
-        .map_or(Some(60), |value| {
-            value.trim().parse::<u64>().ok().or_else(|| {
-                chrono::DateTime::parse_from_rfc2822(value)
-                    .ok()
-                    .and_then(|date| {
-                        u64::try_from(date.timestamp().saturating_sub(now).max(0)).ok()
-                    })
-            })
-        })
-        .ok_or_else(|| "GitLab returned an invalid retry delay".to_string())?;
-    if seconds > 60 {
-        return Err("GitLab rate limit requires waiting longer; try again later".to_string());
-    }
-    Ok(seconds.max(1))
+pub(super) fn rate_limit_error<'a>(header: impl Fn(&str) -> Option<&'a str>, now: i64) -> String {
+    let future_time =
+        |epoch| chrono::DateTime::from_timestamp(epoch, 0).filter(|time| time.timestamp() >= now);
+    let http_date = |value: &str| {
+        chrono::DateTime::parse_from_rfc2822(value.trim())
+            .ok()
+            .and_then(|date| future_time(date.timestamp()))
+    };
+    let reset = header("RateLimit-Reset")
+        .and_then(|value| value.trim().parse().ok())
+        .and_then(future_time)
+        .or_else(|| header("RateLimit-ResetTime").and_then(http_date))
+        .or_else(|| {
+            let value = header("Retry-After")?;
+            value
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .and_then(|delay| now.checked_add(delay))
+                .and_then(future_time)
+                .or_else(|| http_date(value))
+        });
+    reset.map_or_else(
+        || "GitLab rate limit exceeded (HTTP 429). Try again later.".to_string(),
+        |time| {
+            let local = time.with_timezone(&chrono::Local);
+            format!(
+                "GitLab rate limit exceeded (HTTP 429). Resets at {}.",
+                local.format("%Y-%m-%d %H:%M local")
+            )
+        },
+    )
 }
 
 fn require_success(status: u16) -> Result<(), String> {
@@ -296,7 +317,6 @@ fn require_success(status: u16) -> Result<(), String> {
         401 => Err("GitLab authentication expired or was rejected; reconnect".to_string()),
         403 => Err("GitLab access denied; check account permissions".to_string()),
         404 => Err("GitLab resource not found or inaccessible to this account".to_string()),
-        429 => Err("GitLab rate limit exceeded; try again later".to_string()),
         _ => Err(format!("GitLab API returned status {status}")),
     }
 }
@@ -512,7 +532,6 @@ pub(super) mod gitlab_backend {
 
     pub(in crate::app) struct Clock {
         pub(in crate::app) canceled: Cell<bool>,
-        pub(in crate::app) cancel_wait: Cell<bool>,
         pub(in crate::app) waits: RefCell<Vec<Duration>>,
     }
 
@@ -520,7 +539,6 @@ pub(super) mod gitlab_backend {
         fn default() -> Self {
             Self {
                 canceled: Cell::new(false),
-                cancel_wait: Cell::new(false),
                 waits: RefCell::new(Vec::new()),
             }
         }
@@ -533,9 +551,6 @@ pub(super) mod gitlab_backend {
 
         fn wait(&self, duration: Duration) -> bool {
             self.waits.borrow_mut().push(duration);
-            if self.cancel_wait.get() {
-                self.canceled.set(true);
-            }
             !self.canceled.get()
         }
 
@@ -744,51 +759,52 @@ pub(super) mod gitlab_backend {
     }
 
     #[test]
-    fn retry_after_numeric_date_and_missing_use_fake_clock() {
-        for (header, expected) in [
-            (Some("3"), 3),
-            (Some("Thu, 01 Jan 1970 00:17:00 GMT"), 20),
-            (None, 60),
+    fn rate_limit_reports_known_reset_without_waiting_or_retrying() {
+        for (headers, timestamp) in [
+            (
+                &[("RateLimit-Reset", "1061"), ("Retry-After", "3")][..],
+                Some(1061),
+            ),
+            (
+                &[("RateLimit-ResetTime", "Thu, 01 Jan 1970 00:17:00 GMT")][..],
+                Some(1020),
+            ),
+            (&[("Retry-After", "3")][..], Some(1003)),
+            (
+                &[("Retry-After", "Thu, 01 Jan 1970 00:17:00 GMT")][..],
+                Some(1020),
+            ),
+            (
+                &[("RateLimit-Reset", "999"), ("Retry-After", "invalid")][..],
+                None,
+            ),
+            (&[][..], None),
         ] {
             let fixture = Fixture::default();
             let clock = Clock::default();
-            let headers = header.map_or_default(|value| vec![("Retry-After", value)]);
-            fixture.reply("/user", 429, b"", &headers);
-            fixture.json("/user", &json!({"id": 1}));
+            fixture.reply("/user", 429, b"", headers);
             let client = GitLabClient::new(&fixture, &clock, None).unwrap();
-            assert!(client.get_json::<Value>("/user").is_ok());
-            assert_eq!(*clock.waits.borrow(), vec![Duration::from_secs(expected)]);
-            assert_eq!(fixture.calls.borrow().len(), 2);
+            let error = client.get_json::<Value>("/user").unwrap_err();
+            assert!(error.contains("rate limit exceeded (HTTP 429)"));
+            if let Some(timestamp) = timestamp {
+                let local = chrono::DateTime::from_timestamp(timestamp, 0)
+                    .unwrap()
+                    .with_timezone(&chrono::Local);
+                assert!(error.contains(&format!(
+                    "Resets at {}.",
+                    local.format("%Y-%m-%d %H:%M local")
+                )));
+            } else {
+                assert!(error.ends_with("Try again later."));
+            }
+            assert!(clock.waits.borrow().is_empty());
+            assert_eq!(fixture.calls.borrow().len(), 1);
             fixture.finish();
         }
     }
 
     #[test]
-    fn retry_limits_and_invalid_delays_stop_without_real_waits() {
-        let fixture = Fixture::default();
-        let clock = Clock::default();
-        let client = GitLabClient::new(&fixture, &clock, None).unwrap();
-        for _ in 0..3 {
-            fixture.reply("/user", 429, b"", &[("Retry-After", "1")]);
-        }
-        assert!(
-            client
-                .get_json::<Value>("/user")
-                .unwrap_err()
-                .contains("rate limit exceeded")
-        );
-        assert_eq!(clock.waits.borrow().len(), 2);
-        for delay in ["61", "invalid"] {
-            fixture.reply("/user", 429, b"", &[("Retry-After", delay)]);
-            assert!(client.get_json::<Value>("/user").is_err());
-        }
-        assert_eq!(fixture.calls.borrow().len(), 5);
-        assert_eq!(clock.waits.borrow().len(), 2);
-        fixture.finish();
-    }
-
-    #[test]
-    fn cancellation_before_request_and_during_retry_prevents_further_requests() {
+    fn cancellation_before_request_prevents_transport() {
         let fixture = Fixture::default();
         let clock = Clock::default();
         let client = GitLabClient::new(&fixture, &clock, None).unwrap();
@@ -800,17 +816,6 @@ pub(super) mod gitlab_backend {
                 .contains("canceled")
         );
         assert!(fixture.calls.borrow().is_empty());
-        clock.canceled.set(false);
-        clock.cancel_wait.set(true);
-        fixture.reply("/user", 429, b"", &[("Retry-After", "1")]);
-        assert!(
-            client
-                .get_json::<Value>("/user")
-                .unwrap_err()
-                .contains("canceled")
-        );
-        assert_eq!(fixture.calls.borrow().len(), 1);
-        assert_eq!(clock.waits.borrow().len(), 1);
         fixture.finish();
     }
 

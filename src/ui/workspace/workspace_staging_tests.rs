@@ -3,32 +3,17 @@ use crate::mods::{Fixture, StagingJob, abandon};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-fn wait_for_background_sweep(job: &Path, config: &Path) {
+fn wait_for_background_sweep(root: &Path) {
+    let namespace = root.join(".bio-tmp");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while job.exists() {
+    while namespace.exists() {
         assert!(
             Instant::now() < deadline,
             "workspace hook did not sweep {}",
-            job.display()
+            namespace.display()
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let lock = std::fs::File::options()
-        .read(true)
-        .write(true)
-        .open(config.join(".bio-tmp.lock"))
-        .unwrap();
-    loop {
-        if lock.try_lock().is_ok() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "workspace sweep did not release root lock"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    lock.unlock().unwrap();
 }
 
 fn open_fixture(
@@ -89,7 +74,9 @@ fn workspace_cold_load_sweeps_final_global_or_scratch_root_only() {
             (&scratch, &scratch_job, &global_job)
         };
         assert_eq!(Path::new(&state.step1.mods_folder), selected);
-        wait_for_background_sweep(removed, &fixture.root);
+        wait_for_background_sweep(selected);
+        assert!(!removed.exists());
+        assert!(!fixture.root.join(".bio-tmp.lock").exists());
         assert!(preserved.exists());
         assert!(!fixture.root.join("destination/mods/.bio-tmp.lock").exists());
         fixture.finish();

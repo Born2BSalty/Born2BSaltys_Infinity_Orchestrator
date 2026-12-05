@@ -8,12 +8,10 @@ use std::hash::BuildHasher;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 const NAMESPACE: &str = ".bio-tmp";
-const ROOT_MAGIC: &[u8] = b"BIO-STAGING-ROOT-1\n";
 const LEASE_MAGIC: &[u8] = b"BIO-STAGING-LEASE-1\n";
 const MAX_CANDIDATES: usize = 64;
 const MAX_CONTROL_BYTES: usize = 65_536;
@@ -50,90 +48,12 @@ pub(crate) struct SweepReport {
     pub(crate) warnings: Vec<String>,
 }
 
-fn coordination_path() -> Result<PathBuf, String> {
-    let base = crate::platform_defaults::app_config_dir()
-        .ok_or_else(|| "BIO application-data location unavailable".to_string())?;
-    Ok(resolve_replacement_path(&base)?.join(".bio-tmp.lock"))
-}
-
-#[derive(Debug)]
-struct RootGate {
-    _file: File,
-}
-
-impl RootGate {
-    fn acquire(root: &Path, coordination: &Path, create: bool) -> Result<Self, String> {
-        require_dir(root)?;
-        let parent = coordination
-            .parent()
-            .ok_or_else(|| "missing coordination parent".to_string())?;
-        if create {
-            fs::create_dir_all(parent)
-                .map_err(|error| context("create application-data directory", parent, &error))?;
-        }
-        require_dir(parent)?;
-        let path = coordination.to_path_buf();
-        let opened = if create {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path)
-        } else {
-            Err(io::Error::from(io::ErrorKind::AlreadyExists))
-        };
-        let (mut file, created) = match opened {
-            Ok(file) => (file, true),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                require_file(&path)?;
-                (
-                    OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&path)
-                        .map_err(|error| context("open root coordination", &path, &error))?,
-                    false,
-                )
-            }
-            Err(error) => return Err(context("create root coordination", &path, &error)),
-        };
-        lock_promptly(&file, &path)?;
-        if created {
-            file.write_all(ROOT_MAGIC)
-                .and_then(|()| file.sync_all())
-                .map_err(|error| context("initialize root coordination", &path, &error))?;
-        } else if read_control_file(&mut file, &path)? != ROOT_MAGIC {
-            return Err(format!(
-                "unknown staging root coordination contents: {}",
-                path.display()
-            ));
-        }
-        require_file(&path)?;
-        Ok(Self { _file: file })
-    }
-}
-
-fn lock_promptly(file: &File, path: &Path) -> Result<(), String> {
-    for _ in 0..50 {
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
-            Err(TryLockError::Error(error)) => {
-                return Err(context("lock staging ownership", path, &error));
-            }
-        }
-    }
-    Err(format!("staging ownership lock busy: {}", path.display()))
-}
-
 #[derive(Debug)]
 pub(crate) struct StagingJob {
     root: PathBuf,
-    coordination: PathBuf,
     job_path: PathBuf,
     payload: PathBuf,
     lease: Option<File>,
-    creation_gate: Option<RootGate>,
     owner_bytes: Option<Vec<u8>>,
     retained: bool,
     finished: bool,
@@ -163,28 +83,18 @@ impl StagingJob {
         let root = fs::canonicalize(root)
             .map_err(|error| context("resolve captured Mods Folder", root, &error))?;
         require_dir(&root)?;
-        let coordination = coordination_path()?;
-        let gate = RootGate::acquire(&root, &coordination, true)?;
         let parent = root.join(NAMESPACE);
-        match fs::create_dir(&parent) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => require_dir(&parent)?,
-            Err(error) => return Err(context("create staging namespace", &parent, &error)),
-        }
         let job_path = exclusive_job_path(&parent, candidates)?;
         let mut job = Self {
             root,
-            coordination,
             payload: job_path.join("p"),
             job_path,
             lease: None,
-            creation_gate: Some(gate),
             owner_bytes: None,
             retained: false,
             finished: false,
         };
         let initialized = job.initialize(identity, archive, setup);
-        drop(job.creation_gate.take());
         if let Err(error) = initialized {
             return match job.finish() {
                 Ok(()) => Err(error),
@@ -208,7 +118,9 @@ impl StagingJob {
             .create_new(true)
             .open(&lease_path)
             .map_err(|error| context("create job lease", &lease_path, &error))?;
-        lock_promptly(&lease, &lease_path)?;
+        lease
+            .try_lock()
+            .map_err(|error| format!("lock staging ownership {}: {error}", lease_path.display()))?;
         lease
             .write_all(LEASE_MAGIC)
             .and_then(|()| lease.sync_all())
@@ -245,25 +157,13 @@ impl StagingJob {
         &self.job_path
     }
 
-    pub(crate) fn with_root_gate<T>(
-        &self,
-        action: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String> {
-        let _gate = RootGate::acquire(&self.root, &self.coordination, false)?;
-        require_dir(&self.root.join(NAMESPACE))?;
-        require_dir(&self.job_path)?;
-        action()
-    }
-
     pub(crate) fn validate_replacement_candidate(&self, candidate: &Path) -> Result<(), String> {
         let namespace = self.root.join(NAMESPACE);
-        let coordination = self.coordination.clone();
         let refusal = |reason: String| {
             format!(
-                "refusing replacement candidate {}; protected staging namespace {} and coordination {}: {reason}",
+                "refusing replacement candidate {}; protected staging namespace {}: {reason}",
                 candidate.display(),
-                namespace.display(),
-                coordination.display()
+                namespace.display()
             )
         };
         if candidate.components().any(|component| {
@@ -273,12 +173,9 @@ impl StagingJob {
             return Err(refusal("reserved staging component".to_string()));
         }
         let resolved = resolve_replacement_path(candidate).map_err(refusal)?;
-        if [&namespace, &coordination]
-            .into_iter()
-            .any(|protected| path_within(&resolved, protected) || path_within(protected, &resolved))
-        {
+        if path_within(&resolved, &namespace) || path_within(&namespace, &resolved) {
             return Err(refusal(format!(
-                "resolved candidate {} overlaps protected control paths",
+                "resolved candidate {} overlaps the protected staging namespace",
                 resolved.display()
             )));
         }
@@ -286,24 +183,19 @@ impl StagingJob {
     }
 
     pub(crate) fn validate_promotion_source(&self, source: &Path) -> Result<(), String> {
-        let prepared = self.job_path.join("prepared");
         let resolved = require_dir(source).and_then(|()| {
             fs::canonicalize(source)
                 .map_err(|error| context("resolve owned promotion source", source, &error))
         })?;
-        if path_within(&resolved, &self.payload)
-            || (path_within(&resolved, &prepared) && path_within(&prepared, &resolved))
-        {
+        if path_within(&resolved, &self.payload) {
             Ok(())
         } else {
             Err(format!(
-                "refusing promotion source {}; resolved {}; expected owned payload {} or prepared {}; protected staging namespace {} and coordination {}",
+                "refusing promotion source {}; resolved {}; expected owned payload {}; protected staging namespace {}",
                 source.display(),
                 resolved.display(),
                 self.payload.display(),
-                prepared.display(),
-                self.root.join(NAMESPACE).display(),
-                self.coordination.display()
+                self.root.join(NAMESPACE).display()
             ))
         }
     }
@@ -378,14 +270,9 @@ impl StagingJob {
         &mut self,
         remove: &mut impl FnMut(&Path, bool) -> io::Result<()>,
     ) -> Result<(), String> {
-        drop(self.creation_gate.take());
-        let _gate = RootGate::acquire(&self.root, &self.coordination, false)?;
         require_dir(&self.root.join(NAMESPACE))?;
         require_dir(&self.job_path)?;
-        if self.retained
-            || entry_exists(&self.job_path.join("retain"))?
-            || entry_exists(&self.job_path.join("recovery.txt"))?
-        {
+        if self.retained || has_recovery(&self.job_path)? {
             return Err("recovery retention is active; inspect recovery.txt and preserve surviving mod trees".to_string());
         }
         if let Some(expected) = &self.owner_bytes
@@ -394,8 +281,11 @@ impl StagingJob {
             return Err("staging owner identity changed".to_string());
         }
         validate_tree(&self.job_path, 0)?;
-        drop(self.lease.take());
-        remove_tree(&self.job_path, remove, 0)?;
+        if let Some(lease) = self.lease.take() {
+            remove_leased_job(&self.job_path, lease, remove)?;
+        } else {
+            remove_tree(&self.job_path, remove, 0)?;
+        }
         remove_empty_parent(&self.root.join(NAMESPACE))
     }
 }
@@ -430,10 +320,23 @@ fn exclusive_job_path(
         if !valid_id(&id) {
             return Err(format!("invalid compact staging candidate: {id}"));
         }
+        match fs::create_dir(parent) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !directory_exists(parent)? {
+                    continue;
+                }
+            }
+            Err(error) => return Err(context("create staging namespace", parent, &error)),
+        }
         let candidate = parent.join(id);
         match fs::create_dir(&candidate) {
             Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+                ) => {}
             Err(error) => {
                 return Err(context(
                     "exclusively create staging job",
@@ -444,7 +347,7 @@ fn exclusive_job_path(
         }
     }
     Err(format!(
-        "compact staging ID collision retry exhausted under {}",
+        "compact staging creation retry exhausted under {}",
         parent.display()
     ))
 }
@@ -552,6 +455,18 @@ fn require_dir(path: &Path) -> Result<(), String> {
     }
 }
 
+fn directory_exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !is_reparse(&metadata) => Ok(true),
+        Ok(_) => Err(format!(
+            "expected ordinary staging directory, refusing linked/reparse objects: {}",
+            path.display()
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(context("inspect staging directory", path, &error)),
+    }
+}
+
 fn require_file(path: &Path) -> Result<(), String> {
     if ordinary_metadata(path)?.is_file() {
         Ok(())
@@ -655,8 +570,39 @@ fn remove_tree(
         .map_err(|error| context("remove owned staging entry", path, &error))
 }
 
+fn remove_leased_job(
+    path: &Path,
+    lease: File,
+    remove: &mut impl FnMut(&Path, bool) -> io::Result<()>,
+) -> Result<(), String> {
+    for entry in
+        fs::read_dir(path).map_err(|error| context("list leased staging job", path, &error))?
+    {
+        let entry = entry.map_err(|error| context("read leased staging entry", path, &error))?;
+        if entry.file_name() != "lease" && entry.file_name() != "owner.json" {
+            remove_tree(&entry.path(), remove, 1)?;
+        }
+    }
+    let lease_path = path.join("lease");
+    lease
+        .set_len(0)
+        .and_then(|()| lease.sync_all())
+        .map_err(|error| context("retire staging lease", &lease_path, &error))?;
+    drop(lease);
+    for control in [path.join("owner.json"), lease_path] {
+        if entry_exists(&control)? {
+            require_file(&control)?;
+            remove(&control, false)
+                .map_err(|error| context("remove retired staging control", &control, &error))?;
+        }
+    }
+    remove(path, true).map_err(|error| context("remove retired staging job", path, &error))
+}
+
 fn remove_empty_parent(path: &Path) -> Result<(), String> {
-    require_dir(path)?;
+    if !directory_exists(path)? {
+        return Ok(());
+    }
     match fs::remove_dir(path) {
         Ok(()) => Ok(()),
         Err(error)
@@ -670,10 +616,6 @@ fn remove_empty_parent(path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn sweep_abandoned(root: &Path) -> Result<SweepReport, String> {
-    sweep_abandoned_at(root, &coordination_path()?)
-}
-
-fn sweep_abandoned_at(root: &Path, coordination: &Path) -> Result<SweepReport, String> {
     let mut report = SweepReport::default();
     if !root
         .try_exists()
@@ -685,32 +627,33 @@ fn sweep_abandoned_at(root: &Path, coordination: &Path) -> Result<SweepReport, S
         .map_err(|error| context("resolve known Mods Folder", root, &error))?;
     require_dir(&root)?;
     let parent = root.join(NAMESPACE);
-    if !entry_exists(&parent)? {
+    if !directory_exists(&parent)? {
         return Ok(report);
     }
-    require_dir(&parent)?;
-    if !entry_exists(coordination)? {
-        report.preserved.push(parent);
-        return Ok(report);
-    }
-    let _gate = RootGate::acquire(&root, coordination, false)?;
-    require_dir(&parent)?;
-    for entry in fs::read_dir(&parent)
-        .map_err(|error| context("list known staging namespace", &parent, &error))?
-    {
+    let entries = match fs::read_dir(&parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(report),
+        Err(error) => return Err(context("list known staging namespace", &parent, &error)),
+    };
+    for entry in entries {
         let entry = entry.map_err(|error| context("read known staging job", &parent, &error))?;
         let path = entry.path();
         match sweep_candidate(&path) {
             Ok(true) => report.removed.push(path),
             Ok(false) => report.preserved.push(path),
-            Err(error) => {
+            Err(error) if !matches!(entry_exists(&path), Ok(false)) => {
                 report.preserved.push(path);
                 report.warnings.push(error);
             }
+            Err(_) => {}
         }
     }
     remove_empty_parent(&parent)?;
     Ok(report)
+}
+
+fn has_recovery(path: &Path) -> Result<bool, String> {
+    Ok(entry_exists(&path.join("retain"))? || entry_exists(&path.join("recovery.txt"))?)
 }
 
 fn sweep_candidate(path: &Path) -> Result<bool, String> {
@@ -718,11 +661,11 @@ fn sweep_candidate(path: &Path) -> Result<bool, String> {
     if !valid_id(&id) {
         return Ok(false);
     }
-    require_dir(path)?;
-    if entry_exists(&path.join("retain"))? || entry_exists(&path.join("recovery.txt"))? {
+    let owner_path = path.join("owner.json");
+    if !directory_exists(path)? || has_recovery(path)? || !entry_exists(&owner_path)? {
         return Ok(false);
     }
-    let bytes = read_control(&path.join("owner.json"))?;
+    let bytes = read_control(&owner_path)?;
     let owner: Owner = serde_json::from_slice(&bytes)
         .map_err(|error| format!("unknown staging owner {}: {error}", path.display()))?;
     if owner.version != 1 || owner.id != id {
@@ -743,13 +686,13 @@ fn sweep_candidate(path: &Path) -> Result<bool, String> {
         }
     }
     if read_control_file(&mut lease, &lease_path)? != LEASE_MAGIC
-        || read_control(&path.join("owner.json"))? != bytes
+        || read_control(&owner_path)? != bytes
+        || has_recovery(path)?
     {
         return Ok(false);
     }
     validate_tree(path, 0)?;
-    drop(lease);
-    remove_tree(path, &mut remove_entry, 0)?;
+    remove_leased_job(path, lease, &mut remove_entry)?;
     Ok(true)
 }
 
@@ -787,16 +730,11 @@ pub(crate) fn sweep_roots_in_background(roots: Vec<PathBuf>) {
     if roots.is_empty() {
         return;
     }
-    let coordination = coordination_path();
     if let Err(error) = std::thread::Builder::new()
         .name("bio-staging-sweep".to_string())
         .spawn(move || {
             for root in roots {
-                let report = coordination
-                    .as_ref()
-                    .map_err(Clone::clone)
-                    .and_then(|path| sweep_abandoned_at(&root, path));
-                log_sweep_report(&root, report);
+                sweep_and_log(&root);
             }
         })
     {

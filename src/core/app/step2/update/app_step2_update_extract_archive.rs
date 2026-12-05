@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Born2BSalty
 
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use chrono::Local;
 use walkdir::WalkDir;
@@ -47,7 +47,6 @@ enum PlacementOperation {
     Rename,
     CopyDirectory,
     CopyFile,
-    Promote,
     Config,
 }
 
@@ -468,13 +467,13 @@ fn replace_mod_root_with_ops(
                 &mut backups,
             )?;
         }
-        promote_or_prepare(extracted_root, target_root, staging, ops)?;
+        rename_or_copy(extracted_root, target_root, staging, ops)?;
         staging.record_recovery(&format!(
             "promoted installed tree={}",
             target_root.display()
         ))
     })();
-    result.map_err(|error| format!("{error}; recovery staging={}; extracted={}; prepared={}; installed={}; completed backups={backups:?}", staging.path().display(), extracted_root.display(), staging.path().join("prepared").display(), target_root.display()))
+    result.map_err(|error| format!("{error}; recovery staging={}; extracted={}; final Mods destination={}; completed backups={backups:?}", staging.path().display(), extracted_root.display(), target_root.display()))
 }
 
 fn backup_and_record(
@@ -485,16 +484,15 @@ fn backup_and_record(
     ops: &mut impl PlacementOps,
     backups: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    staging.with_root_gate(|| {
-        staging.validate_replacement_candidate(root)?;
-        let backup = backup_existing_mod_root(root, backup_root, tag, staging, ops)?;
-        backups.push(backup.clone());
-        staging.record_recovery(&format!(
-            "completed backup {} -> {}",
-            root.display(),
-            backup.display()
-        ))
-    })
+    staging.validate_replacement_candidate(root)?;
+    let backup = backup_existing_mod_root(root, backup_root, tag, staging, ops)?;
+    let recorded = staging.record_recovery(&format!(
+        "completed backup {} -> {}",
+        root.display(),
+        backup.display()
+    ));
+    backups.push(backup);
+    recorded
 }
 
 fn backup_existing_mod_root(
@@ -524,15 +522,8 @@ fn backup_existing_mod_root(
             format!("__{suffix}")
         };
         let backup = backup_root.join(format!("{name}__{version_or_ref}__{ts}{suffix}"));
-        match fs::symlink_metadata(&backup) {
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "inspect backup candidate {}: {error}",
-                    backup.display()
-                ));
-            }
+        if backup_candidate_occupied(&backup)? {
+            continue;
         }
         staging.validate_replacement_candidate(root)?;
         staging.validate_replacement_candidate(&backup)?;
@@ -543,20 +534,41 @@ fn backup_existing_mod_root(
             .map_err(|error| format!("create backup root {}: {error}", backup_root.display()))?;
         staging.validate_replacement_candidate(root)?;
         staging.validate_replacement_candidate(&backup)?;
-        fs::rename(root, &backup).map_err(|error| {
-            format!(
-                "backup mod {} -> {}: {error}",
-                root.display(),
-                backup.display()
-            )
-        })?;
-        return Ok(backup);
+        if backup_candidate_occupied(&backup)? {
+            continue;
+        }
+        match fs::rename(root, &backup) {
+            Ok(()) => return Ok(backup),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
+                ) && backup_candidate_occupied(&backup)? => {}
+            Err(error) => {
+                return Err(format!(
+                    "backup mod {} -> {}: {error}",
+                    root.display(),
+                    backup.display()
+                ));
+            }
+        }
     }
     Err(format!(
         "backup candidate collision retry exhausted for {} under {}",
         root.display(),
         backup_root.display()
     ))
+}
+
+fn backup_candidate_occupied(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "inspect backup candidate {}: {error}",
+            path.display()
+        )),
+    }
 }
 
 fn sanitize_backup_name_part(value: &str) -> String {
@@ -585,20 +597,20 @@ fn same_windows_drive(left: &Path, right: &Path) -> bool {
         .is_none_or(|(left, right)| !left.ends_with(':') || left.eq_ignore_ascii_case(right))
 }
 
-fn promote_or_prepare(
+fn rename_or_copy(
     src: &Path,
     dst: &Path,
     staging: &StagingJob,
     ops: &mut impl PlacementOps,
 ) -> Result<(), String> {
-    let renamed = staging.with_root_gate(|| {
-        staging.validate_replacement_candidate(dst)?;
-        staging.validate_promotion_source(src)?;
-        require_absent_target(dst)?;
-        ops.checkpoint(PlacementOperation::Rename, src, dst)?;
-        staging.validate_replacement_candidate(dst)?;
-        staging.validate_promotion_source(src)?;
-        require_absent_target(dst)?;
+    staging.validate_replacement_candidate(dst)?;
+    staging.validate_promotion_source(src)?;
+    require_absent_target(dst)?;
+    let checkpoint = ops.checkpoint(PlacementOperation::Rename, src, dst);
+    staging.validate_replacement_candidate(dst)?;
+    staging.validate_promotion_source(src)?;
+    require_absent_target(dst)?;
+    let renamed = checkpoint.and_then(|()| {
         fs::rename(src, dst).map_err(|error| {
             format!(
                 "rename extracted tree {} -> {}: {error}",
@@ -610,29 +622,8 @@ fn promote_or_prepare(
     let Err(rename_error) = renamed else {
         return Ok(());
     };
-    staging.with_root_gate(|| {
-        staging.validate_replacement_candidate(dst)?;
-        staging.validate_promotion_source(src)
-    })?;
-    let prepared = staging.path().join("prepared");
-    copy_dir_all(src, &prepared, src, ops)
-        .map_err(|error| format!("{error}; initial promotion: {rename_error}"))?;
-    staging.with_root_gate(|| {
-        staging.validate_replacement_candidate(dst)?;
-        staging.validate_promotion_source(&prepared)?;
-        require_absent_target(dst)?;
-        ops.checkpoint(PlacementOperation::Promote, &prepared, dst)?;
-        staging.validate_replacement_candidate(dst)?;
-        staging.validate_promotion_source(&prepared)?;
-        require_absent_target(dst)?;
-        fs::rename(&prepared, dst).map_err(|error| {
-            format!(
-                "promote complete prepared tree {} -> {}: {error}",
-                prepared.display(),
-                dst.display()
-            )
-        })
-    })
+    copy_dir_all(src, dst, staging, ops)
+        .map_err(|error| format!("{error}; initial rename: {rename_error}"))
 }
 
 fn require_absent_target(path: &Path) -> Result<(), String> {
@@ -649,28 +640,98 @@ fn require_absent_target(path: &Path) -> Result<(), String> {
     }
 }
 
+struct CopyDestination<'a> {
+    root: &'a Path,
+    resolved_root: PathBuf,
+}
+
+impl CopyDestination<'_> {
+    fn validate_parent(&self, parent: &Path) -> Result<(), String> {
+        let relative = parent.strip_prefix(self.root).map_err(|_| {
+            format!(
+                "copy parent {} is outside final destination {}",
+                parent.display(),
+                self.root.display()
+            )
+        })?;
+        let mut path = self.root.to_path_buf();
+        require_copy_parent(&path)?;
+        for component in relative.components() {
+            path.push(component);
+            require_copy_parent(&path)?;
+        }
+        let resolved = resolve_copy_destination(parent)?;
+        if resolved != self.resolved_root.join(relative) {
+            return Err(format!("final copy parent changed: {}", parent.display()));
+        }
+        Ok(())
+    }
+}
+
+fn require_copy_parent(path: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("inspect final copy parent {}: {error}", path.display()))?;
+    if !metadata.is_dir() || placement_reparse(&metadata) {
+        return Err(format!(
+            "refusing linked or non-directory final copy parent {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_copy_destination(path: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(path)
+        .map_err(|error| format!("resolve final copy destination {}: {error}", path.display()))
+}
+
 fn copy_dir_all(
     src: &Path,
     dst: &Path,
-    source_root: &Path,
+    staging: &StagingJob,
     ops: &mut impl PlacementOps,
 ) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("final copy destination has no parent: {}", dst.display()))?;
+    let expected_parent = resolve_copy_destination(parent)?;
     ops.checkpoint(PlacementOperation::CopyDirectory, src, dst)?;
-    let metadata = fs::symlink_metadata(src)
-        .map_err(|error| format!("inspect placement source {}: {error}", src.display()))?;
-    if !metadata.is_dir() || placement_reparse(&metadata) {
-        return Err(format!(
-            "refusing linked or non-directory placement source {}",
-            src.display()
-        ));
+    staging.validate_replacement_candidate(dst)?;
+    staging.validate_promotion_source(src)?;
+    if resolve_copy_destination(parent)? != expected_parent {
+        return Err(format!("final copy parent changed: {}", parent.display()));
     }
+    create_copy_directory(src, dst)?;
+    require_copy_parent(dst)?;
+    let resolved_root = resolve_copy_destination(dst)?;
+    if resolved_root.parent() != Some(expected_parent.as_path()) {
+        return Err(format!("final copy destination changed: {}", dst.display()));
+    }
+    let destination = CopyDestination {
+        root: dst,
+        resolved_root,
+    };
+    copy_directory_members(src, dst, src, &destination, staging, ops)
+}
+
+fn create_copy_directory(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir(dst).map_err(|error| {
         format!(
-            "create prepared directory {} for {}: {error}",
+            "create final copy directory {} for {}: {error}",
             dst.display(),
             src.display()
         )
-    })?;
+    })
+}
+
+fn copy_directory_members(
+    src: &Path,
+    dst: &Path,
+    source_root: &Path,
+    destination: &CopyDestination<'_>,
+    staging: &StagingJob,
+    ops: &mut impl PlacementOps,
+) -> Result<(), String> {
     for entry in fs::read_dir(src)
         .map_err(|error| format!("list placement source {}: {error}", src.display()))?
     {
@@ -694,10 +755,16 @@ fn copy_dir_all(
             ));
         }
         if metadata.is_dir() {
-            copy_dir_all(&from, &to, source_root, ops)?;
+            ops.checkpoint(PlacementOperation::CopyDirectory, &from, &to)?;
+            staging.validate_promotion_source(&from)?;
+            destination.validate_parent(dst)?;
+            create_copy_directory(&from, &to)?;
+            copy_directory_members(&from, &to, source_root, destination, staging, ops)?;
         } else if metadata.is_file() {
             ops.checkpoint(PlacementOperation::CopyFile, &from, &to)?;
-            fs::copy(&from, &to).map_err(|error| {
+            staging.validate_promotion_source(src)?;
+            destination.validate_parent(dst)?;
+            copy_placement_file(&from, &to).map_err(|error| {
                 format!(
                     "copy placement member {} from {} to {}: {error}",
                     relative.display(),
@@ -714,6 +781,19 @@ fn copy_dir_all(
         }
     }
     Ok(())
+}
+
+fn copy_placement_file(source: &Path, destination: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.is_file() || placement_reparse(&metadata) {
+        return Err(io::Error::other(
+            "refusing linked or non-file placement source",
+        ));
+    }
+    let mut source = fs::File::open(source)?;
+    let mut destination = fs::File::create_new(destination)?;
+    io::copy(&mut source, &mut destination)?;
+    destination.set_permissions(metadata.permissions())
 }
 
 fn placement_reparse(metadata: &fs::Metadata) -> bool {

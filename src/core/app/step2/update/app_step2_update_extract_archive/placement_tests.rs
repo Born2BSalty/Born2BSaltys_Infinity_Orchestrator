@@ -6,6 +6,7 @@ struct Fault {
     fail: PlacementOperation,
     force_copy: bool,
     observed: Vec<PlacementOperation>,
+    copy_destinations: Vec<PathBuf>,
 }
 
 impl PlacementOps for Fault {
@@ -16,6 +17,12 @@ impl PlacementOps for Fault {
         destination: &Path,
     ) -> Result<(), String> {
         self.observed.push(operation);
+        if matches!(
+            operation,
+            PlacementOperation::CopyDirectory | PlacementOperation::CopyFile
+        ) {
+            self.copy_destinations.push(destination.to_path_buf());
+        }
         let defer_copy_failure = operation == PlacementOperation::CopyFile
             && self
                 .observed
@@ -47,13 +54,43 @@ fn files_named(root: &Path, name: &str, bytes: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
+fn assert_incomplete_copy_is_recoverable(
+    mods: &Path,
+    fault: &Fault,
+    error: &str,
+    new_roots: &[PathBuf],
+) {
+    let destination = mods.join("fixture");
+    assert!(
+        fault
+            .copy_destinations
+            .iter()
+            .all(|path| path.starts_with(&destination))
+    );
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+    assert!(!fault.observed.contains(&PlacementOperation::Config));
+    assert!(error.contains(&format!("final Mods destination={}", destination.display())));
+    let staged = new_roots
+        .iter()
+        .find(|path| path.starts_with(mods.join(".bio-tmp")))
+        .unwrap();
+    assert_eq!(
+        fs::read(staged.with_file_name("data.bin")).unwrap(),
+        b"new data"
+    );
+    let mut namespace_jobs = fs::read_dir(mods.join(".bio-tmp")).unwrap();
+    let retained = namespace_jobs.next().unwrap().unwrap().path();
+    assert!(namespace_jobs.next().is_none());
+    assert!(retained.join("retain").exists());
+    assert!(!retained.join("prepared").exists());
+}
+
 #[test]
-fn backup_copy_promotion_and_config_errors_preserve_complete_recoverable_trees() {
+fn backup_copy_and_config_errors_preserve_complete_recoverable_trees() {
     for operation in [
         PlacementOperation::Backup,
         PlacementOperation::CopyDirectory,
         PlacementOperation::CopyFile,
-        PlacementOperation::Promote,
         PlacementOperation::Config,
     ] {
         let fixture = Fixture::new("placement-fault");
@@ -76,11 +113,10 @@ fn backup_copy_promotion_and_config_errors_preserve_complete_recoverable_trees()
             fail: operation,
             force_copy: matches!(
                 operation,
-                PlacementOperation::CopyDirectory
-                    | PlacementOperation::CopyFile
-                    | PlacementOperation::Promote
+                PlacementOperation::CopyDirectory | PlacementOperation::CopyFile
             ),
             observed: Vec::new(),
+            copy_destinations: Vec::new(),
         };
         let error = extract_one_archive_with_ops(&extract_job, true, &mut fault).unwrap_err();
         assert!(
@@ -113,16 +149,16 @@ fn backup_copy_promotion_and_config_errors_preserve_complete_recoverable_trees()
             error.contains(&fixture.root.display().to_string()),
             "missing recovery root: {error}"
         );
-        if matches!(
-            operation,
-            PlacementOperation::CopyDirectory
-                | PlacementOperation::CopyFile
-                | PlacementOperation::Promote
-        ) {
-            assert!(
-                !mods.join("fixture").exists(),
-                "partial final destination must not be visible"
+        let destination = mods.join("fixture");
+        if operation == PlacementOperation::CopyDirectory {
+            assert_eq!(
+                fault.copy_destinations.as_slice(),
+                std::slice::from_ref(&destination)
             );
+            assert!(!destination.exists());
+        }
+        if operation == PlacementOperation::CopyFile {
+            assert_incomplete_copy_is_recoverable(&mods, &fault, &error, &new_roots);
         }
         let before = new_roots;
         let _ = sweep_abandoned(&mods).unwrap();
@@ -139,7 +175,7 @@ fn backup_copy_promotion_and_config_errors_preserve_complete_recoverable_trees()
 }
 
 #[test]
-fn failed_rename_uses_prepared_copy_then_promotes_complete_tree() {
+fn failed_rename_copies_directly_into_final_mod_folder() {
     let fixture = Fixture::new("copy-success");
     let mods = fixture.dir("mods");
     let archive = fixture.root.join("inert.zip");
@@ -154,16 +190,138 @@ fn failed_rename_uses_prepared_copy_then_promotes_complete_tree() {
         fail: PlacementOperation::Rename,
         force_copy: true,
         observed: Vec::new(),
+        copy_destinations: Vec::new(),
     };
     let (installed, _) =
         extract_one_archive_with_ops(&job(&fixture, &mods, &archive), false, &mut fault).unwrap();
     assert!(fault.observed.contains(&PlacementOperation::CopyFile));
-    assert!(fault.observed.contains(&PlacementOperation::Promote));
+    assert_eq!(fault.copy_destinations.first(), Some(&installed));
+    assert!(
+        fault
+            .copy_destinations
+            .iter()
+            .all(|path| path.starts_with(&installed))
+    );
+    assert!(
+        fault
+            .copy_destinations
+            .contains(&installed.join("nested/data.bin"))
+    );
     assert_eq!(
         fs::read(installed.join("nested/data.bin")).unwrap(),
         b"complete"
     );
     assert!(!mods.join(".bio-tmp").exists());
+    fixture.finish();
+}
+
+struct ChangedCopyParent<'a> {
+    fixture: &'a mut Fixture,
+    unrelated: &'a Path,
+}
+
+impl PlacementOps for ChangedCopyParent<'_> {
+    fn checkpoint(
+        &mut self,
+        operation: PlacementOperation,
+        _source: &Path,
+        destination: &Path,
+    ) -> Result<(), String> {
+        if operation == PlacementOperation::Rename {
+            return Err("force direct copy".to_string());
+        }
+        if operation == PlacementOperation::CopyFile
+            && destination
+                .file_name()
+                .is_some_and(|name| name == "data.bin")
+        {
+            fs::remove_dir(destination.parent().unwrap()).unwrap();
+            self.fixture.alias("mods/fixture/nested", self.unrelated);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn direct_copy_refuses_changed_member_parent_and_preserves_recovery() {
+    let mut fixture = Fixture::new("copy-changed-parent");
+    let mods = fixture.dir("mods");
+    let unrelated = fixture.dir("unrelated");
+    let untouched = fixture.file("unrelated/keep", b"unrelated");
+    fixture.file("mods/fixture/fixture.tp2", b"old tp2");
+    let archive = fixture.root.join("inert.zip");
+    write_zip(
+        &archive,
+        &[
+            ("fixture/fixture.tp2", b"new tp2"),
+            ("fixture/nested/data.bin", b"new data"),
+        ],
+    );
+    let extract_job = job(&fixture, &mods, &archive);
+    let error = extract_one_archive_with_ops(
+        &extract_job,
+        false,
+        &mut ChangedCopyParent {
+            fixture: &mut fixture,
+            unrelated: &unrelated,
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("refusing linked or non-directory final copy parent"));
+    assert_eq!(fs::read(untouched).unwrap(), b"unrelated");
+    assert!(!unrelated.join("data.bin").exists());
+    let staged = files_named(&mods.join(".bio-tmp"), "data.bin", b"new data");
+    assert_eq!(staged.len(), 1);
+    assert_eq!(
+        files_named(&fixture.root.join("backups"), "fixture.tp2", b"old tp2").len(),
+        1
+    );
+    assert_eq!(sweep_abandoned(&mods).unwrap().removed, [] as [PathBuf; 0]);
+    assert!(staged[0].is_file());
+    fixture.finish();
+}
+
+struct OccupiedCopyDestination;
+
+impl PlacementOps for OccupiedCopyDestination {
+    fn checkpoint(
+        &mut self,
+        operation: PlacementOperation,
+        _source: &Path,
+        destination: &Path,
+    ) -> Result<(), String> {
+        match operation {
+            PlacementOperation::Rename => Err("force direct copy".to_string()),
+            PlacementOperation::CopyDirectory => {
+                fs::create_dir(destination).unwrap();
+                fs::write(destination.join("keep"), b"competing destination").unwrap();
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[test]
+fn direct_copy_preserves_destination_that_appears_after_failed_rename() {
+    let fixture = Fixture::new("copy-competing");
+    let mods = fixture.dir("mods");
+    let archive = fixture.root.join("inert.zip");
+    write_zip(&archive, &[("fixture/fixture.tp2", b"new tp2")]);
+    let extract_job = job(&fixture, &mods, &archive);
+    let error = extract_one_archive_with_ops(&extract_job, false, &mut OccupiedCopyDestination)
+        .unwrap_err();
+    let destination = mods.join("fixture");
+    assert!(error.contains("create final copy directory"));
+    assert!(!destination.join("fixture.tp2").exists());
+    assert_eq!(
+        fs::read(destination.join("keep")).unwrap(),
+        b"competing destination"
+    );
+    let staged = files_named(&mods.join(".bio-tmp"), "fixture.tp2", b"new tp2");
+    assert_eq!(staged.len(), 1);
+    assert_eq!(sweep_abandoned(&mods).unwrap().removed, [] as [PathBuf; 0]);
+    assert!(staged[0].is_file());
     fixture.finish();
 }
 
@@ -291,8 +449,6 @@ struct ProtectedState {
     mods: PathBuf,
     sibling: StagingJob,
     lock: PathBuf,
-    witness: PathBuf,
-    lock_bytes: Vec<u8>,
     foreign: PathBuf,
     installed: PathBuf,
     backup: PathBuf,
@@ -303,10 +459,7 @@ impl ProtectedState {
         let mods = fixture.dir("mods");
         let sibling = StagingJob::create(&mods, "live sibling", Path::new("inert.zip")).unwrap();
         fs::write(sibling.payload().join("keep"), b"live payload").unwrap();
-        let lock = fixture.root.join(".bio-tmp.lock");
-        let lock_bytes = fs::read(&lock).unwrap();
-        let witness = fixture.root.join("coordination-identity");
-        fs::hard_link(&lock, &witness).unwrap();
+        let lock = fixture.file(".bio-tmp.lock", b"legacy control bytes");
         let foreign = fixture.file("mods/.bio-tmp/foreign/keep", b"foreign namespace bytes");
         let installed = fixture.file("mods/installed/keep", b"installed bytes");
         let backup = fixture.file("backups/preexisting/keep", b"prior backup bytes");
@@ -314,8 +467,6 @@ impl ProtectedState {
             mods,
             sibling,
             lock,
-            witness,
-            lock_bytes,
             foreign,
             installed,
             backup,
@@ -323,23 +474,7 @@ impl ProtectedState {
     }
 
     fn assert_intact(&self) {
-        assert_eq!(fs::read(&self.lock).unwrap(), self.lock_bytes);
-        let witness = fs::File::options()
-            .read(true)
-            .write(true)
-            .open(&self.witness)
-            .unwrap();
-        witness.try_lock().unwrap();
-        let current = fs::File::options()
-            .read(true)
-            .write(true)
-            .open(&self.lock)
-            .unwrap();
-        assert!(matches!(
-            current.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
-        witness.unlock().unwrap();
+        assert_eq!(fs::read(&self.lock).unwrap(), b"legacy control bytes");
         let lease = fs::File::options()
             .read(true)
             .write(true)
@@ -394,16 +529,6 @@ fn assert_refusal_context(error: &str, candidate: &Path, mods: &Path) {
     assert!(
         error.contains(&mods.join(".bio-tmp").display().to_string()),
         "protected namespace missing: {error}"
-    );
-    assert!(
-        error.contains(
-            &fs::canonicalize(crate::platform_defaults::app_config_dir().unwrap())
-                .unwrap()
-                .join(".bio-tmp.lock")
-                .display()
-                .to_string()
-        ),
-        "protected coordination missing: {error}"
     );
 }
 
@@ -529,7 +654,7 @@ fn refused_replacement_preserves_preexisting_recovery_location_and_record() {
 }
 
 #[test]
-fn existing_directory_aliases_and_lock_hard_link_refuse_before_placement() {
+fn directory_aliases_and_legacy_file_hard_link_refuse_before_placement() {
     let mut fixture = Fixture::new("reserved-aliases");
     let state = ProtectedState::new(&fixture);
     let mut current = StagingJob::create(&state.mods, "current", Path::new("inert.zip")).unwrap();
@@ -666,9 +791,10 @@ impl PlacementOps for SwapCandidate<'_> {
         destination: &Path,
     ) -> Result<(), String> {
         self.observed.push(operation);
-        if self.operation == PlacementOperation::Promote && operation == PlacementOperation::Rename
+        if self.operation == PlacementOperation::CopyDirectory
+            && operation == PlacementOperation::Rename
         {
-            return Err("force complete-copy preparation".to_string());
+            return Err("force direct copy".to_string());
         }
         if operation == self.operation {
             let candidate = if operation == PlacementOperation::Backup {
@@ -691,11 +817,11 @@ impl PlacementOps for SwapCandidate<'_> {
 }
 
 #[test]
-fn gated_backup_and_promotion_rechecks_refuse_checkpoint_alias_swaps() {
+fn backup_rename_and_direct_copy_recheck_checkpoint_alias_swaps() {
     for operation in [
         PlacementOperation::Backup,
         PlacementOperation::Rename,
-        PlacementOperation::Promote,
+        PlacementOperation::CopyDirectory,
     ] {
         let mut fixture = Fixture::new("late-alias");
         let state = ProtectedState::new(&fixture);
@@ -798,33 +924,8 @@ fn legitimate_captured_root_and_installed_root_aliases_still_install() {
 }
 
 #[cfg(windows)]
-struct MixedCasePlacement {
-    fault: Fault,
-    prepared: Option<PathBuf>,
-    canonical_prepared: Option<PathBuf>,
-}
-
-#[cfg(windows)]
-impl PlacementOps for MixedCasePlacement {
-    fn checkpoint(
-        &mut self,
-        operation: PlacementOperation,
-        source: &Path,
-        destination: &Path,
-    ) -> Result<(), String> {
-        if operation == PlacementOperation::CopyDirectory && self.prepared.is_none() {
-            self.prepared = Some(destination.to_path_buf());
-        }
-        if operation == PlacementOperation::Promote {
-            self.canonical_prepared = Some(fs::canonicalize(source).unwrap());
-        }
-        self.fault.checkpoint(operation, source, destination)
-    }
-}
-
-#[cfg(windows)]
 #[test]
-fn mixed_case_existing_namespace_fallback_promotes_only_owned_prepared_root() {
+fn mixed_case_existing_namespace_allows_direct_copy_from_owned_payload() {
     let fixture = Fixture::new("mixed-case-fallback");
     fixture.dir("mods/.BIO-TMP");
     let state = ProtectedState::new(&fixture);
@@ -843,81 +944,42 @@ fn mixed_case_existing_namespace_fallback_promotes_only_owned_prepared_root() {
     );
     let mut extract_job = job(&fixture, &state.mods, &archive);
     extract_job.target_root = Some(state.mods.join("fixture"));
-    let mut placement = MixedCasePlacement {
-        fault: Fault {
-            fail: PlacementOperation::Rename,
-            force_copy: true,
-            observed: Vec::new(),
-        },
-        prepared: None,
-        canonical_prepared: None,
+    let mut fault = Fault {
+        fail: PlacementOperation::Rename,
+        force_copy: true,
+        observed: Vec::new(),
+        copy_destinations: Vec::new(),
     };
-    let result = extract_one_archive_with_ops(&extract_job, false, &mut placement);
+    let (installed, record) =
+        extract_one_archive_with_ops(&extract_job, false, &mut fault).unwrap();
     state.assert_intact();
-    for operation in [
-        PlacementOperation::Backup,
-        PlacementOperation::Rename,
-        PlacementOperation::CopyFile,
-    ] {
-        assert!(placement.fault.observed.contains(&operation), "{result:?}");
-    }
-    let prepared = placement.prepared.as_ref().unwrap();
-    let canonical = placement
-        .canonical_prepared
-        .clone()
-        .unwrap_or_else(|| fs::canonicalize(prepared).unwrap());
-    eprintln!(
-        "constructed prepared={}; canonical prepared={}; result={result:?}",
-        prepared.display(),
-        canonical.display()
+    assert_eq!(fault.copy_destinations.first(), Some(&installed));
+    assert!(
+        fault
+            .copy_destinations
+            .iter()
+            .all(|path| path.starts_with(&installed))
     );
     assert!(
-        prepared
-            .components()
-            .any(|part| part.as_os_str() == ".bio-tmp")
-    );
-    assert!(
-        canonical
+        fs::canonicalize(state.sibling.path())
+            .unwrap()
             .components()
             .any(|part| part.as_os_str() == ".BIO-TMP")
     );
-    assert_ne!(*prepared, canonical);
     let old = files_named(&fixture.root.join("backups"), "fixture.tp2", b"old tp2");
     assert_eq!(old.len(), 1);
     assert_eq!(
         fs::read(old[0].parent().unwrap().join("nested/data.bin")).unwrap(),
         b"old complete"
     );
-    if let Ok((installed, record)) = &result {
-        assert!(
-            placement
-                .fault
-                .observed
-                .contains(&PlacementOperation::Promote)
-        );
-        assert_eq!(*installed, state.mods.join("fixture"));
-        assert_eq!(fs::read(installed.join("fixture.tp2")).unwrap(), b"new tp2");
-        assert_eq!(
-            fs::read(installed.join("nested/data.bin")).unwrap(),
-            b"new complete"
-        );
-        assert_eq!(record.source_ref.as_deref(), Some("fixture-version"));
-        state.assert_wrapper_cleaned_own_job();
-    } else {
-        assert!(!state.mods.join("fixture").exists());
-        assert_eq!(
-            fs::read(prepared.join("nested/data.bin")).unwrap(),
-            b"new complete"
-        );
-        let current = prepared.parent().unwrap();
-        assert!(current.join("retain").exists());
-        assert!(
-            fs::read_to_string(current.join("recovery.txt"))
-                .unwrap()
-                .contains("completed backup")
-        );
-    }
+    assert_eq!(installed, state.mods.join("fixture"));
+    assert_eq!(fs::read(installed.join("fixture.tp2")).unwrap(), b"new tp2");
+    assert_eq!(
+        fs::read(installed.join("nested/data.bin")).unwrap(),
+        b"new complete"
+    );
+    assert_eq!(record.source_ref.as_deref(), Some("fixture-version"));
+    state.assert_wrapper_cleaned_own_job();
     state.finish();
     fixture.finish();
-    result.expect("mixed-case namespace must allow its exact owned prepared fallback");
 }

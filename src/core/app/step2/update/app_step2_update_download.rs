@@ -12,8 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::app_step2_update_gitlab_http::{
-    GitLabClock, GitLabHttpRequest, SystemGitLabClock, gitlab_download_bearer_allowed, retry_after,
-    safe_download_url,
+    GitLabClock, GitLabHttpRequest, RATE_LIMIT_HEADERS, SystemGitLabClock,
+    gitlab_download_bearer_allowed, rate_limit_error, safe_download_url,
 };
 use super::github_release_list::RepositorySession;
 use crate::app::mod_downloads;
@@ -856,8 +856,9 @@ impl GitLabDownloadTransport for UreqGitLabDownloadTransport {
                 return Err("GitLab download transport failed".to_string());
             }
         };
-        let headers = ["Location", "Content-Length", "Retry-After"]
+        let headers = ["Location", "Content-Length"]
             .into_iter()
+            .chain(RATE_LIMIT_HEADERS)
             .filter_map(|name| {
                 response
                     .header(name)
@@ -888,27 +889,14 @@ fn gitlab_stream_response<T: GitLabDownloadTransport, C: GitLabClock>(
             return Err("Unsafe or cyclic GitLab download redirect refused".to_string());
         }
         credentials_allowed &= gitlab_download_bearer_allowed(&url);
-        let mut response = None;
-        for attempt in 0..=2 {
-            require_current_download(clock)?;
-            let current = transport
-                .get(&GitLabHttpRequest {
-                    url: &url,
-                    bearer: if credentials_allowed { bearer } else { None },
-                })
-                .map_err(|_| "GitLab download transport failed".to_string())?;
-            require_current_download(clock)?;
-            if current.status != 429 || attempt == 2 {
-                response = Some(current);
-                break;
-            }
-            let delay = retry_after(current.header("Retry-After"), clock.now_unix())?;
-            drop(current);
-            if !clock.wait(Duration::from_secs(delay)) {
-                return Err("GitLab download canceled or account changed".to_string());
-            }
-        }
-        let response = response.ok_or_else(|| "GitLab download rate limit exceeded".to_string())?;
+        require_current_download(clock)?;
+        let response = transport
+            .get(&GitLabHttpRequest {
+                url: &url,
+                bearer: if credentials_allowed { bearer } else { None },
+            })
+            .map_err(|_| "GitLab download transport failed".to_string())?;
+        require_current_download(clock)?;
         match response.status {
             200..=299 => return Ok(response),
             301 | 302 | 303 | 307 | 308 => {
@@ -925,7 +913,7 @@ fn gitlab_stream_response<T: GitLabDownloadTransport, C: GitLabClock>(
             401 => return Err("GitLab download authentication was rejected; reconnect".to_string()),
             403 => return Err("GitLab download access denied; check account permissions".to_string()),
             404 => return Err("GitLab download not found or inaccessible to this account".to_string()),
-            429 => return Err("GitLab download rate limit exceeded; try again later".to_string()),
+            429 => return Err(rate_limit_error(|name| response.header(name), clock.now_unix())),
             _ => return Err(format!("GitLab download returned status {}", response.status)),
         }
     }
@@ -2863,57 +2851,28 @@ pub(super) mod gitlab_gl5_tests {
     }
 
     #[test]
-    fn gitlab_actual_rate_retry_delay_bound_and_wait_cancellation() {
-        for (header, expected) in [
-            (Some("2"), 2),
-            (Some("Thu, 01 Jan 1970 00:16:42 +0000"), 2),
-            (None, 60),
+    fn gitlab_archive_reports_rate_limit_without_waiting_or_retrying() {
+        for (headers, timing_available) in [
+            (&[("RateLimit-Reset", "1061")][..], true),
+            (&[("Retry-After", "malformed")][..], false),
+            (&[][..], false),
         ] {
             let transport = Transport::default();
-            let headers = header.map_or_else(Vec::new, |value| vec![("Retry-After", value)]);
-            transport.reply(429, &headers, b"");
-            transport.reply(200, &[], b"archive");
+            transport.reply(429, headers, b"");
             let clock = Clock::default();
             let root = Root::new();
-            stream(&transport, &clock, &archive(), &root.0.join("ok.zip")).unwrap();
+            let destination = root.0.join("archive.zip");
+            let failure = stream(&transport, &clock, &archive(), &destination).unwrap_err();
+            assert!(failure.error.contains("rate limit exceeded (HTTP 429)"));
+            assert_eq!(failure.error.contains("Resets at"), timing_available);
             assert_eq!(
-                *clock.waits.lock().unwrap(),
-                vec![Duration::from_secs(expected)]
+                failure.error.ends_with("Try again later."),
+                !timing_available
             );
-            assert_eq!(transport.calls.borrow().len(), 2);
-            transport.finish();
-        }
-        for header in ["malformed", "61"] {
-            let transport = Transport::default();
-            transport.reply(429, &[("Retry-After", header)], b"");
-            let root = Root::new();
-            assert!(
-                stream(
-                    &transport,
-                    &Clock::default(),
-                    &archive(),
-                    &root.0.join("bad.zip")
-                )
-                .is_err()
-            );
+            assert!(!destination.exists());
+            assert!(!part_path(&destination).exists());
+            assert!(clock.waits.lock().unwrap().is_empty());
             assert_eq!(transport.calls.borrow().len(), 1);
-            transport.finish();
-        }
-        for canceled in [false, true] {
-            let transport = Transport::default();
-            let count = if canceled { 1 } else { 3 };
-            for _ in 0..count {
-                transport.reply(429, &[("Retry-After", "1")], b"");
-            }
-            let clock = Clock::default();
-            clock.cancel_wait.store(canceled, Ordering::Release);
-            let root = Root::new();
-            assert!(stream(&transport, &clock, &archive(), &root.0.join("bad.zip")).is_err());
-            assert_eq!(transport.calls.borrow().len(), count);
-            assert_eq!(
-                clock.waits.lock().unwrap().len(),
-                if canceled { 1 } else { 2 }
-            );
             transport.finish();
         }
     }
@@ -3463,7 +3422,7 @@ pub(super) mod gitlab_gl5_tests {
             },
             ResponseCase {
                 status: 429,
-                wire: b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                wire: b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nRateLimit-Reset: 1007\r\nRateLimit-ResetTime: Thu, 01 Jan 1970 00:16:47 GMT\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
                 location: None,
                 retry_after: Some("7"),
                 body: b"busy",
@@ -3483,6 +3442,11 @@ pub(super) mod gitlab_gl5_tests {
             assert_eq!(response.status, case.status);
             assert_eq!(response.header("Location"), case.location);
             assert_eq!(response.header("Retry-After"), case.retry_after);
+            assert_eq!(response.header("RateLimit-Reset"), (case.status == 429).then_some("1007"));
+            assert_eq!(
+                response.header("RateLimit-ResetTime"),
+                (case.status == 429).then_some("Thu, 01 Jan 1970 00:16:47 GMT")
+            );
             let length = case.body.len().to_string();
             assert_eq!(response.header("Content-Length"), Some(length.as_str()));
             assert_eq!(response.header("X-Discarded"), None);

@@ -85,7 +85,7 @@ fn shared_wrappers_use_captured_global_scratch_install_and_override_roots() {
         assert_eq!(record.source_id.as_deref(), Some("fixture-source"));
         assert!(!captured.join(".bio-tmp").exists());
         assert!(!captured.join(".bio-tmp.lock").exists());
-        assert!(fixture.root.join(".bio-tmp.lock").is_file());
+        assert!(!fixture.root.join(".bio-tmp.lock").exists());
         assert!(!Path::new(&ui.step1.mods_folder).exists());
     }
     fixture.finish();
