@@ -231,16 +231,18 @@ impl GitLabSession {
             .is_ok_and(|state| Self::require_current(&state, ticket).is_ok())
     }
 
+    pub(in crate::app) fn generation_is_current(&self, generation: u64) -> bool {
+        self.lock()
+            .is_ok_and(|state| state.view.generation == generation)
+    }
+
     pub(in crate::app) fn snapshot_is_current(&self, snapshot: &GitLabCredentialSnapshot) -> bool {
         self.lock().is_ok_and(|state| {
             !snapshot.cancel.load(Ordering::Acquire)
                 && state.view.generation == snapshot.generation
-                && !state.view.running
                 && state.view.failure.is_none()
-                && state
-                    .record
-                    .as_ref()
-                    .is_some_and(|record| record.access_token == snapshot.token)
+                && state.view.login == snapshot.login
+                && state.record.is_some()
         })
     }
 
@@ -417,7 +419,6 @@ impl GitLabSession {
             let mut state = self.lock()?;
             Self::require_current(&state, ticket)?;
             state.view.running = true;
-            state.view.login.clear();
         }
         if refresh {
             let refresh_token = record
@@ -769,6 +770,40 @@ mod gitlab_auth_tests {
                 assert!(!session.is_current(&ticket));
                 script.finish();
             }
+        }
+    }
+
+    #[test]
+    fn active_snapshot_survives_refresh_only_for_the_same_account() {
+        for login in ["fixture-user", "replacement-user"] {
+            let store = Arc::new(Store::default());
+            let session = make_session(&store);
+            let ticket = session.begin(false).unwrap();
+            let snapshot = session
+                .commit(
+                    &ticket,
+                    record(900, Some(REFRESH)),
+                    "fixture-user".to_string(),
+                    false,
+                )
+                .unwrap();
+            let script = Script::default();
+            script.reply(200, &token("rotated-access", Some("rotated-refresh")));
+            script.user(200, &json!({"username":login}));
+            let current = Arc::clone(&session);
+            let active = snapshot.clone();
+            *script.post_hook.lock().unwrap() = Some(Box::new(move || {
+                assert!(current.view().unwrap().running);
+                assert!(current.snapshot_is_current(&active));
+            }));
+            session
+                .credentials(Some(CLIENT), &script, &script, &Clock::default())
+                .unwrap();
+            assert_eq!(
+                session.snapshot_is_current(&snapshot),
+                login == "fixture-user"
+            );
+            script.finish();
         }
     }
 

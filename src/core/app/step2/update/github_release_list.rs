@@ -456,10 +456,7 @@ impl RepositorySession {
 
     pub(crate) fn is_current(&self) -> bool {
         !self.cancel.load(std::sync::atomic::Ordering::Acquire)
-            && self
-                .session
-                .view()
-                .is_some_and(|view| view.generation == self.generation)
+            && self.session.generation_is_current(self.generation)
     }
 
     pub(crate) fn has_changed(&self) -> bool {
@@ -1149,7 +1146,55 @@ mod gitlab_gl5_tests {
     use std::sync::Arc;
 
     #[test]
-    fn gitlab_shared_credentials_and_client_clock_reject_same_generation_token_rotation() {
+    fn active_download_clock_waits_for_busy_account_state_without_cancelling() {
+        let store = Arc::new(Store::default());
+        let session = session(&store);
+        let ticket = session.begin(false).unwrap();
+        session
+            .commit(
+                &ticket,
+                record(2000, None),
+                "fixture-user".to_string(),
+                false,
+            )
+            .unwrap();
+        let context = RepositorySession::new(Arc::clone(&session)).unwrap();
+        let script = Script::default();
+        let clock = Clock::default();
+        context
+            .with_credentials(Some(CLIENT), &script, &script, &clock, |_, guarded| {
+                let held = session.state.lock().unwrap();
+                let busy = session.view().is_none();
+                let (started_tx, started_rx) = mpsc::channel();
+                let (done_tx, done_rx) = mpsc::channel();
+                let (started, early, cancelled) = std::thread::scope(|scope| {
+                    let worker = scope.spawn(|| {
+                        started_tx.send(()).unwrap();
+                        let cancelled = guarded.cancelled();
+                        done_tx.send(cancelled).unwrap();
+                        cancelled
+                    });
+                    let started = started_rx.recv_timeout(Duration::from_secs(2));
+                    let early = done_rx.recv_timeout(Duration::from_millis(100));
+                    drop(held);
+                    (started, early, worker.join())
+                });
+                assert!(busy);
+                started.unwrap();
+                assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+                assert!(!cancelled.unwrap());
+                clock
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
+                assert!(guarded.cancelled());
+                Ok(())
+            })
+            .unwrap();
+        script.finish();
+    }
+
+    #[test]
+    fn gitlab_shared_credentials_and_client_clock_preserve_same_account_token_rotation() {
         for client_path in [false, true] {
             let store = Arc::new(Store::default());
             let session = session(&store);
@@ -1179,8 +1224,17 @@ mod gitlab_gl5_tests {
                 session
                     .commit(&ticket, replacement, "fixture-user".to_string(), false)
                     .unwrap();
+                assert!(!guarded.cancelled());
+                assert!(guarded.wait(Duration::from_secs(1)));
+                session
+                    .commit(
+                        &ticket,
+                        record(2000, None),
+                        "replacement-user".to_string(),
+                        false,
+                    )
+                    .unwrap();
                 assert!(guarded.cancelled());
-                assert!(!guarded.wait(Duration::from_secs(1)));
             } else {
                 let result = context.with_credentials(
                     Some(CLIENT),
@@ -1195,11 +1249,11 @@ mod gitlab_gl5_tests {
                         session
                             .commit(&ticket, replacement, "fixture-user".to_string(), false)
                             .unwrap();
-                        assert!(guarded.cancelled());
+                        assert!(!guarded.cancelled());
                         Ok(())
                     },
                 );
-                assert!(result.unwrap_err().contains("changed"));
+                result.unwrap();
             }
             script.finish();
         }

@@ -454,7 +454,11 @@ pub(crate) fn scan_local_sources(
     let mut names = BTreeMap::new();
     let error = if root.is_dir() {
         let mut error = None;
-        for entry in walkdir::WalkDir::new(root).follow_links(false) {
+        for entry in walkdir::WalkDir::new(root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| crate::mods::should_scan_path(entry.path()))
+        {
             match entry {
                 Ok(entry)
                     if entry.file_type().is_file()
@@ -1017,3 +1021,7 @@ mod gitlab_gl6_tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "catalog_staging_tests.rs"]
+mod staging_tests;

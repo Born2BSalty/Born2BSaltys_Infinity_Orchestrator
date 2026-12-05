@@ -15,23 +15,56 @@ pub fn is_zip_archive(path: &Path) -> bool {
 }
 
 pub(super) fn extract_zip_archive(archive_path: &Path, out_dir: &Path) -> Result<(), String> {
-    let file = fs::File::open(archive_path).map_err(|err| err.to_string())?;
-    let mut archive = ZipArchive::new(file).map_err(|err| err.to_string())?;
+    let file = fs::File::open(archive_path).map_err(|error| {
+        format!(
+            "open ZIP {} for output {}: {error}",
+            archive_path.display(),
+            out_dir.display()
+        )
+    })?;
+    let mut archive = ZipArchive::new(file).map_err(|error| {
+        format!(
+            "read ZIP {} for output {}: {error}",
+            archive_path.display(),
+            out_dir.display()
+        )
+    })?;
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|err| err.to_string())?;
+        let mut entry = archive.by_index(index).map_err(|error| {
+            format!(
+                "read ZIP member {index} in {} for output {}: {error}",
+                archive_path.display(),
+                out_dir.display()
+            )
+        })?;
         let Some(relative) = entry.enclosed_name() else {
-            continue;
+            return Err(format!(
+                "ZIP member {} escapes output root {} in {}",
+                entry.name(),
+                out_dir.display(),
+                archive_path.display()
+            ));
         };
-        let destination = out_dir.join(relative);
+        let destination = crate::mods::member_destination(out_dir, &relative)?;
+        let context = |operation: &str, error: &io::Error| {
+            format!(
+                "{operation} ZIP member {} from {} under {}: {error}",
+                relative.display(),
+                archive_path.display(),
+                out_dir.display()
+            )
+        };
         if entry.is_dir() {
-            fs::create_dir_all(&destination).map_err(|err| err.to_string())?;
+            fs::create_dir_all(&destination)
+                .map_err(|error| context("create directory", &error))?;
             continue;
         }
         if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            fs::create_dir_all(parent).map_err(|error| context("create parent", &error))?;
         }
-        let mut out = fs::File::create(&destination).map_err(|err| err.to_string())?;
-        io::copy(&mut entry, &mut out).map_err(|err| err.to_string())?;
+        let mut out =
+            fs::File::create(&destination).map_err(|error| context("create file", &error))?;
+        io::copy(&mut entry, &mut out).map_err(|error| context("write", &error))?;
     }
     Ok(())
 }

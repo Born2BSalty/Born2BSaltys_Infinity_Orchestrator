@@ -2910,6 +2910,8 @@ names.cdtweaks = \"My Tweaks\"
             }
             let expected = if source.github.is_some() {
                 "github"
+            } else if source.gitlab.is_some() {
+                "gitlab"
             } else if source_is_page_archive_url(&source.url) {
                 "page"
             } else {

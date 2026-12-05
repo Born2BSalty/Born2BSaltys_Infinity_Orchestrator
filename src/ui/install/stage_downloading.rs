@@ -525,6 +525,16 @@ pub fn render_live(
         guard_pipeline_working_folders(orchestrator);
     }
     kick_explicit_resolve_once(orchestrator);
+    let flags = orchestrator.install_screen_state.pipeline_flags;
+    if flags.armed()
+        && !flags.explicit_resolve_started()
+        && orchestrator
+            .install_screen_state
+            .pipeline_arm_error
+            .is_none()
+    {
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    }
     enter_manual_hold_once(orchestrator, &inputs);
     stage_and_kick_archive_skip_once(orchestrator, &inputs);
     kick_streaming_downloader_once(orchestrator);
@@ -1023,6 +1033,43 @@ pub(crate) fn set_pipeline_arm_error(
 pub(crate) fn kick_explicit_resolve_once(
     orchestrator: &mut crate::ui::orchestrator::orchestrator_app::OrchestratorApp,
 ) {
+    kick_explicit_resolve_once_with(
+        orchestrator,
+        synchronize_install_repository_session,
+        |orchestrator| {
+            crate::install_runtime::auto_build_driver::drive_explicit_resolve(
+                &mut orchestrator.wizard_state,
+                &mut orchestrator.step2_update_check_rx,
+            );
+        },
+    );
+}
+
+fn synchronize_install_repository_session(orchestrator: &mut OrchestratorApp) -> bool {
+    use crate::app::github_release_list::{RepositorySession, synchronize_session};
+
+    let Some(current) =
+        RepositorySession::new(std::sync::Arc::clone(&orchestrator.gitlab_auth.session))
+    else {
+        return false;
+    };
+    synchronize_session(
+        &mut orchestrator.wizard_state.step2,
+        &orchestrator.gitlab_auth.session,
+    );
+    orchestrator
+        .wizard_state
+        .step2
+        .repository_session
+        .as_ref()
+        .is_some_and(|context| context == &current && !context.has_changed())
+}
+
+fn kick_explicit_resolve_once_with(
+    orchestrator: &mut OrchestratorApp,
+    prepare_session: impl FnOnce(&mut OrchestratorApp) -> bool,
+    resolve: impl FnOnce(&mut OrchestratorApp),
+) {
     if !orchestrator.install_screen_state.pipeline_flags.armed() {
         return;
     }
@@ -1037,6 +1084,7 @@ pub(crate) fn kick_explicit_resolve_once(
             .pipeline_arm_error
             .is_some()
         || flags.explicit_resolve_started()
+        || !prepare_session(orchestrator)
     {
         return;
     }
@@ -1044,10 +1092,7 @@ pub(crate) fn kick_explicit_resolve_once(
         .install_screen_state
         .pipeline_flags
         .set_explicit_resolve_started(true);
-    crate::install_runtime::auto_build_driver::drive_explicit_resolve(
-        &mut orchestrator.wizard_state,
-        &mut orchestrator.step2_update_check_rx,
-    );
+    resolve(orchestrator);
     tracing::info!(
         target = "orchestrator",
         "explicit resolve fired — update-check worker started"
@@ -1079,10 +1124,13 @@ fn manual_row_url_host(url: &str) -> Option<String> {
 fn manual_row_from_request(request: &ManualDownloadRequest) -> ManualDownloadRow {
     let from = match &request.reason {
         ManualDownloadReason::NoSourceEntry => "no source entry".to_string(),
-        ManualDownloadReason::NotAutoResolvable | ManualDownloadReason::SourceCheckFailed(_) => {
-            manual_row_url_host(&request.page_url)
-                .unwrap_or_else(|| "source check failed".to_string())
-        }
+        ManualDownloadReason::NotAutoResolvable => manual_row_url_host(&request.page_url)
+            .unwrap_or_else(|| "source check failed".to_string()),
+        ManualDownloadReason::SourceCheckFailed(error) => manual_row_url_host(&request.page_url)
+            .map_or_else(
+                || format!("source check failed: {error}"),
+                |host| format!("{host}\nsource check failed: {error}"),
+            ),
     };
     let display_name = request.display_name.trim();
     let label = if display_name.is_empty() {
@@ -3315,6 +3363,88 @@ mod tests {
                 .exists()
         );
         drop(app);
+    }
+
+    #[test]
+    fn automatic_resolve_restores_imported_gitlab_session_and_retries_when_busy() {
+        use crate::app::app_step2_update_check::{
+            Step2UpdateCheckRequest, start_step2_update_check_with_worker,
+        };
+        use crate::app::github_release_list::synchronize_session;
+
+        let mut app = working_gallery_app("automatic-gitlab-session");
+        app.gitlab_auth.session = std::sync::Arc::new(crate::app::GitLabSession::default());
+        working_gallery_saved_settings(&app);
+        let session = std::sync::Arc::clone(&app.gitlab_auth.session);
+        synchronize_session(&mut app.wizard_state.step2, &session);
+        synchronize_session(&mut app.catalog_screen_state.editor_step2, &session);
+        let catalog = app
+            .catalog_screen_state
+            .editor_step2
+            .repository_session
+            .clone();
+        assert!(app.wizard_state.step2.repository_session.is_some());
+        let inputs = LivePipelineInputs::from(&app);
+        finish_pipeline_arm_after_destination_prep(&mut app, &inputs);
+        assert!(app.install_screen_state.pipeline_flags.armed());
+        assert!(app.wizard_state.step2.repository_session.is_none());
+
+        kick_explicit_resolve_once_with(&mut app, |_| false, |_| panic!("busy dispatch"));
+        assert!(
+            !app.install_screen_state
+                .pipeline_flags
+                .explicit_resolve_started()
+        );
+        assert!(app.step2_update_check_rx.is_none());
+        kick_explicit_resolve_once_with(&mut app, synchronize_install_repository_session, |app| {
+            let request = Step2UpdateCheckRequest {
+                provider: Some(crate::app::mod_downloads::RepositoryProvider::GitLab),
+                exact_gitlab: Vec::new(),
+                gitlab_context: None,
+                game_tab: "BGEE".to_string(),
+                tp_file: "fixture".to_string(),
+                label: "Fixture".to_string(),
+                source_id: "fixture".to_string(),
+                repo: "fixture/mod".to_string(),
+                exact_github: Vec::new(),
+                source_url: "https://gitlab.com/fixture/mod".to_string(),
+                channel: None,
+                tag: None,
+                commit: None,
+                branch: None,
+                release: None,
+                asset: None,
+                pkg: None,
+                requested_version: None,
+            };
+            start_step2_update_check_with_worker(
+                &mut app.wizard_state,
+                &mut app.step2_update_check_rx,
+                vec![request],
+                |requests| {
+                    let context = requests[0].gitlab_context.as_ref().unwrap();
+                    assert!(context.is_current());
+                    assert!(std::sync::Arc::ptr_eq(&context.session, &session));
+                    let (_, receiver) = std::sync::mpsc::channel();
+                    receiver
+                },
+            );
+        });
+        assert!(
+            app.install_screen_state
+                .pipeline_flags
+                .explicit_resolve_started()
+        );
+        assert!(app.step2_update_check_rx.is_some());
+        assert_eq!(
+            app.catalog_screen_state.editor_step2.repository_session,
+            catalog
+        );
+        kick_explicit_resolve_once_with(
+            &mut app,
+            |_| panic!("already started"),
+            |_| panic!("duplicate dispatch"),
+        );
     }
 
     #[test]
@@ -5868,6 +5998,28 @@ mod tests {
         fallback.display_name = String::new();
         let fallback_row = manual_row_from_request(&fallback);
         assert_eq!(fallback_row.label, "Ascension");
+    }
+
+    #[test]
+    fn manual_row_keeps_source_check_error_and_fallback_link() {
+        let mut request = manual_request("Forgotten Armament");
+        request.page_url = "https://gitlab.com/owner/mod".to_string();
+        request.reason =
+            ManualDownloadReason::SourceCheckFailed("HTTP 403: access denied".to_string());
+        let row = manual_row_from_request(&request);
+        assert_eq!(
+            row.from,
+            "gitlab.com\nsource check failed: HTTP 403: access denied"
+        );
+        assert_eq!(row.page_url, request.page_url);
+        assert_eq!(row.status, ManualRowStatus::Waiting);
+        request.page_url.clear();
+        assert_eq!(
+            manual_row_from_request(&request).from,
+            "source check failed: HTTP 403: access denied"
+        );
+        request.reason = ManualDownloadReason::NoSourceEntry;
+        assert_eq!(manual_row_from_request(&request).from, "no source entry");
     }
 
     struct RewriteLogGuard(std::path::PathBuf);

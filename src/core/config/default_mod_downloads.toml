@@ -669,6 +669,130 @@ config_files = []
   pkg_linux = "lin,rar,7z,zip"
   pkg_macos = "mac,rar,7z,zip"
 
+#/////////////////////////////////////////////////////////////////////////////////////////#
+#//                                      GitLab                                         //#
+#/////////////////////////////////////////////////////////////////////////////////////////#
+
+[[mods]]
+categories = ["Tweaks"]
+name = "Morpheus562's Tweaks"
+tp2 = "morpheus-tweaks"
+aliases = []
+config_files = []
+
+  [[mods.sources]]
+  id = "primary"
+  label = "Morpheus562"
+  type = "gitlab"
+  url = "https://gitlab.com/morpheus562/morpheus-tweaks"
+  repo = "morpheus562/morpheus-tweaks"
+  commit = ""
+  tag = ""
+  branch = ""
+  release = ""
+  channel = ""
+  asset = ""
+  subdir_require = ""
+  pkg_windows = "wzp,rar,7z,zip"
+  pkg_linux = "lin,rar,7z,zip"
+  pkg_macos = "mac,rar,7z,zip"
+
+[[mods]]
+categories = ["Items", "BGEE", "BG2EE", "EET", "IWDEE"]
+name = "Forgotten Armament"
+tp2 = "forgotten-armament"
+aliases = []
+config_files = []
+
+  [[mods.sources]]
+  id = "primary"
+  label = "Morpheus562"
+  type = "gitlab"
+  url = "https://gitlab.com/morpheus562/Forgotten-Armament"
+  repo = "morpheus562/Forgotten-Armament"
+  commit = ""
+  tag = ""
+  branch = ""
+  release = ""
+  channel = ""
+  asset = ""
+  subdir_require = ""
+  pkg_windows = "wzp,rar,7z,zip"
+  pkg_linux = "lin,rar,7z,zip"
+  pkg_macos = "mac,rar,7z,zip"
+
+[[mods]]
+categories = ["Tweaks", "Rules", "BGEE", "BG2EE", "EET", "IWDEE"]
+name = "Skills and Abilities"
+tp2 = "skills-and-abilities"
+aliases = []
+config_files = []
+
+  [[mods.sources]]
+  id = "primary"
+  label = "Morpheus562"
+  type = "gitlab"
+  url = "https://gitlab.com/morpheus562/Skills-and-Abilities"
+  repo = "morpheus562/Skills-and-Abilities"
+  commit = ""
+  tag = ""
+  branch = ""
+  release = ""
+  channel = ""
+  asset = ""
+  subdir_require = ""
+  pkg_windows = "wzp,rar,7z,zip"
+  pkg_linux = "lin,rar,7z,zip"
+  pkg_macos = "mac,rar,7z,zip"
+
+[[mods]]
+categories = ["Quests", "Difficulty", "Encounters"]
+name = "Crucible"
+tp2 = "crucible"
+aliases = []
+config_files = []
+
+  [[mods.sources]]
+  id = "primary"
+  label = "Morpheus562"
+  type = "gitlab"
+  url = "https://gitlab.com/morpheus562/crucible"
+  repo = "morpheus562/crucible"
+  commit = ""
+  tag = ""
+  branch = ""
+  release = ""
+  channel = ""
+  asset = ""
+  subdir_require = ""
+  pkg_windows = "wzp,rar,7z,zip"
+  pkg_linux = "lin,rar,7z,zip"
+  pkg_macos = "mac,rar,7z,zip"
+
+[[mods]]
+categories = ["Difficulty", "AI", "Encounters", "BGEE", "SoD", "BG2EE", "EET", "IWDEE"]
+name = "Tactics Remix"
+tp2 = "tactics-remix"
+aliases = []
+config_files = []
+
+  [[mods.sources]]
+  id = "primary"
+  label = "Morpheus562"
+  type = "gitlab"
+  url = "https://gitlab.com/morpheus562/Tactics-Remix"
+  repo = "morpheus562/Tactics-Remix"
+  commit = ""
+  tag = ""
+  branch = ""
+  release = ""
+  channel = ""
+  asset = ""
+  subdir_require = ""
+  pkg_windows = "wzp,rar,7z,zip"
+  pkg_linux = "lin,rar,7z,zip"
+  pkg_macos = "mac,rar,7z,zip"
+
 #////////////////////////////////////////////////#
 #//                Gibberlings3                //#
 #////////////////////////////////////////////////#
@@ -5517,6 +5641,21 @@ config_files = []
   type = "github"
   url = "https://github.com/SpellholdStudios/BP-BGT-Worldmap"
   repo = "SpellholdStudios/BP-BGT-Worldmap"
+  commit = ""
+  tag = ""
+  branch = ""
+  channel = ""
+  asset = ""
+  pkg_windows = "wzp,rar,7z,zip"
+  pkg_linux = "lin,rar,7z,zip"
+  pkg_macos = "mac,rar,7z,zip"
+
+  [[mods.sources]]
+  id = "Spellhold-Studios"
+  label = "Spellhold-Studios"
+  type = "github"
+  url = "https://github.com/Spellhold-Studios/BP-BGT-Worldmap"
+  repo = "Spellhold-Studios/BP-BGT-Worldmap"
   commit = ""
   tag = ""
   branch = ""
@@ -28041,50 +28180,6 @@ config_files = []
   pkg_macos = "mac,rar,7z,zip"
 
 [[mods]]
-categories = ["Quests", "Difficulty", "Encounters"]
-name = "Crucible"
-tp2 = "crucible.tp2"
-aliases = []
-config_files = []
-
-  [[mods.sources]]
-  id = "primary"
-  label = "Morpheus-Mart"
-  type = "page"
-  url = "https://www.morpheus-mart.com/crucible"
-  repo = ""
-  commit = ""
-  tag = ""
-  branch = ""
-  channel = ""
-  asset = ""
-  pkg_windows = "wzp,rar,7z,zip"
-  pkg_linux = "lin,rar,7z,zip"
-  pkg_macos = "mac,rar,7z,zip"
-
-[[mods]]
-categories = ["Items", "BGEE", "BG2EE", "EET", "IWDEE"]
-name = "Forgotten Armament"
-tp2 = "forgotten-armament"
-aliases = []
-config_files = []
-
-  [[mods.sources]]
-  id = "primary"
-  label = "Morpheus-Mart"
-  type = "page"
-  url = "https://www.morpheus-mart.com/forgotten-armament"
-  repo = ""
-  commit = ""
-  tag = ""
-  branch = ""
-  channel = ""
-  asset = ""
-  pkg_windows = "wzp,rar,7z,zip"
-  pkg_linux = "lin,rar,7z,zip"
-  pkg_macos = "mac,rar,7z,zip"
-
-[[mods]]
 categories = ["Kits"]
 name = "morpheus562's Kitpack"
 tp2 = "morpheus562-s-kitpack"
@@ -28096,50 +28191,6 @@ config_files = []
   label = "Morpheus-Mart"
   type = "page"
   url = "https://www.morpheus-mart.com/morpheus562s-kitpack"
-  repo = ""
-  commit = ""
-  tag = ""
-  branch = ""
-  channel = ""
-  asset = ""
-  pkg_windows = "wzp,rar,7z,zip"
-  pkg_linux = "lin,rar,7z,zip"
-  pkg_macos = "mac,rar,7z,zip"
-
-[[mods]]
-categories = ["Tweaks", "Rules", "BGEE", "BG2EE", "EET", "IWDEE"]
-name = "Skills and Abilities"
-tp2 = "skills-and-abilities"
-aliases = []
-config_files = []
-
-  [[mods.sources]]
-  id = "primary"
-  label = "Morpheus-Mart"
-  type = "page"
-  url = "https://www.morpheus-mart.com/skills-and-abilities"
-  repo = ""
-  commit = ""
-  tag = ""
-  branch = ""
-  channel = ""
-  asset = ""
-  pkg_windows = "wzp,rar,7z,zip"
-  pkg_linux = "lin,rar,7z,zip"
-  pkg_macos = "mac,rar,7z,zip"
-
-[[mods]]
-categories = ["Difficulty", "AI", "Encounters", "BGEE", "SoD", "BG2EE", "EET", "IWDEE"]
-name = "Tactics Remix"
-tp2 = "tactics-remix"
-aliases = []
-config_files = []
-
-  [[mods.sources]]
-  id = "primary"
-  label = "Morpheus-Mart"
-  type = "page"
-  url = "https://www.morpheus-mart.com/tactics-remix"
   repo = ""
   commit = ""
   tag = ""

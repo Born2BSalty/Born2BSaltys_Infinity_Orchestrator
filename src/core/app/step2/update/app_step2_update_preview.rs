@@ -721,7 +721,7 @@ fn queue_source_request(
             gitlab_context: None,
             repo: repo.to_string(),
             exact_github: source.exact_github.clone(),
-            source_url: String::new(),
+            source_url: mod_downloads::source_open_url(source).unwrap_or_default(),
             channel: source.channel.clone(),
             tag: source.tag.clone(),
             commit: source.commit.clone(),
@@ -933,6 +933,21 @@ mod tests {
             assert_eq!(requests[0].requested_version.as_deref(), Some("1.5"));
             assert_eq!(source.url, url);
         }
+    }
+
+    #[test]
+    fn repository_queue_preserves_github_fallback_url_and_pin() {
+        let source = ModDownloadSource {
+            tp2: "setup-mod.tp2".to_string(),
+            github: Some("owner/mod".to_string()),
+            commit: Some("abc123".to_string()),
+            ..ModDownloadSource::default()
+        };
+        let mut requests = Vec::new();
+        queue_source_request("BGEE", &source.tp2, "Mod", None, &source, &mut requests);
+        assert_eq!(requests[0].source_url, "https://github.com/owner/mod");
+        assert_eq!(requests[0].repo, "owner/mod");
+        assert_eq!(requests[0].commit, source.commit);
     }
 
     #[test]
@@ -1469,6 +1484,7 @@ mod gitlab_gl4_tests {
             Some(mod_downloads::RepositoryProvider::GitLab)
         );
         assert_eq!(request.repo, "Group/Sub/Mod");
+        assert_eq!(request.source_url, "https://gitlab.com/Group/Sub/Mod");
         assert_eq!(request.exact_gitlab, source.exact_gitlab);
         assert_eq!(request.source_id, "stable-id");
         assert_eq!(request.label, "Chosen name");

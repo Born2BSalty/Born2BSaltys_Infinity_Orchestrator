@@ -5600,8 +5600,8 @@ fn source_categories_sheet_scroll<T>(harness: &mut Harness<'_, T>, size: egui::V
             modifiers: egui::Modifiers::NONE,
         },
     ]);
-    harness.run();
     harness.run_steps(12);
+    harness.run();
 }
 
 fn source_categories_sheet_click<T>(harness: &mut Harness<'_, T>, text: &str) {
@@ -5973,6 +5973,44 @@ fn source_categories_editor_all_configured_choices_scroll_and_footer() {
                 .categories
                 .contains(&last)
         );
+    }
+}
+
+#[test]
+fn source_categories_editor_crowded_chips_remain_readable() {
+    let _lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    for (theme, palette) in [("dark", ThemePalette::Dark), ("light", ThemePalette::Light)] {
+        for (width, size) in [
+            ("normal", egui::vec2(1570.0, 1002.0)),
+            ("narrow", egui::vec2(1100.0, 760.0)),
+        ] {
+            let mut harness = source_tag_versions_scene(size, palette);
+            let categories = [
+                "Tweaks", "Rules", "BG1", "BG2", "BGEE", "SoD", "BG2EE", "EET", "Tutu", "BGT",
+                "IWD", "IWDEE",
+            ];
+            let versions = &mut harness.state_mut().app.wizard_state.step2.versions_ui;
+            versions.source_form.as_mut().unwrap().kept.categories =
+                categories.iter().map(|value| (*value).to_owned()).collect();
+            harness.run();
+            source_categories_sheet_scroll(&mut harness, size, -3000.0);
+            for category in categories {
+                let text = format!("{category}  ×");
+                let bounds = catalog_painted_text(&harness, &text);
+                assert!(harness.output().shapes.iter().any(|shape| {
+                    text_bounds(&shape.shape, &text).is_some()
+                        && shape.clip_rect.contains_rect(bounds)
+                }));
+                assert!(
+                    bounds.width() >= 20.0 && bounds.height() < 24.0,
+                    "{category}: {bounds:?}"
+                );
+            }
+            source_categories_sheet_capture(&mut harness, &format!("crowded-wrap-{theme}-{width}"));
+        }
     }
 }
 

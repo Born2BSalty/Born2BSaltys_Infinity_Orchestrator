@@ -58,6 +58,12 @@ fn restore_parser_rules(
     failure
 }
 
+fn sweep_workspace_staging_root(step1: &Step1State, valid: bool) {
+    if let Some(root) = validated_workspace_staging_root(step1, valid) {
+        crate::mods::sweep_roots_in_background(vec![root]);
+    }
+}
+
 pub fn populate_wizard_state_from_workspace(
     workspace: &ModlistWorkspaceState,
     entry: &ModlistEntry,
@@ -125,6 +131,7 @@ pub fn populate_wizard_state_from_workspace(
         );
     }
     select_mods_source(workspace, settings.as_ref(), &mut wizard_state.step1);
+    sweep_workspace_staging_root(&wizard_state.step1, derive_failure.is_none());
 
     reset_scanned_step2_set(wizard_state);
     wizard_state.step3.answer_book.clear();
@@ -2523,3 +2530,12 @@ mod parser_rules_workspace_tests {
         }
     }
 }
+
+fn validated_workspace_staging_root(step1: &Step1State, valid: bool) -> Option<std::path::PathBuf> {
+    let value = step1.mods_folder.trim();
+    (valid && !value.is_empty()).then(|| std::path::PathBuf::from(value))
+}
+
+#[cfg(test)]
+#[path = "workspace_staging_tests.rs"]
+mod staging_tests;
