@@ -1261,6 +1261,7 @@ fn render_sheet(app: &mut OrchestratorApp, ctx: &egui::Context, palette: ThemePa
             Some(Step2Action::RequestReleaseList { repo, provider }) => app
                 .catalog_runtime
                 .request_releases(&mut app.catalog_screen_state, repo, provider),
+            Some(Step2Action::OpenSelectedWeb(url)) => ctx.open_url(egui::OpenUrl::new_tab(url)),
             Some(Step2Action::SaveSourceForm) => {
                 let previous_status = app.catalog_screen_state.status.clone();
                 if app

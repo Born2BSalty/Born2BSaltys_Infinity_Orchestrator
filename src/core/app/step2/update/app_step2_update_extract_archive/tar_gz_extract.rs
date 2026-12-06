@@ -15,6 +15,15 @@ pub fn is_tar_gz_archive(path: &Path) -> bool {
             value
                 .get(value.len().saturating_sub(".tar.gz".len())..)
                 .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".tar.gz"))
+                || value.rsplit_once('.').is_some_and(|(stem, ext)| {
+                    ext.eq_ignore_ascii_case("gz")
+                        && stem.rsplit_once('.').is_some_and(|(stem, hash)| {
+                            crate::install_runtime::archive_store::valid_hash(hash)
+                                && stem
+                                    .rsplit_once('.')
+                                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("tar"))
+                        })
+                })
                 || path
                     .extension()
                     .and_then(|suffix| suffix.to_str())

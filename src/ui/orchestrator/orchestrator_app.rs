@@ -923,6 +923,11 @@ impl OrchestratorApp {
         if !crate::ui::install::stage_downloading::guard_pipeline_working_folders(self) {
             return;
         }
+        let destination = self.install_screen_state.destination.clone();
+        crate::ui::install::stage_downloading::ingest_downloaded_archives_once(self, &destination);
+        if self.install_screen_state.pipeline_arm_error.is_some() {
+            return;
+        }
         let install_ctx_refs_path = self.install_ctx_refs_path();
         let started = app_step2_update_extract::start_step2_update_extract(
             &mut self.wizard_state,
@@ -1026,30 +1031,34 @@ impl OrchestratorApp {
                     }
                 }
                 Ok(ArchiveSkipEvent::AssetHashStarted { .. }) => {}
-                Ok(ArchiveSkipEvent::AssetHashed {
-                    index,
-                    was_skipped,
-                    label,
-                    dest_display,
-                }) => {
+                Ok(ArchiveSkipEvent::AssetHashed { index, .. }) => {
                     if let Ok(mut g) = hash_progress.lock() {
                         let (c, t) = g.unwrap_or((0, 0));
                         *g = Some((c + 1, t));
                     }
                     install_screen_state.hashed_indices.insert(index);
-                    if was_skipped && let Some(dest) = dest_display {
+                }
+                Ok(ArchiveSkipEvent::Finished {
+                    summary, resolved, ..
+                }) => {
+                    *archive_skip_rx = None;
+                    install_screen_state.skip_indices.clear();
+                    for (index, asset, archive) in resolved {
+                        if !wizard_state
+                            .step2
+                            .update_selected_update_assets
+                            .get(index)
+                            .is_some_and(|current| current.same_download_identity(&asset))
+                        {
+                            continue;
+                        }
                         wizard_state
                             .step2
                             .update_selected_downloaded_sources
-                            .push(format!("{label} -> {dest}"));
+                            .push(format!("{} -> {}", asset.label, archive.path.display()));
+                        wizard_state.step2.record_resolved_archive(&asset, archive);
+                        install_screen_state.skip_indices.insert(index);
                     }
-                }
-                Ok(ArchiveSkipEvent::Finished {
-                    summary,
-                    skipped_indices,
-                }) => {
-                    *archive_skip_rx = None;
-                    install_screen_state.skip_indices = skipped_indices.into_iter().collect();
                     install_screen_state
                         .pipeline_flags
                         .set_archive_skip_completed(true);
@@ -1864,6 +1873,7 @@ mod tests {
                     .send(ArchiveSkipEvent::Finished {
                         summary: SkipSummary::default(),
                         skipped_indices: vec![0],
+                        resolved: Vec::new(),
                     })
                     .unwrap();
             }
@@ -2788,6 +2798,8 @@ mod tests {
 
     #[test]
     fn pipeline_nothing_to_download_refusal_kicks_the_pipeline_extract() {
+        use crate::install_runtime::archive_store;
+
         let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2805,13 +2817,11 @@ mod tests {
             asset_url: "http://127.0.0.1:9/cached.zip".to_string(),
             installed_source_ref: None,
         };
-        std::fs::write(
-            archive_dir.join(crate::app::app_step2_update_download::archive_file_name(
-                &asset,
-            )),
-            b"not-a-real-archive",
-        )
-        .unwrap();
+        let archive_path = archive_dir.join(
+            crate::app::app_step2_update_download::archive_file_name(&asset),
+        );
+        std::fs::write(&archive_path, b"not-a-real-archive").unwrap();
+        let hash = archive_store::hash_file(&archive_path).unwrap();
 
         let mut app = OrchestratorApp::new_isolated_for_test("dl-engine-pipeline-all-cached");
         let sources_path = crate::app::mod_downloads::mod_downloads_user_path();
@@ -2827,6 +2837,13 @@ mod tests {
         app.wizard_state.step1.mods_folder = root.path.join("mods").to_string_lossy().into_owned();
         app.wizard_state.step1.mods_backup_folder =
             root.path.join("backup").to_string_lossy().into_owned();
+        app.wizard_state.step2.record_resolved_archive(
+            &asset,
+            archive_store::ResolvedArchive {
+                path: archive_path,
+                hash,
+            },
+        );
         app.wizard_state.step2.update_selected_update_assets = vec![asset];
         app.wizard_state.step2.update_selected_download_scope = Some("leftover".to_string());
         app.wizard_state.modlist_auto_build_active = true;

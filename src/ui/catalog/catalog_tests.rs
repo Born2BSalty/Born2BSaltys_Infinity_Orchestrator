@@ -145,10 +145,10 @@ fn catalog_shared_source_kind_and_prerelease_notices_roundtrip() {
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-struct FixtureRoot(PathBuf);
+pub(super) struct FixtureRoot(PathBuf);
 
 impl FixtureRoot {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "catalog_fixture_{}_{}",
@@ -169,7 +169,7 @@ impl FixtureRoot {
         Ok(guard)
     }
 
-    fn join(&self, name: &str) -> PathBuf {
+    pub(super) fn join(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }
 }
@@ -217,7 +217,7 @@ fn fixture_sources() -> Vec<ModDownloadSource> {
     vec![github_source(), direct, page, mart]
 }
 
-fn write_archive(path: &Path, files: &[(&str, &[u8])]) {
+pub(super) fn write_archive(path: &Path, files: &[(&str, &[u8])]) {
     use std::io::Write;
     let file = std::fs::File::create(path).unwrap();
     let mut zip = zip::ZipWriter::new(file);
@@ -308,7 +308,7 @@ fn fixture_state() -> CatalogScreenState {
     state
 }
 
-fn destination(root: &FixtureRoot) -> CatalogDestination {
+pub(super) fn destination(root: &FixtureRoot) -> CatalogDestination {
     CatalogDestination {
         mods_root: root.join("mods"),
         archives: root.join("archives"),
@@ -2029,6 +2029,40 @@ fn catalog_detail_text_and_glyph_share_external_target() {
             "https://github.com/Fixture/The_Darkest_Day"
         );
     }
+}
+
+#[test]
+fn catalog_fork_arrow_opens_the_fork_without_selecting_it() {
+    let _ambient_lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ambient_guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    let mut harness = catalog_scene(egui::vec2(1570.0, 1002.0), ThemePalette::Dark, "forks");
+    let bounds = harness
+        .output()
+        .shapes
+        .iter()
+        .find_map(|shape| text_bounds(&shape.shape, "\u{f08e}"))
+        .unwrap();
+    let repo = harness
+        .state()
+        .app
+        .catalog_screen_state
+        .source("tdd")
+        .unwrap()
+        .github
+        .clone();
+
+    catalog_pointer_click(&mut harness, bounds.center());
+
+    let scene = harness.state();
+    assert_eq!(scene.urls, [fixture_fork().html_url]);
+    let catalog = &scene.app.catalog_screen_state;
+    assert_eq!(catalog.source("tdd").unwrap().github, repo);
+    assert_eq!(
+        catalog.editor_step2.versions_ui.sheet,
+        Some(crate::app::state::VersionsSheet::Forks)
+    );
 }
 
 fn assert_catalog_clipping(

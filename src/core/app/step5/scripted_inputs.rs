@@ -2,34 +2,58 @@
 // Copyright (c) 2026 Born2BSalty
 
 use super::answer_capture::{CaptureComponentKey, ReplayEntry, ReplayPlan};
-use super::command_config::build_install_command_config;
 use crate::app::game_authority::GameSlot;
-use crate::app::state::Step1State;
 use crate::app::wlb_inputs::{decode_answers, marker_spec, parse_identity};
+use crate::install::step5_command_config::InstallCommandConfig;
 use crate::install::step5_command_log_paths::{resolve_bg2_log_file, resolve_bgee_log_file};
+use std::collections::BTreeMap;
 use std::fs;
 
-pub(crate) fn load_from_step1(step1: &Step1State) -> Result<ReplayPlan, String> {
-    let config = build_install_command_config(step1);
+pub(crate) type InstallModPlan = BTreeMap<GameSlot, BTreeMap<String, usize>>;
+
+pub(crate) struct InstallAttemptInputs {
+    pub(crate) mod_plan: InstallModPlan,
+    pub(crate) replay: Result<ReplayPlan, String>,
+}
+
+pub(crate) fn load_attempt_inputs(config: &InstallCommandConfig) -> InstallAttemptInputs {
     let paths = match config.game_install.as_str() {
         "EET" => vec![
-            (GameSlot::First, resolve_bgee_log_file(&config)),
-            (GameSlot::Second, resolve_bg2_log_file(&config)),
+            (GameSlot::First, resolve_bgee_log_file(config)),
+            (GameSlot::Second, resolve_bg2_log_file(config)),
         ],
-        "BG2EE" => vec![(GameSlot::Second, resolve_bg2_log_file(&config))],
-        _ => vec![(GameSlot::First, resolve_bgee_log_file(&config))],
+        "BG2EE" => vec![(GameSlot::Second, resolve_bg2_log_file(config))],
+        _ => vec![(GameSlot::First, resolve_bgee_log_file(config))],
     };
     let logs = paths
         .into_iter()
         .filter_map(|(slot, path)| fs::read_to_string(path).ok().map(|text| (slot, text)))
         .collect::<Vec<_>>();
-    load_from_logs(
-        &logs,
-        super::prompt_memory::list_component_sequences()
-            .into_iter()
-            .collect(),
-    )
+    InstallAttemptInputs {
+        mod_plan: ordered_mods_from_logs(&logs),
+        replay: load_from_logs(
+            &logs,
+            super::prompt_memory::list_component_sequences()
+                .into_iter()
+                .collect(),
+        ),
+    }
 }
+
+pub(crate) fn ordered_mods_from_logs(logs: &[(GameSlot, String)]) -> InstallModPlan {
+    let mut plan = InstallModPlan::new();
+    for (slot, raw) in logs {
+        let mods = plan.entry(*slot).or_default();
+        for identity in raw.lines().filter_map(parse_identity) {
+            if !identity.normalized_tp2.is_empty() {
+                let next_index = mods.len() + 1;
+                mods.entry(identity.normalized_tp2).or_insert(next_index);
+            }
+        }
+    }
+    plan
+}
+
 pub(crate) fn load_from_logs(
     logs: &[(GameSlot, String)],
     legacy_fallback: Vec<(String, Vec<String>)>,

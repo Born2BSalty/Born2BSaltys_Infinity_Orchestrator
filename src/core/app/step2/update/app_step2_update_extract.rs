@@ -507,6 +507,7 @@ mod tests {
             tp2_rename: None,
             subdir_require: None,
             archive_path: root.subdir("archives").join(format!("{label}.zip")),
+            logical_archive_name: None,
             mods_root: root.subdir("mods"),
             backup_root: root.subdir("backup"),
             target_root: None,

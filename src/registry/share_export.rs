@@ -588,17 +588,12 @@ pub fn build_archive_meta_from_install_lock(
     destination: &str,
     archive_dir: &std::path::Path,
 ) -> Vec<ArchiveMeta> {
-    use crate::install_runtime::archive_store::{InstallArchiveLock, stored_filename};
+    use crate::install_runtime::archive_store::{ArchiveIndex, InstallArchiveLock};
     let lock = InstallArchiveLock::load(destination);
+    let index = ArchiveIndex::load(archive_dir);
     let mut out = Vec::with_capacity(lock.resolved.len());
     for (name, hash) in &lock.resolved {
-        let stored = archive_dir.join(stored_filename(name, hash));
-        let deterministic = archive_dir.join(name);
-        let size = std::fs::metadata(&stored)
-            .or_else(|_| std::fs::metadata(&deterministic))
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .map(|m| m.len());
+        let size = index.installed_archive_size(archive_dir, name, hash);
         let Some(size) = size else {
             continue;
         };

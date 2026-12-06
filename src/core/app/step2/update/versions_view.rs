@@ -1415,6 +1415,7 @@ mod tests {
             final_bytes: bytes,
             total: Some(bytes),
             error: error.map(str::to_string),
+            archive: None,
         }
     }
 

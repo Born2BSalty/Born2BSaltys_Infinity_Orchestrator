@@ -37,6 +37,7 @@ pub(super) fn job(root: &Fixture, mods: &Path, archive: &Path) -> Step2UpdateExt
         tp2_rename: None,
         subdir_require: None,
         archive_path: archive.to_path_buf(),
+        logical_archive_name: None,
         mods_root: mods.to_path_buf(),
         backup_root: root.root.join("backups"),
         target_root: None,

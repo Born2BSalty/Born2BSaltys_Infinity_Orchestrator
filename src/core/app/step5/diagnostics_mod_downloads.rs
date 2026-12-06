@@ -175,12 +175,12 @@ fn write_update_download_json(
         "archive_dir": state.step1.mods_archive_folder,
         "assets": state.step2.update_selected_update_assets.iter().map(|asset| {
             let archive_name = app_step2_update_download::archive_file_name(asset);
-            let archive_path = archive_dir.join(&archive_name);
+            let archive_path = diagnostic_archive_path(state, asset, &archive_dir, &archive_name);
             json!({
                 "asset": update_asset_json(asset),
                 "archive_file_name": archive_name,
                 "archive_path": archive_path,
-                "archive_exists": archive_path.exists(),
+                "archive_exists": archive_path.as_deref().is_some_and(Path::exists),
             })
         }).collect::<Vec<_>>(),
         "downloaded_sources": state.step2.update_selected_downloaded_sources,
@@ -207,13 +207,13 @@ fn write_update_extract_json(
         "source_load_error": source_load.error,
         "jobs": state.step2.update_selected_update_assets.iter().map(|asset| {
             let archive_name = app_step2_update_download::archive_file_name(asset);
-            let archive_path = archive_dir.join(&archive_name);
+            let archive_path = diagnostic_archive_path(state, asset, &archive_dir, &archive_name);
             let source = resolve_selected_source(state, &source_load, &asset.tp_file);
             json!({
                 "asset": update_asset_json(asset),
                 "archive_file_name": archive_name,
                 "archive_path": archive_path,
-                "archive_exists": archive_path.exists(),
+                "archive_exists": archive_path.as_deref().is_some_and(Path::exists),
                 "selected_source_id": selected_source_id(state, &asset.tp_file),
                 "aliases": source.as_ref().map_or_else(Default::default, |source| source.aliases.clone()),
                 "tp2_rename": source.as_ref().and_then(|source| source.tp2_rename.as_ref()).map(|rename| json!({
@@ -229,6 +229,22 @@ fn write_update_extract_json(
     });
     fs::write(&out_path, serde_json::to_string_pretty(&payload)?)?;
     Ok(out_path)
+}
+
+fn diagnostic_archive_path(
+    state: &WizardState,
+    asset: &Step2UpdateAsset,
+    archive_dir: &Path,
+    logical_name: &str,
+) -> Option<PathBuf> {
+    let step2 = &state.step2;
+    if step2.download_asset_failed(asset) {
+        return None;
+    }
+    if let Some(archive) = step2.resolved_archive(asset) {
+        return (archive.path.parent() == Some(archive_dir)).then(|| archive.path.clone());
+    }
+    (!step2.requires_resolved_archive(asset)).then(|| archive_dir.join(logical_name))
 }
 
 fn write_tp2_resolution_json(
@@ -374,4 +390,71 @@ fn current_mod_root(state: &WizardState, game_tab: &str, tp_file: &str) -> Optio
     Path::new(mod_state.tp2_path.trim())
         .parent()
         .map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::state::DownloadOrigin;
+    use crate::install_runtime::archive_store::ResolvedArchive;
+
+    #[test]
+    fn archive_diagnostics_follow_the_current_install_asset() {
+        let mut state = WizardState::default();
+        let asset = Step2UpdateAsset {
+            game_tab: "BGEE".to_string(),
+            tp_file: "setup-example.tp2".to_string(),
+            label: "Example".to_string(),
+            source_id: "github".to_string(),
+            tag: "v1".to_string(),
+            asset_name: "example.zip".to_string(),
+            asset_url: String::new(),
+            installed_source_ref: None,
+            resolved_repository: None,
+        };
+        let archive_dir = Path::new("archives");
+        let logical_name = app_step2_update_download::archive_file_name(&asset);
+        let old_archive = archive_dir.join(&logical_name);
+        let resolved_path = archive_dir.join("renamed-archive.zip");
+        state.step2.update_selected_download_origin = DownloadOrigin::InstallPipeline;
+        assert_eq!(
+            diagnostic_archive_path(&state, &asset, archive_dir, &logical_name),
+            Some(old_archive.clone())
+        );
+
+        state.step2.set_download_assets(
+            std::slice::from_ref(&asset),
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(
+            diagnostic_archive_path(&state, &asset, archive_dir, &logical_name),
+            None
+        );
+        state.step2.record_resolved_archive(
+            &asset,
+            ResolvedArchive {
+                path: resolved_path.clone(),
+                hash: "1".repeat(32),
+            },
+        );
+        assert_eq!(
+            diagnostic_archive_path(&state, &asset, archive_dir, &logical_name),
+            Some(resolved_path)
+        );
+
+        state.step2.record_download_asset_outcome(&asset, false);
+        assert_eq!(
+            diagnostic_archive_path(&state, &asset, archive_dir, &logical_name),
+            None
+        );
+        state.step2.update_selected_download_origin = DownloadOrigin::Workspace;
+        assert_eq!(
+            diagnostic_archive_path(&state, &asset, archive_dir, &logical_name),
+            None
+        );
+        assert_eq!(
+            diagnostic_archive_path(&WizardState::default(), &asset, archive_dir, &logical_name),
+            Some(old_archive)
+        );
+    }
 }

@@ -28,17 +28,8 @@ pub fn render(
     workspace_progress_bar::render(ui, palette, &orchestrator.workspace_view);
 
     let current = orchestrator.workspace_view.current_step;
-    workspace_hint_line::render(ui, palette, current);
-
-    let nav_reserve = 84.0;
-    let avail_h = ui.available_height();
-    let body_h = (avail_h - nav_reserve).max(0.0);
-    ui.allocate_ui(egui::vec2(ui.available_width(), body_h), |ui| {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                workspace_step_router::render(ui, orchestrator);
-            });
+    render_step_body(ui, palette, current, |ui| {
+        workspace_step_router::render(ui, orchestrator);
     });
 
     enforce_mod_language_rescan_gate(orchestrator);
@@ -75,6 +66,23 @@ pub fn render(
             orchestrator.nav = NavDestination::Home;
         }
     }
+}
+
+pub(crate) fn render_step_body<R>(
+    ui: &mut egui::Ui,
+    palette: crate::ui::shared::redesign_tokens::ThemePalette,
+    step: WorkspaceStep,
+    render: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    workspace_hint_line::render(ui, palette, step);
+    let body_h = (ui.available_height() - NAV_BAR_RESERVE_PX).max(0.0);
+    ui.allocate_ui(egui::vec2(ui.available_width(), body_h), |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, render)
+            .inner
+    })
+    .inner
 }
 
 pub(crate) const fn enforce_mod_language_rescan_gate(orchestrator: &mut OrchestratorApp) -> bool {
@@ -232,7 +240,7 @@ fn write_step4_weidu_logs_unconditional(
     Ok(())
 }
 
-pub const NAV_BAR_RESERVE_PX: f32 = 84.0;
+const NAV_BAR_RESERVE_PX: f32 = 84.0;
 
 #[cfg(test)]
 mod tests {

@@ -30,6 +30,11 @@ pub(crate) struct Step2UpdateRunState {
     pub(in crate::app) update_check_gitlab_context:
         Option<crate::app::github_release_list::RepositorySession>,
     download_failed_assets: Vec<Step2UpdateAsset>,
+    download_assets: Option<Vec<Option<Step2UpdateAsset>>>,
+    resolved_archives: Vec<(
+        Step2UpdateAsset,
+        crate::install_runtime::archive_store::ResolvedArchive,
+    )>,
 }
 
 pub use state_step3::{InstallerAnswerDraft, InstallerAnswerTarget, InstallerAnswersEditor};

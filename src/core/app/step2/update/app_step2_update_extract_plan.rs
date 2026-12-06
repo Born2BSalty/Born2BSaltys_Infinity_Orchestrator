@@ -10,7 +10,7 @@ use crate::app::app_step2_update_source_refs::{
 };
 use crate::app::game_authority::{self, GameSlot};
 use crate::app::mod_downloads;
-use crate::app::state::{Step2UpdateAsset, WizardState};
+use crate::app::state::{DownloadOrigin, Step2UpdateAsset, WizardState};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Step2UpdateExtractJob {
@@ -20,6 +20,7 @@ pub(crate) struct Step2UpdateExtractJob {
     pub(crate) tp2_rename: Option<mod_downloads::ModDownloadTp2Rename>,
     pub(crate) subdir_require: Option<String>,
     pub(crate) archive_path: PathBuf,
+    pub(crate) logical_archive_name: Option<String>,
     pub(crate) mods_root: PathBuf,
     pub(crate) backup_root: PathBuf,
     pub(crate) target_root: Option<PathBuf>,
@@ -75,16 +76,30 @@ pub(crate) fn build_extract_jobs(
             .push(err.clone());
     }
 
+    let tracked_workspace = state.step2.update_selected_download_origin
+        == DownloadOrigin::Workspace
+        && state.step2.tracks_archive_paths();
     for asset in &state.step2.update_selected_update_assets {
         if scope.is_some_and(|tp2| mod_downloads::normalize_mod_download_tp2(&asset.tp_file) != tp2)
         {
             continue;
         }
-        if asset.resolved_repository.is_some() && state.step2.download_asset_failed(asset) {
+        let requires_resolved_archive = state.step2.requires_resolved_archive(asset);
+        if state.step2.download_asset_failed(asset)
+            || (tracked_workspace && !requires_resolved_archive)
+        {
             continue;
         }
-        let archive_path = archive_dir.join(app_step2_update_download::archive_file_name(asset));
-        if !archive_path.exists() {
+        let selected = state.step2.resolved_archive(asset);
+        if selected.is_none() && requires_resolved_archive {
+            continue;
+        }
+        let logical_archive_name = app_step2_update_download::archive_file_name(asset);
+        let archive_path = selected.map_or_else(
+            || archive_dir.join(&logical_archive_name),
+            |archive| archive.path.clone(),
+        );
+        if archive_path.parent() != Some(archive_dir) || !archive_path.is_file() {
             continue;
         }
         let source = resolve_asset_source(&source_load, asset);
@@ -113,6 +128,7 @@ pub(crate) fn build_extract_jobs(
             tp2_rename,
             subdir_require,
             archive_path,
+            logical_archive_name: selected.is_some().then_some(logical_archive_name),
             mods_root: mods_root.clone(),
             backup_root: PathBuf::from(state.step1.mods_backup_folder.trim()),
             target_root: current_mod_root(state, &asset.game_tab, &asset.tp_file),
@@ -145,6 +161,7 @@ pub(crate) fn build_global_extract_job(
         tp2_rename: source.tp2_rename.clone(),
         subdir_require: source.subdir_require.clone(),
         archive_path: archive_dir.join(app_step2_update_download::archive_file_name(asset)),
+        logical_archive_name: None,
         mods_root: mods_root.to_path_buf(),
         backup_root: backup_root.to_path_buf(),
         target_root: None,
@@ -247,6 +264,7 @@ fn is_single_child_wrapper(parent: &Path, child: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
@@ -360,6 +378,103 @@ mod tests {
     }
 
     #[test]
+    fn extract_uses_the_resolved_archive_and_never_falls_back_to_old_bytes() {
+        use crate::install_runtime::archive_skip_async::{
+            ArchiveSkipEvent, AsyncSkipInput, start_async_archive_skip,
+        };
+        use crate::install_runtime::archive_store::hash_file;
+        use crate::registry::share_export::ArchiveMeta;
+
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = TestRoot::new("resolved_install_extract");
+        root.write_sources(&["alpha"]);
+        let archive_dir = root.archive_dir();
+        let asset = asset("alpha.tp2", "Alpha", "1.0");
+        let name = app_step2_update_download::archive_file_name(&asset);
+        let logical = archive_dir.join(&name);
+        let path = archive_dir.join("renamed-archive.bin");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        zip.start_file("alpha/alpha.tp2", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"BACKUP ~alpha/backup~\nVERSION ~1.0~\n")
+            .unwrap();
+        zip.finish().unwrap();
+        let rx = start_async_archive_skip(
+            AsyncSkipInput {
+                archive_dir: archive_dir.clone(),
+                assets: vec![asset.clone()],
+            },
+            vec![ArchiveMeta {
+                name: name.clone(),
+                size: fs::metadata(&path).unwrap().len(),
+                hash: hash_file(&path).unwrap(),
+            }],
+        );
+        let resolved = loop {
+            if let ArchiveSkipEvent::Finished { resolved, .. } =
+                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+            {
+                break resolved;
+            }
+        };
+        assert_eq!(resolved.len(), 1);
+        let (_, cached_asset, cached) = resolved.into_iter().next().unwrap();
+        assert_eq!(cached.path, path);
+        let refs_path = root.0.join("refs.json");
+        let mut state = WizardState::default();
+        state.step1.mods_folder = root.0.join("mods").to_string_lossy().into_owned();
+        state.step2.update_selected_download_origin = DownloadOrigin::InstallPipeline;
+        state.step2.update_selected_update_assets = vec![asset.clone()];
+        state.step2.set_download_assets(
+            std::slice::from_ref(&asset),
+            &std::collections::HashSet::new(),
+        );
+        state
+            .step2
+            .record_resolved_archive(&cached_asset, cached.clone());
+
+        let plan = build_extract_jobs(&mut state, &archive_dir, Some(&refs_path), None);
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.jobs[0].archive_path, path);
+        state.step2.update_selected_download_origin = DownloadOrigin::Workspace;
+        let plan = build_extract_jobs(&mut state, &archive_dir, Some(&refs_path), None);
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.jobs[0].archive_path, path);
+        let (installed, record) =
+            crate::app::app_step2_update_extract::archive::extract_one_archive_global(
+                &plan.jobs[0],
+            )
+            .unwrap();
+        assert!(installed.join("alpha.tp2").exists());
+        let archive = record.archive.unwrap();
+        assert_eq!(archive.name, name);
+        assert_eq!(archive.hash, cached.hash);
+        assert_eq!(archive.size, fs::metadata(&path).unwrap().len());
+        assert!(!logical.exists());
+
+        fs::write(&logical, b"old archive").unwrap();
+        fs::remove_file(path).unwrap();
+        let plan = build_extract_jobs(&mut state, &archive_dir, Some(&refs_path), None);
+        assert!(plan.jobs.is_empty());
+        state.step2.record_download_asset_outcome(&asset, false);
+        let plan = build_extract_jobs(&mut state, &archive_dir, Some(&refs_path), None);
+        assert!(plan.jobs.is_empty());
+        assert_eq!(fs::read(&logical).unwrap(), b"old archive");
+
+        let mut legacy = WizardState::default();
+        legacy
+            .step1
+            .mods_folder
+            .clone_from(&state.step1.mods_folder);
+        legacy.step2.update_selected_update_assets = vec![asset];
+        let plan = build_extract_jobs(&mut legacy, &archive_dir, Some(&refs_path), None);
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.jobs[0].archive_path, logical);
+    }
+
+    #[test]
     fn scoped_extract_plan_only_holds_the_scoped_assets() {
         let _lock = AMBIENT_TEST_LOCK
             .lock()
@@ -390,6 +505,63 @@ mod tests {
 
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].tp_file, "alpha.tp2");
+    }
+
+    #[test]
+    fn tracked_workspace_extract_skips_unattempted_archives() {
+        use crate::install_runtime::archive_store::{ResolvedArchive, hash_file};
+        use std::collections::HashSet;
+
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = TestRoot::new("tracked_workspace_skip");
+        root.write_sources(&["alpha", "beta", "gamma"]);
+        let archive_dir = root.archive_dir();
+        let assets = [
+            asset("alpha.tp2", "Alpha", "1.0"),
+            asset("beta.tp2", "Beta", "1.0"),
+            asset("gamma.tp2", "Gamma", "1.0"),
+        ];
+        let mut state = WizardState::default();
+        state.step1.mods_folder = root.0.join("mods").to_string_lossy().into_owned();
+        state.step2.update_selected_download_origin = DownloadOrigin::Workspace;
+        state.step2.update_selected_update_assets = assets.to_vec();
+
+        let cached_path = archive_dir.join("cached-beta.zip");
+        fs::write(&cached_path, b"cached beta").unwrap();
+        state.step2.record_resolved_archive(
+            &assets[1],
+            ResolvedArchive {
+                hash: hash_file(&cached_path).unwrap(),
+                path: cached_path.clone(),
+            },
+        );
+        let legacy = archive_dir.join(app_step2_update_download::archive_file_name(&assets[2]));
+        fs::write(&legacy, b"old gamma").unwrap();
+        state
+            .step2
+            .set_download_assets(&assets, &HashSet::from([1, 2]));
+
+        let downloaded_path = archive_dir.join("downloaded-alpha.zip");
+        fs::write(&downloaded_path, b"downloaded alpha").unwrap();
+        state.step2.record_resolved_archive(
+            &assets[0],
+            ResolvedArchive {
+                hash: hash_file(&downloaded_path).unwrap(),
+                path: downloaded_path.clone(),
+            },
+        );
+
+        let refs_path = root.0.join("refs.json");
+        let plan = build_extract_jobs(&mut state, &archive_dir, Some(&refs_path), None);
+        assert_eq!(plan.jobs.len(), 1);
+        assert_eq!(plan.jobs[0].archive_path, downloaded_path);
+        assert_eq!(
+            state.step2.resolved_archive(&assets[1]).unwrap().path,
+            cached_path
+        );
+        assert_eq!(fs::read(&legacy).unwrap(), b"old gamma");
     }
 
     #[test]
@@ -651,6 +823,7 @@ mod gitlab_gl5_tests {
                 final_bytes: 10,
                 total: Some(10),
                 error: error.map(str::to_string),
+                archive: None,
             })
             .unwrap();
         }

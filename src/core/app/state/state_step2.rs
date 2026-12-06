@@ -3,7 +3,7 @@
 
 use super::Step2UpdateRunState;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use crate::app::app_step2_update_source_refs::RemoteFileFacts;
@@ -377,21 +377,107 @@ impl Default for Step2State {
 }
 
 impl Step2State {
-    pub(in crate::app) fn record_download_asset_outcome(
+    pub(crate) fn clear_archive_resolutions(&mut self) {
+        self.update_run.download_assets = None;
+        self.update_run.resolved_archives.clear();
+    }
+
+    pub(in crate::app) fn set_download_assets(
+        &mut self,
+        assets: &[Step2UpdateAsset],
+        skipped: &HashSet<usize>,
+    ) {
+        let attempted: Vec<_> = assets
+            .iter()
+            .enumerate()
+            .map(|(index, asset)| (!skipped.contains(&index)).then(|| asset.clone()))
+            .collect();
+        self.update_run.resolved_archives.retain(|(previous, _)| {
+            !attempted
+                .iter()
+                .flatten()
+                .any(|asset| previous.same_download_identity(asset))
+        });
+        self.update_run.download_assets = Some(attempted);
+    }
+
+    pub(in crate::app) fn download_event_asset(&self, index: usize) -> Option<&Step2UpdateAsset> {
+        self.update_run.download_assets.as_ref().map_or_else(
+            || self.update_selected_update_assets.get(index),
+            |attempted| attempted.get(index).and_then(Option::as_ref),
+        )
+    }
+
+    pub(crate) const fn tracks_archive_paths(&self) -> bool {
+        self.update_run.download_assets.is_some()
+    }
+
+    pub(crate) fn requires_resolved_archive(&self, asset: &Step2UpdateAsset) -> bool {
+        self.update_run
+            .download_assets
+            .as_ref()
+            .is_some_and(|attempted| {
+                self.update_selected_download_origin == DownloadOrigin::InstallPipeline
+                    || attempted
+                        .iter()
+                        .flatten()
+                        .any(|previous| previous.same_download_identity(asset))
+            })
+    }
+
+    pub(in crate::app) fn fail_unresolved_downloads(&mut self) {
+        let Some(attempted) = self.update_run.download_assets.as_ref() else {
+            return;
+        };
+        let unresolved: Vec<_> = attempted
+            .iter()
+            .flatten()
+            .filter(|asset| self.resolved_archive(asset).is_none())
+            .cloned()
+            .collect();
+        for asset in unresolved {
+            self.record_download_asset_outcome(&asset, false);
+        }
+    }
+
+    pub(crate) fn record_resolved_archive(
         &mut self,
         asset: &Step2UpdateAsset,
-        ok: bool,
+        archive: crate::install_runtime::archive_store::ResolvedArchive,
     ) {
+        self.update_run
+            .resolved_archives
+            .retain(|(previous, _)| !previous.same_download_identity(asset));
+        self.update_run
+            .resolved_archives
+            .push((asset.clone(), archive));
+    }
+
+    pub(crate) fn resolved_archive(
+        &self,
+        asset: &Step2UpdateAsset,
+    ) -> Option<&crate::install_runtime::archive_store::ResolvedArchive> {
+        self.update_run
+            .resolved_archives
+            .iter()
+            .find(|(selected, _)| selected.same_download_identity(asset))
+            .map(|(_, archive)| archive)
+    }
+
+    pub(crate) fn record_download_asset_outcome(&mut self, asset: &Step2UpdateAsset, ok: bool) {
         self.update_run
             .download_failed_assets
             .retain(|failed| !failed.same_download_identity(asset));
         if !ok {
+            self.update_run
+                .resolved_archives
+                .retain(|(selected, _)| !selected.same_download_identity(asset));
             self.update_run.download_failed_assets.push(asset.clone());
         }
     }
 
     #[must_use]
-    pub(in crate::app) fn download_asset_failed(&self, asset: &Step2UpdateAsset) -> bool {
+    pub(crate) fn download_asset_failed(&self, asset: &Step2UpdateAsset) -> bool {
         self.update_run
             .download_failed_assets
             .iter()
@@ -405,6 +491,17 @@ impl Step2State {
                 .retain(|asset| normalize_mod_download_tp2(&asset.tp_file) != scope);
         } else {
             self.update_run.download_failed_assets.clear();
+        }
+    }
+
+    pub(in crate::app) fn reset_attempted_download_asset_failures(&mut self) {
+        if let Some(attempted) = &self.update_run.download_assets {
+            self.update_run.download_failed_assets.retain(|failed| {
+                !attempted
+                    .iter()
+                    .flatten()
+                    .any(|asset| failed.same_download_identity(asset))
+            });
         }
     }
 
@@ -465,7 +562,7 @@ pub struct Step2UpdateAsset {
 }
 
 impl Step2UpdateAsset {
-    fn same_download_identity(&self, other: &Self) -> bool {
+    pub(crate) fn same_download_identity(&self, other: &Self) -> bool {
         self.game_tab == other.game_tab
             && normalize_mod_download_tp2(&self.tp_file)
                 == normalize_mod_download_tp2(&other.tp_file)

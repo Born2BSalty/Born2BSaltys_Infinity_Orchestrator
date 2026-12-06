@@ -532,6 +532,15 @@ fn console_back_request(
             }
             Some(InstallRequest::Stage(stage))
         }
+        StageInstallingOutcome::BackToGallery => {
+            if !stage_installing::is_gallery_install(&orchestrator.install_screen_state)
+                || !stage_installing::gallery_back_available(orchestrator)
+            {
+                return None;
+            }
+            crate::ui::orchestrator::page_router::reset_completed_install_runtime(orchestrator);
+            Some(InstallRequest::Stage(InstallStage::Gallery))
+        }
         StageInstallingOutcome::BackAfterCompletedInstall => {
             crate::ui::orchestrator::page_router::reset_completed_install_runtime(orchestrator);
             Some(InstallRequest::Stage(InstallStage::Gallery))
@@ -659,6 +668,522 @@ fn answer_language_issue(
 mod tests {
 
     use super::*;
+    use egui_kittest::Harness;
+
+    struct AmbientRestore(Option<std::path::PathBuf>);
+
+    impl Drop for AmbientRestore {
+        fn drop(&mut self) {
+            crate::app::mod_downloads::set_active_modlist_dir(self.0.take());
+        }
+    }
+
+    fn painted_rect(
+        shape: &egui::Shape,
+        matches: impl Fn(&str, egui::Rect) -> bool + Copy,
+    ) -> Option<egui::Rect> {
+        match shape {
+            egui::Shape::Text(text) => {
+                let rect = text.visual_bounding_rect();
+                matches(text.galley.text(), rect).then_some(rect)
+            }
+            egui::Shape::Vec(shapes) => {
+                shapes.iter().find_map(|shape| painted_rect(shape, matches))
+            }
+            _ => None,
+        }
+    }
+
+    fn step5_label_rect(harness: &Harness<'_, OrchestratorApp>, label: &str) -> egui::Rect {
+        step5_matching_label_rect(harness, label, |text, _| text == label)
+    }
+
+    fn step5_matching_label_rect(
+        harness: &Harness<'_, OrchestratorApp>,
+        label: &str,
+        matches: impl Fn(&str, egui::Rect) -> bool + Copy,
+    ) -> egui::Rect {
+        let mut clipped_bounds = None;
+        harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                let rect = painted_rect(&clipped.shape, matches)?;
+                clipped_bounds = Some((rect, clipped.clip_rect));
+                clipped.clip_rect.contains_rect(rect).then_some(rect)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "Step 5 text {label:?} is missing or clipped; text and clip bounds: {clipped_bounds:?}"
+                )
+            })
+    }
+
+    fn click_step5(harness: &mut Harness<'_, OrchestratorApp>, label: &str) {
+        let pos = step5_label_rect(harness, label).center();
+        harness.input_mut().events.extend([
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        harness.run();
+    }
+
+    fn step5_harness(
+        size: egui::Vec2,
+        mut app: OrchestratorApp,
+        render_page: impl Fn(&mut egui::Ui, &mut OrchestratorApp, &egui::Context) + 'static,
+    ) -> Harness<'static, OrchestratorApp> {
+        app.theme_palette = crate::ui::shared::redesign_tokens::ThemePalette::Dark;
+        let mut fonts_ready = false;
+        Harness::builder()
+            .with_size(size)
+            .with_max_steps(12)
+            .build_state(
+                move |ctx, app| {
+                    if !fonts_ready {
+                        crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
+                        ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
+                            app.theme_palette,
+                        ));
+                        fonts_ready = true;
+                        ctx.request_repaint();
+                        return;
+                    }
+                    egui::CentralPanel::default().show(ctx, |ui| render_page(ui, app, ctx));
+                },
+                app,
+            )
+    }
+
+    fn save_step5_snapshot(harness: &mut Harness<'_, OrchestratorApp>, name: &str) {
+        if let Some(directory) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR") {
+            let directory = std::path::PathBuf::from(directory);
+            harness
+                .render()
+                .expect("render Step 5")
+                .save(directory.join(name))
+                .expect("save Step 5 snapshot");
+        }
+    }
+
+    fn gallery_review_fixture() -> OrchestratorApp {
+        let mut app = orch_for_install_test();
+        let entry = catalog::entries()
+            .iter()
+            .find(|entry| entry.id == "eet-essentials")
+            .expect("bundled Gallery entry");
+        app.install_screen_state.gallery.selected = Some(entry.id.clone());
+        assert_eq!(
+            open_details_from_gallery_entry(
+                entry,
+                &mut app.install_screen_state,
+                &app.wizard_state.step1,
+                &mut app.notification_manager,
+            ),
+            Some(InstallRequest::Stage(InstallStage::Details)),
+        );
+        app.install_screen_state.destination = app
+            .isolated_test_config_root
+            .as_ref()
+            .expect("fixture root")
+            .join("install")
+            .to_string_lossy()
+            .into_owned();
+        app.install_screen_state.stage = InstallStage::Details;
+        app
+    }
+
+    fn gallery_step5_fixture() -> OrchestratorApp {
+        let mut app = gallery_review_fixture();
+        assert_eq!(begin_install(&mut app), InstallStage::Downloading);
+        app.registry
+            .entries
+            .push(crate::registry::model::ModlistEntry {
+                id: "GALLERYSTEP5".to_string(),
+                name: app.install_screen_state.review.name.clone(),
+                destination_folder: app.install_screen_state.destination.clone(),
+                ..Default::default()
+            });
+        app.install_screen_state.pipeline_flags.set_armed(true);
+        app.install_screen_state.stage = InstallStage::InstallingStub;
+        app.step5_terminal = Some(crate::app::terminal::EmbeddedTerminal::new().expect("terminal"));
+        app
+    }
+
+    fn step5_response_field_rect(harness: &Harness<'_, OrchestratorApp>) -> egui::Rect {
+        let label = step5_label_rect(harness, "Type response (e.g. Y, N, 1) and press Enter");
+        let (frame, clip) = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(frame)
+                    if frame.rect.height() < 40.0 && frame.rect.contains_rect(label) =>
+                {
+                    Some((frame.rect, clipped.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("painted Step 5 response field frame");
+        assert!(
+            clip.contains_rect(frame),
+            "Step 5 response field frame {frame:?} is clipped by {clip:?}"
+        );
+        frame
+    }
+
+    fn step5_console_frame(harness: &Harness<'_, OrchestratorApp>) -> (egui::Rect, egui::Rect) {
+        let title = step5_label_rect(harness, "Console");
+        harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(frame)
+                    if frame.rect.contains_rect(title) && title.min.y - frame.rect.min.y < 24.0 =>
+                {
+                    Some((frame.rect, clipped.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("painted Step 5 console frame")
+    }
+
+    fn count_step5_labels(harness: &Harness<'_, OrchestratorApp>, label: &str) -> usize {
+        harness
+            .output()
+            .shapes
+            .iter()
+            .filter(|clipped| painted_rect(&clipped.shape, |text, _| text == label).is_some())
+            .count()
+    }
+
+    fn step5_painted_label_bounds(
+        harness: &Harness<'_, OrchestratorApp>,
+        label: &str,
+    ) -> Option<(egui::Rect, egui::Rect)> {
+        harness.output().shapes.iter().find_map(|clipped| {
+            let rect = painted_rect(&clipped.shape, |text, _| text == label)?;
+            Some((rect, clipped.clip_rect))
+        })
+    }
+
+    fn assert_idle_step5_response_and_phase(
+        harness: &mut Harness<'_, OrchestratorApp>,
+        size: egui::Vec2,
+    ) {
+        let (console, body_clip) = step5_console_frame(harness);
+        assert!(console.height() >= 220.0);
+        let response_hint = "Type response (e.g. Y, N, 1) and press Enter";
+        let response = step5_painted_label_bounds(harness, response_hint);
+        let phase = step5_painted_label_bounds(harness, "Phase: Idle");
+        let room = body_clip.max.y - console.max.y;
+        if let Some((hint, _)) = response {
+            assert!(hint.min.y > console.max.y && hint.min.y - console.max.y < 24.0);
+        } else {
+            assert!(
+                room < 27.0,
+                "missing response hint with {room} points below the console"
+            );
+        }
+        assert!(count_step5_labels(harness, "Phase: Idle") <= 1);
+        assert_eq!(count_step5_labels(harness, "Idle"), 0);
+        eprintln!(
+            "idle Step 5 at {size:?}: console {console:?}, body clip {body_clip:?}, hint and clip {response:?}, phase and clip {phase:?}"
+        );
+
+        harness.set_size(egui::vec2(size.x, size.y + 300.0));
+        harness.run_steps(3);
+        let (response, response_clip) = step5_painted_label_bounds(harness, response_hint)
+            .expect("Step 5 response hint in the taller viewport");
+        let (phase, phase_clip) = step5_painted_label_bounds(harness, "Phase: Idle")
+            .expect("Step 5 idle phase in the taller viewport");
+        assert!(response_clip.intersects(response));
+        assert!(phase_clip.intersects(phase));
+        assert!(phase.min.y > response.max.y);
+        assert_eq!(count_step5_labels(harness, "Phase: Idle"), 1);
+        assert_eq!(count_step5_labels(harness, "Idle"), 0);
+        harness.set_size(size);
+        harness.run_steps(3);
+    }
+
+    fn configure_workspace_step5(app: &mut OrchestratorApp) {
+        use crate::ui::workspace::state_workspace::WorkspaceStep;
+
+        app.workspace_view.current_step = WorkspaceStep::Step5;
+        app.workspace_view.completed_steps.extend([
+            WorkspaceStep::Step2,
+            WorkspaceStep::Step3,
+            WorkspaceStep::Step4,
+        ]);
+        app.step5_terminal = Some(crate::app::terminal::EmbeddedTerminal::new().expect("terminal"));
+    }
+
+    fn mark_step5_running(app: &mut OrchestratorApp) {
+        let step5 = &mut app.wizard_state.step5;
+        step5.run_counter = 1;
+        step5.active_run_id = Some(1);
+        step5.install_running = true;
+        step5.has_run_once = true;
+        step5.hide_top_frames_after_install = true;
+        step5.last_status_text = "Running".to_string();
+        step5.install_started_unix_secs =
+            Some(crate::ui::step5::service_timefmt_step5::now_unix_secs());
+
+        let terminal = app.step5_terminal.as_mut().expect("fixture terminal");
+        terminal.append_marker("Run #1 started");
+        terminal.append_marker("Installing a component from the WeiDU mod plan");
+    }
+
+    fn assert_running_step5_layout(
+        harness: &Harness<'_, OrchestratorApp>,
+        navigation: &str,
+        status_detail: Option<&str>,
+    ) {
+        let heading = step5_label_rect(harness, "Step 5: Install, Logs, Diagnostics");
+        let toolbar = step5_label_rect(harness, "Install in progress...");
+        step5_label_rect(harness, "Cancel Install");
+        step5_label_rect(harness, "Important Only");
+        let console = step5_label_rect(harness, "Console");
+        let (console_frame, body_clip) = step5_console_frame(harness);
+        let reserved = body_clip.max.y - console_frame.max.y;
+        let paint_tolerance = harness.ctx.style().visuals.clip_rect_margin + 1.0;
+        assert!(
+            (reserved - 56.0).abs() <= paint_tolerance,
+            "painted console reserve was {reserved} with tolerance {paint_tolerance}"
+        );
+        let response = step5_response_field_rect(harness);
+        let phase = step5_label_rect(harness, "Phase: Running");
+        let runtime = step5_matching_label_rect(harness, "elapsed runtime", |text, _| {
+            text.starts_with("| elapsed=")
+        });
+        assert!(phase.min.y < runtime.max.y && runtime.min.y < phase.max.y);
+        let footer = step5_label_rect(harness, navigation);
+        step5_label_rect(harness, "final step");
+        let positions = [heading, toolbar, console, response, phase, footer];
+        assert!(
+            positions
+                .windows(2)
+                .all(|pair| pair[0].max.y < pair[1].min.y)
+        );
+        assert!(phase.min.y - response.max.y < 20.0);
+        assert_eq!(count_step5_labels(harness, "Phase: Running"), 1);
+        for label in ["Command", "Summary", "Running", "Idle"] {
+            assert_eq!(
+                count_step5_labels(harness, label),
+                0,
+                "running Step 5 still paints {label:?}"
+            );
+        }
+        if let Some(detail) = status_detail {
+            let status = step5_label_rect(harness, detail);
+            assert!(status.min.y < phase.max.y && phase.min.y < status.max.y);
+            assert!(phase.max.x < status.min.x && status.max.x < runtime.min.x);
+            assert!(status.max.y < footer.min.y);
+            assert_eq!(count_step5_labels(harness, detail), 1);
+        }
+    }
+
+    fn assert_running_step5_statuses(
+        harness: &mut Harness<'_, OrchestratorApp>,
+        route: &str,
+        navigation: &str,
+        width: f32,
+    ) {
+        harness.run_steps(3);
+        save_step5_snapshot(harness, &format!("{route}-running-step5-{width:.0}.png"));
+        assert_running_step5_layout(harness, navigation, None);
+
+        let detail = "Scripted @wlb-input sent: Y";
+        harness.state_mut().wizard_state.step5.last_status_text = detail.to_string();
+        harness.run_steps(2);
+        save_step5_snapshot(
+            harness,
+            &format!("{route}-running-status-step5-{width:.0}.png"),
+        );
+        assert_running_step5_layout(harness, navigation, Some(detail));
+    }
+
+    #[test]
+    fn bio_001_step5_render_running_gallery_and_create_keep_the_body_and_footer() {
+        use crate::ui::workspace::state_workspace::WorkspaceStep;
+
+        for size in [egui::vec2(1280.0, 820.0), egui::vec2(1024.0, 700.0)] {
+            let mut gallery = gallery_step5_fixture();
+            gallery.install_screen_state.set_auto_start_fired(true);
+            mark_step5_running(&mut gallery);
+            let mut gallery = step5_harness(size, gallery, render);
+            assert_running_step5_statuses(&mut gallery, "gallery", "Back to gallery", size.x);
+            click_step5(&mut gallery, "Back to gallery");
+            assert_eq!(
+                gallery.state().install_screen_state.stage,
+                InstallStage::InstallingStub
+            );
+
+            let mut create = orch_for_install_test();
+            create.workspace_view.modlist_id = "WORKSPACESTEP5".to_string();
+            create.workspace_view.modlist_name = "Example modlist".to_string();
+            configure_workspace_step5(&mut create);
+            mark_step5_running(&mut create);
+            let mut create = step5_harness(size, create, |ui, app, ctx| {
+                crate::ui::workspace::workspace_view::render(ui, app, "WORKSPACESTEP5", ctx);
+            });
+            assert_running_step5_statuses(&mut create, "create", "Previous", size.x);
+            click_step5(&mut create, "Previous");
+            assert_eq!(
+                create.state().workspace_view.current_step,
+                WorkspaceStep::Step5
+            );
+        }
+    }
+
+    #[test]
+    fn bio_001_step5_render_gallery_controls_and_auto_start() {
+        for size in [egui::vec2(1280.0, 820.0), egui::vec2(1024.0, 700.0)] {
+            let mut harness = step5_harness(size, gallery_step5_fixture(), render);
+            harness.run_steps(3);
+            assert!(harness.state().wizard_state.step5.start_install_requested);
+            assert!(harness.state().install_screen_state.auto_start_fired());
+            save_step5_snapshot(&mut harness, &format!("gallery-step5-{:.0}.png", size.x));
+
+            let labels = ["Gallery", "Review", "Download & Extract", "Install"];
+            let positions = labels.map(|label| step5_label_rect(&harness, label).center().x);
+            assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+            for label in [
+                "Step 5: Install, Logs, Diagnostics",
+                "Important Only",
+                "Console",
+                "final step",
+            ] {
+                step5_label_rect(&harness, label);
+            }
+            assert_idle_step5_response_and_phase(&mut harness, size);
+            click_step5(&mut harness, "Share this modlist");
+            assert!(!harness.state().workspace_step5.share_dialog_open);
+            click_step5(&mut harness, "Back to gallery");
+            assert_eq!(
+                harness.state().install_screen_state.stage,
+                InstallStage::InstallingStub
+            );
+
+            harness
+                .state_mut()
+                .wizard_state
+                .step5
+                .start_install_requested = false;
+            harness.state_mut().wizard_state.step5.cancel_pending = true;
+            harness.run_steps(2);
+            assert!(!harness.state().wizard_state.step5.start_install_requested);
+            click_step5(&mut harness, "Back to gallery");
+            assert_eq!(
+                harness.state().install_screen_state.stage,
+                InstallStage::InstallingStub
+            );
+
+            let step5 = &mut harness.state_mut().wizard_state.step5;
+            step5.cancel_pending = false;
+            step5.last_exit_code = Some(0);
+            harness.run_steps(2);
+            click_step5(&mut harness, "Share this modlist");
+            assert!(!harness.state().workspace_step5.share_dialog_open);
+            click_step5(&mut harness, "Back to gallery");
+            assert_eq!(
+                harness.state().install_screen_state.stage,
+                InstallStage::Gallery
+            );
+            assert!(
+                harness
+                    .state()
+                    .install_screen_state
+                    .gallery
+                    .selected
+                    .is_none()
+            );
+            assert!(!harness.state().install_screen_state.preview_cached);
+        }
+    }
+
+    #[test]
+    fn bio_001_step5_render_workspace_keeps_share_and_previous() {
+        use crate::ui::workspace::state_workspace::ForkMeta;
+
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ambient = AmbientRestore(crate::app::mod_downloads::active_modlist_dir());
+        for (size, fork) in [
+            (egui::vec2(1280.0, 820.0), false),
+            (egui::vec2(1024.0, 700.0), true),
+        ] {
+            let mut app = if fork {
+                let mut app = gallery_review_fixture();
+                app.install_screen_state.review.modify = true;
+                let parent_name = app.install_screen_state.review.name.clone();
+                app.install_screen_state.review.name = "Edited Gallery example".to_string();
+                assert_eq!(begin_import(&mut app), Some(InstallStage::Downloading));
+                let id = app
+                    .active_install_modlist_id
+                    .clone()
+                    .expect("registered fork");
+                fork_route::extract_complete_route_to_workspace(&mut app, id.clone());
+                assert_eq!(
+                    app.nav,
+                    NavDestination::Workspace {
+                        modlist_id: Some(id.clone())
+                    }
+                );
+                app.workspace_view.modlist_id = id;
+                app.workspace_view.modlist_name = "Edited Gallery example".to_string();
+                app.workspace_view.fork_meta = Some(ForkMeta {
+                    parent_name,
+                    ..Default::default()
+                });
+                app
+            } else {
+                let mut app = orch_for_install_test();
+                app.workspace_view.modlist_id = "WORKSPACESTEP5".to_string();
+                app.workspace_view.modlist_name = "Example modlist".to_string();
+                app
+            };
+            configure_workspace_step5(&mut app);
+            let id = app.workspace_view.modlist_id.clone();
+            let mut harness = step5_harness(size, app, move |ui, app, ctx| {
+                crate::ui::workspace::workspace_view::render(ui, app, &id, ctx);
+            });
+            harness.run_steps(3);
+            save_step5_snapshot(&mut harness, &format!("workspace-step5-{:.0}.png", size.x));
+            for label in [
+                "Scan and Select",
+                "Reorder and Resolve",
+                "Review",
+                "Install",
+                "Step 5: Install, Logs, Diagnostics",
+                "Important Only",
+                "Console",
+                "Previous",
+                "final step",
+            ] {
+                step5_label_rect(&harness, label);
+            }
+            assert_idle_step5_response_and_phase(&mut harness, size);
+            harness.state_mut().wizard_state.step5.last_exit_code = Some(0);
+            harness.run_steps(2);
+            click_step5(&mut harness, "Share this modlist");
+            assert!(harness.state().workspace_step5.share_dialog_open);
+        }
+    }
 
     #[test]
     fn working_folders_begin_install_refuses_before_reinstall_persistence() {
@@ -1261,14 +1786,6 @@ mod tests {
     fn begin_import_without_a_name_forks() {
         use egui_toast::ToastKind;
 
-        struct AmbientRestore(Option<std::path::PathBuf>);
-
-        impl Drop for AmbientRestore {
-            fn drop(&mut self) {
-                crate::app::mod_downloads::set_active_modlist_dir(self.0.take());
-            }
-        }
-
         struct DestRoot(std::path::PathBuf);
 
         impl Drop for DestRoot {
@@ -1343,11 +1860,12 @@ mod tests {
     }
 
     #[test]
-    fn console_back_during_a_running_install_returns_to_details_with_the_install_drawer_open() {
+    fn console_back_during_a_running_file_install_keeps_the_details_drawer_route() {
         use crate::ui::orchestrator::orchestrator_app::PostInstallResetGate;
         use crate::ui::orchestrator::page_router;
 
         let mut app = orch_for_install_test();
+        app.install_screen_state.review.origin = ReviewOrigin::File;
         app.install_screen_state.review.name = "Old".to_string();
         app.install_screen_state.destination = "C:\\old".to_string();
         app.install_screen_state.import_code = "x".to_string();

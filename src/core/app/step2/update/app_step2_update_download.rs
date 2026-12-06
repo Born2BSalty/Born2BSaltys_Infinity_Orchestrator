@@ -18,6 +18,11 @@ use super::app_step2_update_gitlab_http::{
 use super::github_release_list::RepositorySession;
 use crate::app::mod_downloads;
 use crate::app::state::{DownloadOrigin, Step2UpdateAsset, WizardState};
+use crate::install_runtime::archive_store::{
+    ArchiveIndex, OwnedArchivePart, ResolvedArchive, ambiguous_archive_names,
+    record_downloaded_archives,
+};
+use crate::registry::share_export::ArchiveMeta;
 pub(crate) use crate::settings::working_folders::destination_key;
 use crate::settings::working_folders::destinations_overlap;
 
@@ -77,7 +82,6 @@ pub type AssetBytes = (u64, Option<u64>);
 const BYTES_EVENT_INTERVAL: Duration = Duration::from_millis(250);
 const BYTES_EVENT_STEP: u64 = 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
-const PART_SUFFIX: &str = ".part";
 const NOTHING_TO_DOWNLOAD: &str = "No update archives to download";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -98,6 +102,7 @@ pub(crate) enum Step2UpdateDownloadEvent {
         final_bytes: u64,
         total: Option<u64>,
         error: Option<String>,
+        archive: Option<ResolvedArchive>,
     },
     Finished(Step2UpdateDownloadResult),
 }
@@ -125,7 +130,40 @@ struct DownloadGroup {
 
 struct AssetOutcome {
     index: usize,
-    result: Result<PathBuf, String>,
+    result: Result<ResolvedArchive, String>,
+}
+
+#[derive(Clone, Copy)]
+struct ArchiveTarget<'a> {
+    logical: &'a Path,
+    expected_hash: Option<&'a str>,
+    index: &'a ArchiveIndex,
+}
+
+#[derive(Debug)]
+struct AssetTransfer {
+    bytes: AssetBytes,
+    archive: ResolvedArchive,
+}
+
+impl ArchiveTarget<'_> {
+    fn open(self) -> io::Result<(OwnedArchivePart, fs::File)> {
+        let directory = self.logical.parent().unwrap_or_else(|| Path::new("."));
+        OwnedArchivePart::create(directory, "part")
+    }
+
+    fn publish(
+        self,
+        part: &OwnedArchivePart,
+        require_current: impl Fn() -> Result<(), String>,
+    ) -> Result<ResolvedArchive, String> {
+        part.publish(
+            self.logical,
+            self.expected_hash,
+            self.index,
+            require_current,
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -165,6 +203,46 @@ pub(crate) fn start_step2_update_download_scoped(
     skipped: &HashSet<usize>,
     origin: DownloadOrigin,
 ) -> Result<(), DownloadRefusal> {
+    start_download(
+        state,
+        step2_update_download_rx,
+        scope_tp2,
+        skipped,
+        origin,
+        None,
+    )
+}
+
+pub(crate) fn start_install_archive_download(
+    state: &mut WizardState,
+    rx: &mut Option<Receiver<Step2UpdateDownloadEvent>>,
+    skipped: &HashSet<usize>,
+    expected: &[ArchiveMeta],
+) -> Result<(), DownloadRefusal> {
+    let ambiguous = ambiguous_archive_names(&state.step2.update_selected_update_assets);
+    let expected = expected
+        .iter()
+        .filter(|meta| !ambiguous.contains(&meta.name))
+        .map(|meta| (meta.name.clone(), meta.hash.clone()))
+        .collect();
+    start_download(
+        state,
+        rx,
+        None,
+        skipped,
+        DownloadOrigin::InstallPipeline,
+        Some(expected),
+    )
+}
+
+fn start_download(
+    state: &mut WizardState,
+    step2_update_download_rx: &mut Option<Receiver<Step2UpdateDownloadEvent>>,
+    scope_tp2: Option<String>,
+    skipped: &HashSet<usize>,
+    origin: DownloadOrigin,
+    expected: Option<BTreeMap<String, String>>,
+) -> Result<(), DownloadRefusal> {
     if let Err(reason) = crate::app::state_validation::validate_working_folders(&state.step1) {
         state.step2.scan_status = reason;
         return Err(DownloadRefusal::InvalidWorkingFolders);
@@ -198,6 +276,7 @@ pub(crate) fn start_step2_update_download_scoped(
         refuse_start(state, NOTHING_TO_DOWNLOAD);
         return Err(DownloadRefusal::NothingToDownload);
     }
+    state.step2.set_download_assets(&assets, &skip);
     reset_run_state(state, &assets, scope_tp2, origin, pending);
     if pending == 0 {
         state.step2.scan_status = NOTHING_TO_DOWNLOAD.to_string();
@@ -211,11 +290,15 @@ pub(crate) fn start_step2_update_download_scoped(
 
     let context = state.step2.repository_session.clone();
     thread::spawn(move || {
-        let result = if context.is_none() {
-            run_download(&archive_dir, &assets, &skip, &tx)
-        } else {
-            run_download_with_session(&archive_dir, &assets, &skip, &tx, None, context.as_ref())
-        };
+        let result = run_download_inner(
+            &archive_dir,
+            &assets,
+            &skip,
+            &tx,
+            None,
+            context.as_ref(),
+            expected.as_ref(),
+        );
         let _ = tx.send(Step2UpdateDownloadEvent::Finished(result));
     });
     Ok(())
@@ -301,10 +384,14 @@ fn reset_run_state(
         DownloadOrigin::InstallPipeline => clear_pipeline_result_buckets(state),
     }
     let step2 = &mut state.step2;
-    step2.reset_download_asset_failures(match origin {
-        DownloadOrigin::Workspace => scope_tp2.as_deref(),
-        DownloadOrigin::InstallPipeline => None,
-    });
+    if origin == DownloadOrigin::Workspace && scope_tp2.is_none() && pending < assets.len() {
+        step2.reset_attempted_download_asset_failures();
+    } else {
+        step2.reset_download_asset_failures(match origin {
+            DownloadOrigin::Workspace => scope_tp2.as_deref(),
+            DownloadOrigin::InstallPipeline => None,
+        });
+    }
     step2.update_selected_download_origin = origin;
     step2.update_selected_download_scope = scope_tp2;
     step2.update_selected_download_bytes.clear();
@@ -399,6 +486,7 @@ pub(crate) fn poll_step2_update_download(
                 final_bytes,
                 total,
                 error,
+                archive,
             }) => {
                 if !ok {
                     tracing::warn!(
@@ -410,7 +498,7 @@ pub(crate) fn poll_step2_update_download(
                         "update asset download failed"
                     );
                 }
-                record_asset_done(state, index, ok, final_bytes, error.as_deref());
+                record_asset_done(state, index, ok, final_bytes, error.as_deref(), archive);
             }
             Ok(Step2UpdateDownloadEvent::Finished(result)) => break Some(result),
             Err(TryRecvError::Empty) => return DownloadPoll::Idle,
@@ -422,6 +510,7 @@ pub(crate) fn poll_step2_update_download(
     state.step2.update_selected_download_running = false;
     state.step2.update_selected_download_finished.clear();
     let Some(result) = finished else {
+        state.step2.fail_unresolved_downloads();
         state.step2.update_selected_download_scope = None;
         state.step2.pending_log_ticks.clear();
         state.step2.scan_status = "Download updates failed: worker disconnected".to_string();
@@ -446,6 +535,7 @@ fn record_asset_done(
     ok: bool,
     final_bytes: u64,
     error: Option<&str>,
+    archive: Option<ResolvedArchive>,
 ) {
     state
         .step2
@@ -453,15 +543,17 @@ fn record_asset_done(
         .insert(index, (final_bytes, Some(final_bytes)));
     state.step2.update_selected_download_done.insert(index);
     let archive_dir = PathBuf::from(state.step1.mods_archive_folder.trim());
-    if let Some(asset) = state
-        .step2
-        .update_selected_update_assets
-        .get(index)
-        .cloned()
-    {
+    if let Some(asset) = state.step2.download_event_asset(index).cloned() {
         state.step2.record_download_asset_outcome(&asset, ok);
         if ok {
-            let destination = archive_dir.join(archive_file_name(&asset));
+            let destination = archive.map_or_else(
+                || archive_dir.join(archive_file_name(&asset)),
+                |archive| {
+                    let path = archive.path.clone();
+                    state.step2.record_resolved_archive(&asset, archive);
+                    path
+                },
+            );
             state.step2.update_selected_downloaded_sources.push(format!(
                 "{} -> {}",
                 asset.label,
@@ -492,14 +584,6 @@ fn record_finished_asset(state: &mut WizardState, tp_file: &str) {
     }
 }
 
-fn run_download(
-    archive_dir: &Path,
-    assets: &[Step2UpdateAsset],
-    skipped: &HashSet<usize>,
-    tx: &Sender<Step2UpdateDownloadEvent>,
-) -> Step2UpdateDownloadResult {
-    run_download_cancellable(archive_dir, assets, skipped, tx, None)
-}
 fn run_download_cancellable(
     archive_dir: &Path,
     assets: &[Step2UpdateAsset],
@@ -518,6 +602,18 @@ pub(crate) fn run_download_with_session(
     cancel: Option<&AtomicBool>,
     context: Option<&RepositorySession>,
 ) -> Step2UpdateDownloadResult {
+    run_download_inner(archive_dir, assets, skipped, tx, cancel, context, None)
+}
+
+fn run_download_inner(
+    archive_dir: &Path,
+    assets: &[Step2UpdateAsset],
+    skipped: &HashSet<usize>,
+    tx: &Sender<Step2UpdateDownloadEvent>,
+    cancel: Option<&AtomicBool>,
+    context: Option<&RepositorySession>,
+    expected: Option<&BTreeMap<String, String>>,
+) -> Step2UpdateDownloadResult {
     let mut result = Step2UpdateDownloadResult::default();
     if let Err(err) = fs::create_dir_all(archive_dir) {
         let error = format!("Mods Archive: {err}");
@@ -531,13 +627,14 @@ pub(crate) fn run_download_with_session(
                 final_bytes: 0,
                 total: None,
                 error: Some(error.clone()),
+                archive: None,
             });
             result.failed.push(format!("{}: {error}", asset.label));
         }
         return result;
     }
-    sweep_stale_part_files(archive_dir, assets);
     let groups = destination_groups(archive_dir, assets, skipped);
+    let archive_index = ArchiveIndex::load(archive_dir);
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(Duration::from_mins(2))
@@ -548,15 +645,25 @@ pub(crate) fn run_download_with_session(
         for _ in 0..DOWNLOAD_POOL_SIZE.min(groups.len()) {
             scope.spawn(|| {
                 while let Some(group) = groups.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    let target = ArchiveTarget {
+                        logical: &group.destination,
+                        expected_hash: group
+                            .destination
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .and_then(|name| expected.and_then(|expected| expected.get(name)))
+                            .map(String::as_str),
+                        index: &archive_index,
+                    };
                     let group_outcomes = if group
                         .streams
                         .iter()
                         .flat_map(|(_, members)| members)
                         .any(|&index| assets[index].resolved_repository.is_some())
                     {
-                        download_gitlab_group(&agent, group, assets, tx, cancel, context)
+                        download_gitlab_group(&agent, group, assets, tx, cancel, context, target)
                     } else {
-                        download_group(&agent, group, tx, cancel)
+                        download_group(&agent, group, tx, cancel, target)
                     };
                     outcomes
                         .lock()
@@ -570,33 +677,56 @@ pub(crate) fn run_download_with_session(
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
     outcomes.sort_by_key(|outcome| outcome.index);
+    let mut resolved = Vec::new();
     for outcome in outcomes {
         let Some(asset) = assets.get(outcome.index) else {
             continue;
         };
         match outcome.result {
-            Ok(destination) => {
+            Ok(archive) => {
                 result
                     .downloaded
-                    .push(format!("{} -> {}", asset.label, destination.display()));
+                    .push(format!("{} -> {}", asset.label, archive.path.display()));
+                resolved.push((archive_file_name(asset), archive));
             }
             Err(err) => result.failed.push(format!("{}: {err}", asset.label)),
         }
     }
+    if !resolved.is_empty() {
+        record_downloaded_archives(archive_dir, resolved);
+    }
     result
 }
 
-fn sweep_stale_part_files(archive_dir: &Path, assets: &[Step2UpdateAsset]) {
-    for asset in assets {
-        let part = part_path(&archive_dir.join(archive_file_name(asset)));
-        let _ = fs::remove_file(part);
-    }
-}
-
+#[cfg(test)]
 fn part_path(destination: &Path) -> PathBuf {
     let mut name = destination.as_os_str().to_os_string();
-    name.push(PART_SUFFIX);
+    name.push(".part");
     PathBuf::from(name)
+}
+
+#[cfg(test)]
+fn assert_no_owned_parts(directory: &Path) {
+    assert!(fs::read_dir(directory).unwrap().all(|entry| {
+        let file_name = entry.unwrap().file_name();
+        let name = file_name.to_string_lossy();
+        !(name.starts_with(".bio-archive-") && (name.ends_with(".part") || name.ends_with(".tmp")))
+    }));
+}
+
+#[cfg(test)]
+fn downloaded_archive(events: &[Step2UpdateDownloadEvent], index: usize) -> &ResolvedArchive {
+    events
+        .iter()
+        .find_map(|event| match event {
+            Step2UpdateDownloadEvent::AssetDone {
+                index: member,
+                archive: Some(archive),
+                ..
+            } if *member == index => Some(archive),
+            _ => None,
+        })
+        .expect("success includes the resolved archive")
 }
 
 fn destination_groups(
@@ -649,27 +779,12 @@ fn download_group(
     group: &DownloadGroup,
     tx: &Sender<Step2UpdateDownloadEvent>,
     cancel: Option<&AtomicBool>,
+    target: ArchiveTarget<'_>,
 ) -> Vec<AssetOutcome> {
     let mut outcomes = Vec::new();
     for (url, members) in &group.streams {
-        let outcome = stream_to_destination(agent, url, &group.destination, members, tx, cancel);
-        for &index in members {
-            let (final_bytes, total, error) = match &outcome {
-                Ok((bytes, total)) => (*bytes, *total, None),
-                Err(failure) => (failure.bytes, failure.total, Some(failure.error.clone())),
-            };
-            let _ = tx.send(Step2UpdateDownloadEvent::AssetDone {
-                index,
-                ok: error.is_none(),
-                final_bytes,
-                total,
-                error: error.clone(),
-            });
-            outcomes.push(AssetOutcome {
-                index,
-                result: error.map_or_else(|| Ok(group.destination.clone()), Err),
-            });
-        }
+        let outcome = stream_to_destination(agent, url, target, members, tx, cancel);
+        report_stream_outcome(outcome, members, tx, &mut outcomes);
     }
     outcomes
 }
@@ -681,6 +796,7 @@ fn download_gitlab_group(
     tx: &Sender<Step2UpdateDownloadEvent>,
     cancel: Option<&AtomicBool>,
     context: Option<&RepositorySession>,
+    target: ArchiveTarget<'_>,
 ) -> Vec<AssetOutcome> {
     let mut outcomes = Vec::new();
     for (url, members) in &group.streams {
@@ -712,31 +828,41 @@ fn download_gitlab_group(
                         clock: &clock,
                         transport: &transport,
                     }
-                    .stream(url, &group.destination, members, tx)
+                    .stream(url, target, members, tx)
                 },
             )
         } else {
-            stream_to_destination(agent, url, &group.destination, members, tx, cancel)
+            stream_to_destination(agent, url, target, members, tx, cancel)
         };
-        for &index in members {
-            let (bytes, total, error) = match &result {
-                Ok((bytes, total)) => (*bytes, *total, None),
-                Err(failure) => (failure.bytes, failure.total, Some(failure.error.clone())),
-            };
-            let _ = tx.send(Step2UpdateDownloadEvent::AssetDone {
-                index,
-                ok: error.is_none(),
-                final_bytes: bytes,
-                total,
-                error: error.clone(),
-            });
-            outcomes.push(AssetOutcome {
-                index,
-                result: error.map_or_else(|| Ok(group.destination.clone()), Err),
-            });
-        }
+        report_stream_outcome(result, members, tx, &mut outcomes);
     }
     outcomes
+}
+
+fn report_stream_outcome(
+    result: Result<AssetTransfer, StreamFailure>,
+    members: &[usize],
+    tx: &Sender<Step2UpdateDownloadEvent>,
+    outcomes: &mut Vec<AssetOutcome>,
+) {
+    let ((final_bytes, total), result) = match result {
+        Ok(transfer) => (transfer.bytes, Ok(transfer.archive)),
+        Err(failure) => ((failure.bytes, failure.total), Err(failure.error)),
+    };
+    for &index in members {
+        let _ = tx.send(Step2UpdateDownloadEvent::AssetDone {
+            index,
+            ok: result.is_ok(),
+            final_bytes,
+            total,
+            error: result.as_ref().err().cloned(),
+            archive: result.as_ref().ok().cloned(),
+        });
+        outcomes.push(AssetOutcome {
+            index,
+            result: result.clone(),
+        });
+    }
 }
 
 struct GitLabDownloadContext<'a, T, A, C, D> {
@@ -758,10 +884,10 @@ where
     fn stream(
         &self,
         url: &str,
-        destination: &Path,
+        target: ArchiveTarget<'_>,
         members: &[usize],
         tx: &Sender<Step2UpdateDownloadEvent>,
-    ) -> Result<AssetBytes, StreamFailure> {
+    ) -> Result<AssetTransfer, StreamFailure> {
         let mut failure = None;
         self.session
             .with_credentials(
@@ -775,7 +901,7 @@ where
                         clock,
                         bearer,
                         url,
-                        destination,
+                        target,
                         members,
                         tx,
                     )
@@ -928,16 +1054,15 @@ fn require_current_download(clock: &impl GitLabClock) -> Result<(), String> {
     }
 }
 
-pub(crate) fn stream_gitlab_to_destination<T: GitLabDownloadTransport, C: GitLabClock>(
+fn stream_gitlab_to_destination<T: GitLabDownloadTransport, C: GitLabClock>(
     transport: &T,
     clock: &C,
     bearer: Option<&str>,
     url: &str,
-    destination: &Path,
+    target: ArchiveTarget<'_>,
     members: &[usize],
     tx: &Sender<Step2UpdateDownloadEvent>,
-) -> Result<AssetBytes, StreamFailure> {
-    let part = part_path(destination);
+) -> Result<AssetTransfer, StreamFailure> {
     let mut metrics = (0, None);
     let outcome = (|| {
         let response = gitlab_stream_response(transport, clock, bearer, url)?;
@@ -947,7 +1072,8 @@ pub(crate) fn stream_gitlab_to_destination<T: GitLabDownloadTransport, C: GitLab
         metrics.1 = total;
         let mut reader = response.body;
         require_current_download(clock)?;
-        let mut file = fs::File::create(&part)
+        let (part, mut file) = target
+            .open()
             .map_err(|_| "GitLab download part file could not be created".to_string())?;
         send_progress(tx, members, 0, total);
         let mut buffer = vec![0_u8; READ_CHUNK];
@@ -978,47 +1104,24 @@ pub(crate) fn stream_gitlab_to_destination<T: GitLabDownloadTransport, C: GitLab
         file.flush()
             .map_err(|_| "GitLab download part file could not be flushed".to_string())?;
         drop(file);
-        require_current_download(clock)?;
-        fs::rename(&part, destination)
-            .map_err(|_| "GitLab download archive could not be published".to_string())?;
+        let archive = target.publish(&part, || require_current_download(clock))?;
         send_progress(tx, members, done, total);
-        Ok((done, total))
+        Ok(AssetTransfer {
+            bytes: (done, total),
+            archive,
+        })
     })();
-    if outcome.is_err() {
-        let _ = fs::remove_file(&part);
-    }
     outcome.map_err(|error| StreamFailure::new(metrics.0, metrics.1, error))
 }
 
 fn stream_to_destination(
     agent: &ureq::Agent,
     url: &str,
-    destination: &Path,
+    target: ArchiveTarget<'_>,
     members: &[usize],
     tx: &Sender<Step2UpdateDownloadEvent>,
     cancel: Option<&AtomicBool>,
-) -> Result<AssetBytes, StreamFailure> {
-    let part = part_path(destination);
-    let outcome =
-        stream_into_part(agent, url, &part, members, tx, cancel).and_then(|(bytes, total)| {
-            fs::rename(&part, destination)
-                .map(|()| (bytes, total))
-                .map_err(|err| StreamFailure::new(bytes, total, err.to_string()))
-        });
-    if outcome.is_err() {
-        let _ = fs::remove_file(&part);
-    }
-    outcome
-}
-
-fn stream_into_part(
-    agent: &ureq::Agent,
-    url: &str,
-    part: &Path,
-    members: &[usize],
-    tx: &Sender<Step2UpdateDownloadEvent>,
-    cancel: Option<&AtomicBool>,
-) -> Result<AssetBytes, StreamFailure> {
+) -> Result<AssetTransfer, StreamFailure> {
     if cancel.is_some_and(|token| token.load(Ordering::Relaxed)) {
         return Err(StreamFailure::new(0, None, "Canceled".to_string()));
     }
@@ -1042,8 +1145,9 @@ fn stream_into_part(
         Vec::new()
     };
     let mut reader = io::Cursor::new(prefix).chain(reader);
-    let mut file =
-        fs::File::create(part).map_err(|err| StreamFailure::new(0, total, err.to_string()))?;
+    let (part, mut file) = target
+        .open()
+        .map_err(|err| StreamFailure::new(0, total, err.to_string()))?;
     send_progress(tx, members, 0, total);
     let mut buffer = vec![0_u8; READ_CHUNK];
     let (mut done, mut sent_done, mut sent_at) = (0_u64, 0_u64, Instant::now());
@@ -1069,7 +1173,26 @@ fn stream_into_part(
         .map_err(|err| StreamFailure::new(done, total, err.to_string()))?;
     drop(file);
     send_progress(tx, members, done, total);
-    Ok((done, total))
+    if total.is_some_and(|total| total != done) {
+        return Err(StreamFailure::new(
+            done,
+            total,
+            "download body was incomplete".to_string(),
+        ));
+    }
+    let archive = target
+        .publish(&part, || {
+            if cancel.is_some_and(|token| token.load(Ordering::Relaxed)) {
+                Err("Canceled".to_string())
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|error| StreamFailure::new(done, total, error))?;
+    Ok(AssetTransfer {
+        bytes: (done, total),
+        archive,
+    })
 }
 
 fn send_progress(
@@ -1140,10 +1263,23 @@ pub(crate) fn test_download_assets(
     destination: &Path,
 ) -> Vec<Result<PathBuf, String>> {
     let (tx, _rx) = mpsc::channel();
+    let index = ArchiveIndex::load(destination);
     destination_groups(destination, assets, &HashSet::new())
         .iter()
-        .flat_map(|group| download_group(agent, group, &tx, None))
-        .map(|outcome| outcome.result)
+        .flat_map(|group| {
+            download_group(
+                agent,
+                group,
+                &tx,
+                None,
+                ArchiveTarget {
+                    logical: &group.destination,
+                    expected_hash: None,
+                    index: &index,
+                },
+            )
+        })
+        .map(|outcome| outcome.result.map(|archive| archive.path))
         .collect()
 }
 
@@ -1424,7 +1560,188 @@ mod tests {
             final_bytes: 10,
             total: Some(10),
             error: error.map(str::to_string),
+            archive: None,
         }
+    }
+
+    #[test]
+    fn install_stream_preserves_each_hash_named_archive_for_a_shared_logical_name() {
+        let root = EngineTestRoot::new();
+        let fixture = serve(vec![
+            ("one", b"first ZIP".to_vec()),
+            ("two", b"second ZIP".to_vec()),
+        ]);
+        let first = asset("alpha.tp2", "Alpha", format!("{}/one", fixture.base));
+        let mut second = first.clone();
+        second.asset_url = format!("{}/two", fixture.base);
+        let mut state = state_for(&root, vec![first.clone(), second.clone()]);
+        let mut rx = None;
+        start_install_archive_download(&mut state, &mut rx, &HashSet::new(), &[]).unwrap();
+        state.step2.update_selected_update_assets.swap(0, 1);
+        poll_until_finished(&mut state, &mut rx);
+
+        assert_eq!(fixture.log.hits(), ["/one", "/two"]);
+        let first_path = &state.step2.resolved_archive(&first).unwrap().path;
+        let second_path = &state.step2.resolved_archive(&second).unwrap().path;
+        assert_eq!(fs::read(first_path).unwrap(), b"first ZIP");
+        assert_eq!(fs::read(second_path).unwrap(), b"second ZIP");
+        assert_ne!(first_path, second_path);
+        assert!(!destination(&root, &first).exists());
+        assert_eq!(fs::read_dir(root.archive_dir()).unwrap().count(), 3);
+        assert_no_owned_parts(&root.archive_dir());
+    }
+
+    #[test]
+    fn every_download_entry_uses_the_same_hash_named_archive() {
+        use crate::install_runtime::archive_store::{INSTALL_LOCK_FILENAME, stored_filename};
+
+        let root = EngineTestRoot::new();
+        let fixture = serve(vec![("shared", b"shared archive".to_vec())]);
+        let asset = asset("alpha.tp2", "Alpha", format!("{}/shared", fixture.base));
+        let mut state = state_for(&root, vec![asset.clone()]);
+        let mut workspace_rx = None;
+        start_step2_update_download(&mut state, &mut workspace_rx).unwrap();
+        poll_until_finished(&mut state, &mut workspace_rx);
+        let workspace = state.step2.resolved_archive(&asset).unwrap().clone();
+
+        let mut install_rx = None;
+        start_install_archive_download(&mut state, &mut install_rx, &HashSet::new(), &[]).unwrap();
+        let (install, _) = collect_events(install_rx.as_ref());
+        assert_eq!(downloaded_archive(&install, 0), &workspace);
+
+        let global_rx = spawn_global_download(
+            root.archive_dir(),
+            vec![asset.clone()],
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (global, _) = collect_events(Some(&global_rx));
+        assert_eq!(downloaded_archive(&global, 0), &workspace);
+        assert_eq!(fixture.log.hit_count("/shared"), 3);
+
+        let name = archive_file_name(&asset);
+        let directory = root.archive_dir();
+        assert_eq!(
+            workspace.path,
+            directory.join(stored_filename(&name, &workspace.hash))
+        );
+        assert_eq!(
+            ArchiveIndex::load(&directory).installed_archive(&directory, &name, &workspace.hash),
+            Some(workspace)
+        );
+        assert!(!directory.join(name).exists());
+        assert!(!directory.join(INSTALL_LOCK_FILENAME).exists());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        assert_no_owned_parts(&directory);
+    }
+
+    #[test]
+    fn verified_older_archive_is_reused_in_place() {
+        let root = EngineTestRoot::new();
+        let fixture = serve(vec![("old", b"existing bytes".to_vec())]);
+        let asset = asset("alpha.tp2", "Alpha", format!("{}/old", fixture.base));
+        let older = destination(&root, &asset);
+        fs::create_dir(root.archive_dir()).unwrap();
+        fs::write(&older, b"existing bytes").unwrap();
+        let mut state = state_for(&root, vec![asset]);
+        let (events, result) =
+            start_and_collect(&mut state, &HashSet::new(), DownloadOrigin::Workspace);
+
+        assert_eq!(result.failed, [] as [String; 0]);
+        assert_eq!(downloaded_archive(&events, 0).path, older);
+        assert_eq!(fs::read(older).unwrap(), b"existing bytes");
+        assert_eq!(fs::read_dir(root.archive_dir()).unwrap().count(), 2);
+        assert_no_owned_parts(&root.archive_dir());
+    }
+
+    #[test]
+    fn scoped_workspace_refetch_invalidates_only_the_attempted_archive() {
+        let root = EngineTestRoot::new();
+        let fixture = serve(Vec::new());
+        let retry = asset("alpha.tp2", "Alpha", format!("{}/404/alpha", fixture.base));
+        let kept = asset("beta.tp2", "Beta", format!("{}/beta", fixture.base));
+        let mut state = state_for(&root, vec![retry.clone(), kept.clone()]);
+        let old_archive = |asset| ResolvedArchive {
+            path: destination(&root, asset),
+            hash: "1".repeat(32),
+        };
+        state
+            .step2
+            .record_resolved_archive(&retry, old_archive(&retry));
+        state
+            .step2
+            .record_resolved_archive(&kept, old_archive(&kept));
+        let mut rx = None;
+        start_step2_update_download_scoped(
+            &mut state,
+            &mut rx,
+            Some("alpha".to_string()),
+            &HashSet::new(),
+            DownloadOrigin::Workspace,
+        )
+        .unwrap();
+        poll_until_finished(&mut state, &mut rx);
+
+        assert_eq!(fixture.log.hits(), ["/404/alpha"]);
+        assert!(state.step2.download_asset_failed(&retry));
+        assert!(state.step2.resolved_archive(&retry).is_none());
+        assert_eq!(
+            state.step2.resolved_archive(&kept),
+            Some(&old_archive(&kept))
+        );
+    }
+
+    #[test]
+    fn missing_only_workspace_retry_preserves_skipped_failure() {
+        let root = EngineTestRoot::new();
+        let fixture = serve(vec![("alpha", b"recovered archive".to_vec())]);
+        let retry = asset("alpha.tp2", "Alpha", format!("{}/alpha", fixture.base));
+        let skipped = asset("beta.tp2", "Beta", format!("{}/beta", fixture.base));
+        let mut state = state_for(&root, vec![retry.clone(), skipped.clone()]);
+        state.step2.record_download_asset_outcome(&retry, false);
+        state.step2.record_download_asset_outcome(&skipped, false);
+
+        let mut rx = None;
+        start_step2_update_download_scoped(
+            &mut state,
+            &mut rx,
+            None,
+            &HashSet::from([1]),
+            DownloadOrigin::Workspace,
+        )
+        .unwrap();
+        assert!(!state.step2.download_asset_failed(&retry));
+        assert!(state.step2.download_asset_failed(&skipped));
+
+        poll_until_finished(&mut state, &mut rx);
+        assert_eq!(fixture.log.hits(), ["/alpha"]);
+        assert!(state.step2.resolved_archive(&retry).is_some());
+        assert!(state.step2.download_asset_failed(&skipped));
+    }
+
+    #[test]
+    fn install_stream_hash_mismatch_preserves_old_archive_without_leaving_a_part() {
+        let root = EngineTestRoot::new();
+        let fixture = serve(vec![("asset", b"replacement".to_vec())]);
+        let selected = asset("alpha.tp2", "Alpha", format!("{}/asset", fixture.base));
+        let destination = destination(&root, &selected);
+        fs::create_dir(root.archive_dir()).unwrap();
+        fs::write(&destination, b"old archive").unwrap();
+        let mut state = state_for(&root, vec![selected.clone()]);
+        let mut rx = None;
+        let expected = [ArchiveMeta {
+            name: archive_file_name(&selected),
+            size: 11,
+            hash: "0".repeat(32),
+        }];
+        start_install_archive_download(&mut state, &mut rx, &HashSet::new(), &expected).unwrap();
+        poll_until_finished(&mut state, &mut rx);
+
+        assert_eq!(fixture.log.hit_count("/asset"), 1);
+        assert!(state.step2.resolved_archive(&selected).is_none());
+        assert!(state.step2.download_asset_failed(&selected));
+        assert!(state.step2.update_selected_download_failed_sources[0].contains("hash mismatch"));
+        assert_eq!(fs::read(destination).unwrap(), b"old archive");
+        assert_eq!(fs::read_dir(root.archive_dir()).unwrap().count(), 1);
     }
 
     #[test]
@@ -1447,7 +1764,7 @@ mod tests {
             assert!(outcomes[0].is_err());
             let destination = root.path.join(archive_file_name(&asset));
             assert!(!destination.exists());
-            assert!(!part_path(&destination).exists());
+            assert_no_owned_parts(&root.path);
         }
     }
 
@@ -1467,13 +1784,15 @@ mod tests {
         let b = asset("BMOD/BMOD.TP2", "BMOD", format!("{}/cl/B", fixture.base));
         let mut state = state_for(&root, vec![a.clone(), b.clone()]);
 
-        let (_, result) =
+        let (events, result) =
             start_and_collect(&mut state, &HashSet::new(), DownloadOrigin::InstallPipeline);
 
-        let (dest_a, dest_b) = (destination(&root, &a), destination(&root, &b));
-        assert_eq!(fs::read(&dest_a).unwrap(), b"AAA-bytes-payload");
-        assert_eq!(fs::read(&dest_b).unwrap(), vec![7_u8; 4096]);
-        assert!(!part_path(&dest_a).exists() && !part_path(&dest_b).exists());
+        let dest_a = &downloaded_archive(&events, 0).path;
+        let dest_b = &downloaded_archive(&events, 1).path;
+        assert_eq!(fs::read(dest_a).unwrap(), b"AAA-bytes-payload");
+        assert_eq!(fs::read(dest_b).unwrap(), vec![7_u8; 4096]);
+        assert!(!destination(&root, &a).exists() && !destination(&root, &b).exists());
+        assert_no_owned_parts(&root.archive_dir());
         assert_eq!(result.failed.len(), 0);
         assert_eq!(
             result.downloaded,
@@ -1489,7 +1808,7 @@ mod tests {
         let root = EngineTestRoot::new();
         let fixture = serve(vec![("N", b"no-content-length-body".to_vec())]);
         let a = asset("NMOD/NMOD.TP2", "NMOD", format!("{}/nocl/N", fixture.base));
-        let mut state = state_for(&root, vec![a.clone()]);
+        let mut state = state_for(&root, vec![a]);
 
         let (events, result) =
             start_and_collect(&mut state, &HashSet::new(), DownloadOrigin::InstallPipeline);
@@ -1501,7 +1820,7 @@ mod tests {
         }));
         assert_eq!(result.failed.len(), 0);
         assert_eq!(
-            fs::read(destination(&root, &a)).unwrap(),
+            fs::read(&downloaded_archive(&events, 0).path).unwrap(),
             b"no-content-length-body"
         );
     }
@@ -1514,10 +1833,11 @@ mod tests {
         let bad = asset("XMOD/XMOD.TP2", "XMOD", format!("{}/404/X", fixture.base));
         let mut state = state_for(&root, vec![good.clone(), bad]);
 
-        let (_, result) =
+        let (events, result) =
             start_and_collect(&mut state, &HashSet::new(), DownloadOrigin::InstallPipeline);
 
-        let dest_good = destination(&root, &good);
+        let dest_good = &downloaded_archive(&events, 0).path;
+        assert!(!destination(&root, &good).exists());
         assert!(dest_good.exists());
         assert_eq!(
             result.downloaded,
@@ -1890,15 +2210,18 @@ mod tests {
             game_tab: "BG2EE".to_string(),
             ..asset("SMOD/SMOD.TP2", "SMOD", url)
         };
-        let dest = destination(&root, &first);
-        let mut state = state_for(&root, vec![first, second]);
+        let logical = destination(&root, &first);
+        let mut state = state_for(&root, vec![first.clone(), second.clone()]);
         let mut rx = None;
 
         start_step2_update_download(&mut state, &mut rx).expect("engine starts");
         poll_until_finished(&mut state, &mut rx);
 
+        let dest = &state.step2.resolved_archive(&first).unwrap().path;
         assert_eq!(fixture.log.hit_count("/slow/S"), 1);
-        assert_eq!(fs::read(&dest).unwrap(), b"shared-archive");
+        assert_eq!(fs::read(dest).unwrap(), b"shared-archive");
+        assert_eq!(state.step2.resolved_archive(&second).unwrap().path, *dest);
+        assert!(!logical.exists());
         assert_eq!(
             state.step2.update_selected_download_done,
             [0, 1].into_iter().collect()
@@ -1935,7 +2258,15 @@ mod tests {
             second_started >= first_last_write,
             "the second URL of a group is requested only after the first stream completes"
         );
-        assert_eq!(fs::read(&dest).unwrap(), vec![2_u8; 2048]);
+        assert!(!dest.exists());
+        assert_eq!(
+            fs::read(&downloaded_archive(&events, 0).path).unwrap(),
+            vec![1_u8; 2048]
+        );
+        assert_eq!(
+            fs::read(&downloaded_archive(&events, 1).path).unwrap(),
+            vec![2_u8; 2048]
+        );
         assert_eq!(done_events(&events), vec![(0, true, None), (1, true, None)]);
         assert_eq!(result.downloaded.len(), 2);
     }
@@ -1957,7 +2288,7 @@ mod tests {
             done_events(&events).as_slice(),
             [(0, false, Some(_))]
         ));
-        assert!(!part_path(&dest).exists());
+        assert_no_owned_parts(&root.archive_dir());
         assert_eq!(fs::read(&dest).unwrap(), b"old-archive");
         assert_eq!(result.downloaded.len(), 0);
         assert_eq!(result.failed.len(), 1);
@@ -1985,7 +2316,7 @@ mod tests {
             [(0, false, Some(_))]
         ));
         assert_eq!(fs::read(&dest).unwrap(), b"kept");
-        assert!(!part_path(&dest).exists());
+        assert_no_owned_parts(&root.archive_dir());
     }
 
     #[test]
@@ -2007,20 +2338,31 @@ mod tests {
         assert_eq!(dones.len(), 2);
         assert_eq!(dones[0], (0, true, None));
         assert!(!dones[1].1 && dones[1].0 == 1);
-        assert_eq!(fs::read(&dest).unwrap(), b"good-first");
-        assert!(!part_path(&dest).exists());
+        assert_eq!(
+            fs::read(&downloaded_archive(&events, 0).path).unwrap(),
+            b"good-first"
+        );
+        assert!(!dest.exists());
+        assert_no_owned_parts(&root.archive_dir());
     }
 
     #[cfg(windows)]
     #[test]
-    fn rename_failure_reports_the_asset_as_failed_and_keeps_the_old_archive() {
+    fn occupied_hash_target_reports_the_asset_as_failed_and_keeps_existing_archives() {
+        use crate::install_runtime::archive_store::{hash_file, stored_filename};
+
         let mut root = EngineTestRoot::new();
         let fixture = serve(vec![("R", b"new-archive-bytes".to_vec())]);
         let a = asset("RMOD/RMOD.TP2", "RMOD", format!("{}/cl/R", fixture.base));
         let dest = destination(&root, &a);
         fs::create_dir_all(root.archive_dir()).unwrap();
         fs::write(&dest, b"old-archive").unwrap();
-        root.make_readonly(&dest);
+        let downloaded_bytes = root.path.join("incoming-bytes");
+        fs::write(&downloaded_bytes, b"new-archive-bytes").unwrap();
+        let hash = hash_file(&downloaded_bytes).unwrap();
+        let occupied = dest.with_file_name(stored_filename(&archive_file_name(&a), &hash));
+        fs::write(&occupied, b"other archive").unwrap();
+        root.make_readonly(&occupied);
         let mut state = state_for(&root, vec![a]);
 
         let (events, result) =
@@ -2031,14 +2373,15 @@ mod tests {
             done_events(&events).as_slice(),
             [(0, false, Some(_))]
         ));
-        assert!(!part_path(&dest).exists());
+        assert_no_owned_parts(&root.archive_dir());
         assert_eq!(fs::read(&dest).unwrap(), b"old-archive");
+        assert_eq!(fs::read(&occupied).unwrap(), b"other archive");
         assert_eq!(result.downloaded.len(), 0);
         assert_eq!(result.failed.len(), 1);
     }
 
     #[test]
-    fn start_sweeps_stale_part_files_for_the_run() {
+    fn failed_run_leaves_other_partial_files_alone() {
         let root = EngineTestRoot::new();
         let fixture = serve(Vec::new());
         let skipped_asset = asset("KMOD/KMOD.TP2", "KMOD", format!("{}/404/K", fixture.base));
@@ -2058,9 +2401,10 @@ mod tests {
             DownloadOrigin::InstallPipeline,
         );
 
-        assert!(!stale_skipped.exists());
-        assert!(!stale_fetched.exists());
-        assert!(unrelated.exists());
+        for stale in [stale_skipped, stale_fetched, unrelated] {
+            assert_eq!(fs::read(stale).unwrap(), b"stale");
+        }
+        assert_no_owned_parts(&root.archive_dir());
     }
 
     #[test]
@@ -2250,7 +2594,7 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let dest = destination(&root, &assets[7]);
+        let logical = destination(&root, &assets[7]);
         let mut state = state_for(&root, assets);
         state.step2.update_selected_extract_progress = Some((11, 11));
         state
@@ -2276,6 +2620,8 @@ mod tests {
 
         assert_ne!(events.len(), 0);
         assert!(event_indices(&events).iter().all(|index| *index == 7));
+        let dest = downloaded_archive(&events, 7).path.clone();
+        assert!(!logical.exists());
         assert_eq!(
             result.downloaded,
             vec![format!("Mod7 -> {}", dest.display())]
@@ -2290,16 +2636,25 @@ mod tests {
             state.step2.update_selected_download_finished,
             vec!["mod7".to_string()]
         );
+        assert_eq!(
+            state
+                .step2
+                .resolved_archive(&state.step2.update_selected_update_assets[7])
+                .unwrap()
+                .path,
+            dest
+        );
     }
 
     #[test]
     fn pipeline_start_keeps_skip_hit_downloaded_entries() {
+        use crate::install_runtime::archive_store::stored_filename;
+
         let root = EngineTestRoot::new();
         let fixture = serve(vec![("B", b"b-bytes".to_vec())]);
         let a = asset("AMOD/AMOD.TP2", "AMOD", format!("{}/cl/A", fixture.base));
         let b = asset("BMOD/BMOD.TP2", "BMOD", format!("{}/cl/B", fixture.base));
         let seeded = format!("AMOD -> {}", destination(&root, &a).display());
-        let dest_b = destination(&root, &b);
         let mut state = state_for(&root, vec![a, b]);
         state.step2.update_selected_downloaded_sources = vec![seeded.clone()];
         let mut rx = None;
@@ -2318,9 +2673,17 @@ mod tests {
         );
         poll_until_finished(&mut state, &mut rx);
 
+        let b = &state.step2.update_selected_update_assets[1];
+        let archive = state.step2.resolved_archive(b).unwrap();
+        assert_eq!(
+            archive.path,
+            root.archive_dir()
+                .join(stored_filename(&archive_file_name(b), &archive.hash))
+        );
+        assert_eq!(fs::read(&archive.path).unwrap(), b"b-bytes");
         assert_eq!(
             state.step2.update_selected_downloaded_sources,
-            vec![seeded, format!("BMOD -> {}", dest_b.display())]
+            vec![seeded, format!("BMOD -> {}", archive.path.display())]
         );
     }
 
@@ -2676,9 +3039,56 @@ pub(super) mod gitlab_gl5_tests {
         clock: &impl GitLabClock,
         url: &str,
         destination: &Path,
-    ) -> Result<AssetBytes, StreamFailure> {
+    ) -> Result<AssetTransfer, StreamFailure> {
         let (tx, _) = mpsc::channel();
-        stream_gitlab_to_destination(transport, clock, Some(ACCESS), url, destination, &[0], &tx)
+        stream_gitlab_to_destination(
+            transport,
+            clock,
+            Some(ACCESS),
+            url,
+            ArchiveTarget {
+                logical: destination,
+                expected_hash: None,
+                index: &ArchiveIndex::default(),
+            },
+            &[0],
+            &tx,
+        )
+    }
+
+    #[test]
+    fn gitlab_install_publishes_only_the_hash_named_archive() {
+        let root = Root::new();
+        let logical = root.0.join("result.zip");
+        let transport = Transport::default();
+        transport.reply(200, &[("Content-Length", "7")], b"archive");
+        let (tx, _) = mpsc::channel();
+        let result = stream_gitlab_to_destination(
+            &transport,
+            &Clock::default(),
+            Some(ACCESS),
+            &archive(),
+            ArchiveTarget {
+                logical: &logical,
+                expected_hash: None,
+                index: &ArchiveIndex::default(),
+            },
+            &[0],
+            &tx,
+        )
+        .unwrap();
+        let published = result.archive;
+        assert_eq!(result.bytes, (7, Some(7)));
+        assert_eq!(fs::read(&published.path).unwrap(), b"archive");
+        assert_eq!(
+            published.path.file_name().unwrap(),
+            crate::install_runtime::archive_store::stored_filename("result.zip", &published.hash)
+                .as_str()
+        );
+        assert!(!logical.exists());
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+        assert_eq!(transport.calls.borrow().len(), 1);
+        transport.finish();
     }
 
     #[test]
@@ -2695,11 +3105,10 @@ pub(super) mod gitlab_gl5_tests {
             transport.reply(302, &[("Location", release())], b"");
             transport.reply(200, &[], b"archive");
             let destination = root.0.join("result.zip");
-            assert_eq!(
-                stream(&transport, &Clock::default(), &archive(), &destination).unwrap(),
-                (7, None)
-            );
-            assert_eq!(fs::read(destination).unwrap(), b"archive");
+            let result = stream(&transport, &Clock::default(), &archive(), &destination).unwrap();
+            assert_eq!(result.bytes, (7, None));
+            assert_eq!(fs::read(result.archive.path).unwrap(), b"archive");
+            assert!(!destination.exists());
             let calls = transport.calls.borrow();
             assert_eq!(calls.len(), 3);
             assert_eq!(
@@ -2752,7 +3161,7 @@ pub(super) mod gitlab_gl5_tests {
             assert!(!failure.error.contains("hidden"));
             assert_eq!(transport.calls.borrow().len(), 1, "{target:?}");
             assert!(!root.0.join("bad.zip").exists());
-            assert!(!part_path(&root.0.join("bad.zip")).exists());
+            assert_no_owned_parts(&root.0);
             transport.finish();
         }
         for cycle in [false, true] {
@@ -2870,7 +3279,7 @@ pub(super) mod gitlab_gl5_tests {
                 !timing_available
             );
             assert!(!destination.exists());
-            assert!(!part_path(&destination).exists());
+            assert_no_owned_parts(&root.0);
             assert!(clock.waits.lock().unwrap().is_empty());
             assert_eq!(transport.calls.borrow().len(), 1);
             transport.finish();
@@ -2900,18 +3309,30 @@ pub(super) mod gitlab_gl5_tests {
 
     #[test]
     fn gitlab_actual_stream_failures_preserve_archive_and_siblings_and_remove_parts() {
-        for mode in ["read", "length", "create", "rename", "canceled"] {
+        use crate::install_runtime::archive_store::{hash_file, stored_filename};
+
+        for mode in ["read", "length", "create", "occupied", "canceled"] {
             let root = Root::new();
-            let destination = root.0.join("old.zip");
-            if mode == "rename" {
-                fs::create_dir(&destination).unwrap();
-            } else {
-                fs::write(&destination, b"old").unwrap();
-            }
+            let older = root.0.join("old.zip");
+            fs::write(&older, b"old").unwrap();
             fs::write(root.0.join("sibling.zip"), b"sibling").unwrap();
-            if mode == "create" {
-                fs::create_dir(part_path(&destination)).unwrap();
-            }
+            let destination = if mode == "create" {
+                let blocked = root.0.join("blocked");
+                fs::write(&blocked, b"not a directory").unwrap();
+                blocked.join("old.zip")
+            } else {
+                older.clone()
+            };
+            let occupied = if mode == "occupied" {
+                let incoming = root.0.join("incoming");
+                fs::write(&incoming, b"zip").unwrap();
+                let hash = hash_file(&incoming).unwrap();
+                let occupied = root.0.join(stored_filename("old.zip", &hash));
+                fs::create_dir(&occupied).unwrap();
+                Some(occupied)
+            } else {
+                None
+            };
             let transport = Transport::default();
             if mode == "read" {
                 transport
@@ -2936,14 +3357,12 @@ pub(super) mod gitlab_gl5_tests {
             clock.cancel.store(mode == "canceled", Ordering::Release);
             let failure = stream(&transport, &clock, &archive(), &destination).unwrap_err();
             assert!(!failure.error.contains(ACCESS));
-            if mode != "rename" {
-                assert_eq!(fs::read(destination).unwrap(), b"old");
+            assert_eq!(fs::read(older).unwrap(), b"old");
+            if let Some(occupied) = occupied {
+                assert!(occupied.is_dir());
+                assert!(failure.error.contains("already occupied"));
             }
-            if mode == "create" {
-                assert!(part_path(&root.0.join("old.zip")).is_dir());
-            } else {
-                assert!(!part_path(&root.0.join("old.zip")).exists());
-            }
+            assert_no_owned_parts(&root.0);
             assert_eq!(fs::read(root.0.join("sibling.zip")).unwrap(), b"sibling");
             if mode == "read" {
                 assert_eq!(failure.bytes, 3);
@@ -3011,7 +3430,16 @@ pub(super) mod gitlab_gl5_tests {
                 clock: &clock,
                 transport: &transport,
             }
-            .stream(&archive(), &destination, &[0, 1], &tx);
+            .stream(
+                &archive(),
+                ArchiveTarget {
+                    logical: &destination,
+                    expected_hash: None,
+                    index: &ArchiveIndex::default(),
+                },
+                &[0, 1],
+                &tx,
+            );
             assert_eq!(result.is_ok(), success, "{mode}: {result:?}");
             assert_eq!(
                 transport.calls.borrow().len(),
@@ -3080,11 +3508,20 @@ pub(super) mod gitlab_gl5_tests {
             clock: &clock,
             transport: &transport,
         }
-        .stream(&archive(), &destination, &[0], &tx)
+        .stream(
+            &archive(),
+            ArchiveTarget {
+                logical: &destination,
+                expected_hash: None,
+                index: &ArchiveIndex::default(),
+            },
+            &[0],
+            &tx,
+        )
         .unwrap_err();
         assert!(failure.error.contains("changed"));
         assert_eq!(fs::read(&destination).unwrap(), b"old");
-        assert!(!part_path(&destination).exists());
+        assert_no_owned_parts(&root.0);
         assert!(
             !rx.try_iter()
                 .any(|event| matches!(event, Step2UpdateDownloadEvent::AssetDone { ok: true, .. }))
@@ -3155,6 +3592,7 @@ pub(super) mod gitlab_gl5_tests {
                             if stop.load(Ordering::Acquire) {
                                 return Ok(());
                             }
+                            stream.set_nonblocking(false)?;
                             stream.set_read_timeout(Some(Duration::from_millis(100)))?;
                             stream.set_write_timeout(Some(Duration::from_millis(100)))?;
                             let mut bytes = [0; 4096];
@@ -3337,9 +3775,14 @@ pub(super) mod gitlab_gl5_tests {
                 assert!(events.iter().any(|event| matches!(event, Step2UpdateDownloadEvent::AssetDone { index, ok: true, total: None, .. } if *index == member)));
             }
             assert_eq!(
-                fs::read(root.0.join(archive_file_name(&assets[0]))).unwrap(),
+                fs::read(&downloaded_archive(&events, 0).path).unwrap(),
                 b"zip"
             );
+            assert_eq!(
+                downloaded_archive(&events, 0),
+                downloaded_archive(&events, 1)
+            );
+            assert!(!root.0.join(archive_file_name(&assets[0])).exists());
         }
     }
 
@@ -3370,21 +3813,21 @@ pub(super) mod gitlab_gl5_tests {
             let result = stream_to_destination(
                 &agent,
                 "http://www.sentrizeal.com/downloaditm5",
-                &destination,
+                ArchiveTarget {
+                    logical: &destination,
+                    expected_hash: None,
+                    index: &ArchiveIndex::default(),
+                },
                 &[0],
                 &tx,
                 None,
             );
             assert_eq!(result.is_ok(), valid, "{result:?}");
-            assert_eq!(
-                fs::read(&destination).unwrap(),
-                if valid {
-                    b"PK\x03\x04data".as_slice()
-                } else {
-                    b"old".as_slice()
-                }
-            );
-            assert!(!part_path(&destination).exists());
+            if let Ok(transfer) = result {
+                assert_eq!(fs::read(transfer.archive.path).unwrap(), b"PK\x03\x04data");
+            }
+            assert_eq!(fs::read(&destination).unwrap(), b"old");
+            assert_no_owned_parts(&root.0);
             let captured = fixture
                 .capture
                 .recv_timeout(Duration::from_secs(1))
@@ -3534,7 +3977,7 @@ pub(super) mod gitlab_gl5_tests {
         assert_eq!(clock.checks_after_eof.load(Ordering::Acquire), 2);
         assert_eq!(fs::read(&destination).unwrap(), b"old archive");
         assert_eq!(fs::read(&sibling).unwrap(), b"sibling");
-        assert!(!part_path(&destination).exists());
+        assert_no_owned_parts(&root.0);
         assert_eq!(transport.calls.borrow().len(), 1);
         transport.finish();
     }

@@ -80,7 +80,11 @@ fn extract_one_archive_with_ops(
     mods::sweep_and_log(&job.mods_root);
     let mut staging = StagingJob::create(&job.mods_root, &job.tp_file, &job.archive_path)?;
     let result = (|| {
-        extract_archive(&job.archive_path, staging.payload())?;
+        let format_path = job
+            .logical_archive_name
+            .as_deref()
+            .map_or(job.archive_path.as_path(), Path::new);
+        extract_archive(&job.archive_path, format_path, staging.payload())?;
         let extracted_root = find_extracted_mod_root(
             staging.payload(),
             &job.tp_file,
@@ -165,6 +169,9 @@ fn installed_record(job: &Step2UpdateExtractJob) -> InstalledRecord {
             );
         })
         .ok();
+    if let (Some(archive), Some(logical_name)) = (&mut archive, &job.logical_archive_name) {
+        archive.name.clone_from(logical_name);
+    }
     if let (Some(archive), Some(remote)) = (archive.as_mut(), job.remote_file.as_ref())
         && remote.size.is_none_or(|size| size == archive.size)
     {
@@ -191,17 +198,17 @@ fn resolve_target_root(
     Ok(job.mods_root.join(folder_name))
 }
 
-fn extract_archive(archive_path: &Path, out_dir: &Path) -> Result<(), String> {
-    if zip_extract::is_zip_archive(archive_path) {
+fn extract_archive(archive_path: &Path, format_path: &Path, out_dir: &Path) -> Result<(), String> {
+    if zip_extract::is_zip_archive(format_path) {
         return zip_extract::extract_zip_archive(archive_path, out_dir);
     }
-    if tar_gz_extract::is_tar_gz_archive(archive_path) {
+    if tar_gz_extract::is_tar_gz_archive(format_path) {
         return tar_gz_extract::extract_tar_gz_archive(archive_path, out_dir);
     }
-    if seven_zip_extract::is_seven_zip_archive(archive_path) {
+    if seven_zip_extract::is_seven_zip_archive(format_path) {
         return seven_zip_extract::extract_seven_zip_archive(archive_path, out_dir);
     }
-    if rar_extract::is_rar_archive(archive_path) {
+    if rar_extract::is_rar_archive(format_path) {
         return rar_extract::extract_rar_archive(archive_path, out_dir);
     }
     Err("unsupported archive format (only .zip, .tar.gz, .7z, and .rar supported)".to_string())
@@ -872,6 +879,7 @@ mod tests {
             tp2_rename: None,
             subdir_require: None,
             archive_path: archive_path.to_path_buf(),
+            logical_archive_name: None,
             mods_root: root.0.join("mods"),
             backup_root: root.0.join("backup"),
             target_root: None,

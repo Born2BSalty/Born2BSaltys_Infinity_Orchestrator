@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Born2BSalty
 
-use crate::app::step5::answer_capture::ReplayPlan;
+use crate::app::step5::answer_capture::{CaptureSession, ReplayPlan};
 use std::collections::VecDeque;
 
 use crate::platform_defaults::{compose_component_key, normalize_tp2_filename};
@@ -50,6 +50,10 @@ pub(super) fn update_current_component_from_output(term: &mut EmbeddedTerminal, 
         if let Some(info) = parse_component_key_from_installer_line(line) {
             term.current_component_key = Some(info.key);
             term.current_component_tp2 = Some(info.tp_file);
+            term.current_component_slot = term
+                .capture_session
+                .as_ref()
+                .and_then(CaptureSession::phase);
             term.current_component_id = Some(info.component);
             term.current_component_name = info.component_name;
         }

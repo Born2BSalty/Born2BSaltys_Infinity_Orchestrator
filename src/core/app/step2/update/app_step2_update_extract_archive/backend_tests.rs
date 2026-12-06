@@ -124,7 +124,7 @@ fn existing_inert_rar_extracts_inside_owned_payload_at_deep_destination() {
     let archive = fixture.file("unchanged.rar", EXISTING_RAR);
     let mods = fixture.dir(&["long-selected-root-segment"; 6].join("/"));
     let staging = StagingJob::create(&mods, "existing inert RAR", &archive).unwrap();
-    extract_archive(&archive, staging.payload()).unwrap();
+    extract_archive(&archive, &archive, staging.payload()).unwrap();
     assert_eq!(
         fs::read(staging.payload().join("payload.txt")).unwrap(),
         b"BIO exact-path RAR regression\n"
@@ -155,7 +155,7 @@ fn backend_member_failures_identify_operation_member_and_output_root() {
         let archive = archive(&fixture, format, &[("fixture/fixture.tp2", INERT)]);
         let output = fixture.dir("output");
         fixture.file("output/fixture", b"blocking ordinary file");
-        let error = extract_archive(&archive, &output).unwrap_err();
+        let error = extract_archive(&archive, &archive, &output).unwrap_err();
         assert!(
             error.contains("fixture"),
             "member context ({format}): {error}"
@@ -218,7 +218,7 @@ fn zip_and_sevenzip_traversal_members_cannot_overwrite_external_sentinel() {
                 .unwrap();
             writer.finish().unwrap();
         }
-        assert!(extract_archive(&archive, &output).is_err());
+        assert!(extract_archive(&archive, &archive, &output).is_err());
         assert_eq!(fs::read(sentinel).unwrap(), b"unchanged");
         fixture.finish();
     }
@@ -244,7 +244,7 @@ fn tar_symlink_member_is_rejected_without_writing_through_target() {
         .append_link(&mut header, "linked", "../outside")
         .unwrap();
     builder.into_inner().unwrap().finish().unwrap();
-    assert!(extract_archive(&archive, &output).is_err());
+    assert!(extract_archive(&archive, &archive, &output).is_err());
     assert_eq!(fs::read(sentinel).unwrap(), b"unchanged");
     assert!(!output.join("linked").exists());
     fixture.finish();

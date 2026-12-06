@@ -14,6 +14,7 @@ use crate::app::github_forks_list::{self, ForksFetch, ForksStatus};
 use crate::app::github_release_list::{self, ReleaseListFetch, ReleaseListState};
 use crate::app::mod_downloads;
 use crate::app::state::{Step2DiscoveredFork, Step2UpdateAsset, VersionsSheet, WizardState};
+use crate::install_runtime::archive_store::ResolvedArchive;
 use crate::ui::workspace::versions::versions_sheets;
 
 use super::state_catalog::{
@@ -619,7 +620,7 @@ fn transfer_resolved(
         }
         return;
     }
-    let success = if repository_session.is_some() {
+    let archives = if repository_session.is_some() {
         download_resolved_assets_with_session(
             run_id,
             snapshot,
@@ -639,7 +640,7 @@ fn transfer_resolved(
         run_id,
         snapshot,
         &mut resolved,
-        success,
+        archives,
         cancel,
         tx,
         settled,
@@ -728,7 +729,7 @@ fn download_resolved_assets(
     cancel: &Arc<AtomicBool>,
     tx: &Sender<(u64, CatalogTransferEvent)>,
     settled: &mut BTreeSet<String>,
-) -> BTreeSet<usize> {
+) -> BTreeMap<usize, ResolvedArchive> {
     download_resolved_assets_with_session(run_id, snapshot, assets, cancel, tx, settled, None)
 }
 
@@ -740,14 +741,14 @@ fn download_resolved_assets_with_session(
     tx: &Sender<(u64, CatalogTransferEvent)>,
     settled: &mut BTreeSet<String>,
     repository_session: Option<&github_release_list::RepositorySession>,
-) -> BTreeSet<usize> {
+) -> BTreeMap<usize, ResolvedArchive> {
     let rx = app_step2_update_download::spawn_global_download_with_session(
         snapshot.destination.archives.clone(),
         assets.to_vec(),
         Arc::clone(cancel),
         repository_session.cloned(),
     );
-    let mut success = BTreeSet::new();
+    let mut archives = BTreeMap::new();
     while let Ok(event) = rx.recv() {
         match event {
             Step2UpdateDownloadEvent::AssetProgress {
@@ -769,20 +770,28 @@ fn download_resolved_assets_with_session(
                 }
             }
             Step2UpdateDownloadEvent::AssetDone {
-                index, ok, error, ..
+                index,
+                ok,
+                error,
+                archive,
+                ..
             } => {
                 if let Some(asset) = assets.get(index) {
-                    if ok {
-                        success.insert(index);
+                    if let (true, Some(archive)) = (ok, archive) {
+                        archives.insert(index, archive);
                     } else {
                         let key = mod_downloads::normalize_mod_download_tp2(&asset.tp_file);
                         settled.insert(key.clone());
                         let outcome = if cancel.load(Ordering::Relaxed) {
                             CatalogItemOutcome::Canceled
                         } else {
-                            CatalogItemOutcome::Failed(
-                                error.unwrap_or_else(|| "Download failed".to_string()),
-                            )
+                            CatalogItemOutcome::Failed(error.unwrap_or_else(|| {
+                                if ok {
+                                    "The download did not return an archive path".to_string()
+                                } else {
+                                    "Download failed".to_string()
+                                }
+                            }))
                         };
                         emit(tx, run_id, CatalogTransferEvent::Item { tp2: key, outcome });
                     }
@@ -791,19 +800,19 @@ fn download_resolved_assets_with_session(
             Step2UpdateDownloadEvent::Finished(_) => break,
         }
     }
-    success
+    archives
 }
 
 fn extract_resolved_assets(
     run_id: u64,
     snapshot: &CatalogTransferSnapshot,
     resolved: &mut ResolvedCatalogAssets,
-    success: BTreeSet<usize>,
+    archives: BTreeMap<usize, ResolvedArchive>,
     cancel: &Arc<AtomicBool>,
     tx: &Sender<(u64, CatalogTransferEvent)>,
     settled: &mut BTreeSet<String>,
 ) {
-    for index in success {
+    for (index, downloaded_archive) in archives {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -832,7 +841,7 @@ fn extract_resolved_assets(
             run_id,
             CatalogTransferEvent::Progress(format!("Extracting {}\u{2026}", asset.label)),
         );
-        let job = plan::build_global_extract_job(
+        let mut job = plan::build_global_extract_job(
             asset,
             source,
             &snapshot.destination.archives,
@@ -840,6 +849,8 @@ fn extract_resolved_assets(
             &snapshot.destination.backup_root,
             resolved.remote.remove(&key),
         );
+        job.logical_archive_name = Some(app_step2_update_download::archive_file_name(asset));
+        job.archive_path = downloaded_archive.path;
         let result = archive::extract_one_archive_global(&job).and_then(|(root, record)| {
             let folder = snapshot.destination.mods_root.to_string_lossy();
             let path = app_step2_update_source_refs::mods_folder_refs_path(&folder)
@@ -931,39 +942,34 @@ mod gitlab_gl5_tests {
 
 #[cfg(test)]
 mod gitlab_gl6_tests {
+    use super::super::catalog_tests::{FixtureRoot, destination};
     use super::*;
 
     #[test]
     fn gitlab_gl6_frozen_catalog_rejects_mismatched_source_id_before_filesystem_work() {
-        struct Root(PathBuf);
-        impl Drop for Root {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let source = crate::app::mod_source_history::source();
         let outcome = crate::app::app_step2_update_check::alternative_outcome();
         let (tx, rx) = mpsc::channel();
         let mut settled = BTreeSet::new();
         let mut resolved = collect_resolved_assets(7, vec![outcome], &tx, &mut settled);
         resolved.assets[0].source_id = "different-source-id".to_string();
-        let root =
-            Root(std::env::temp_dir().join(format!("bio-gl6-frozen-{}", std::process::id())));
-        std::fs::create_dir_all(&root.0).unwrap();
+        let root = FixtureRoot::new();
         let snapshot = CatalogTransferSnapshot {
             generation: 1,
             sources: vec![source],
-            destination: super::super::state_catalog::CatalogDestination {
-                mods_root: root.0.join("mods"),
-                archives: root.0.join("archives"),
-                backup_root: root.0.join("backups"),
-            },
+            destination: destination(&root),
         };
         extract_resolved_assets(
             7,
             &snapshot,
             &mut resolved,
-            BTreeSet::from([0]),
+            BTreeMap::from([(
+                0,
+                ResolvedArchive {
+                    path: snapshot.destination.archives.join("unused.zip"),
+                    hash: String::new(),
+                },
+            )]),
             &Arc::new(AtomicBool::new(false)),
             &tx,
             &mut settled,
@@ -1019,6 +1025,115 @@ mod gitlab_gl6_tests {
             8,
             CatalogTransferEvent::Progress("late".to_string())
         ));
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::super::catalog_tests::{FixtureRoot, destination, write_archive};
+    use super::*;
+
+    #[test]
+    fn catalog_transfer_extracts_hash_named_archive_without_a_plain_alias() {
+        use crate::app::app_step2_update_check::{alternative_outcome, version_asset};
+        use crate::install_runtime::archive_store::{
+            ARCHIVE_INDEX_FILENAME, hash_file, stored_filename,
+        };
+        use std::io::{self, BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let root = FixtureRoot::new();
+        let snapshot = CatalogTransferSnapshot {
+            generation: 1,
+            sources: vec![crate::app::mod_source_history::source()],
+            destination: destination(&root),
+        };
+        let refs_path = app_step2_update_source_refs::mods_folder_refs_path(
+            &snapshot.destination.mods_root.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(refs_path.starts_with(root.join("config")));
+        let fixture = root.join("served.zip");
+        write_archive(&fixture, &[("gl5mod/setup-gl5mod.tp2", b"BACKUP ~backup~")]);
+        let body = std::fs::read(&fixture).unwrap();
+        let hash = hash_file(&fixture).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut outcome = alternative_outcome();
+        outcome.source_url.clear();
+        outcome.asset_url = Some(format!("http://{}/mod.zip", listener.local_addr().unwrap()));
+        let logical_name = app_step2_update_download::archive_file_name(&version_asset(&outcome));
+        let (tx, rx) = mpsc::channel();
+        let mut settled = BTreeSet::new();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let timeout = Duration::from_secs(10);
+                let deadline = Instant::now() + timeout;
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "Catalog request did not arrive");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("Catalog fixture accept failed: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(timeout)).unwrap();
+                stream.set_write_timeout(Some(timeout)).unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            });
+            transfer_resolved(
+                7,
+                &snapshot,
+                vec![outcome],
+                &Arc::new(AtomicBool::new(false)),
+                &tx,
+                &mut settled,
+                None,
+            );
+        });
+
+        let installed_root = snapshot.destination.mods_root.join("gl5mod");
+        assert!(installed_root.join("setup-gl5mod.tp2").is_file());
+        assert_eq!(settled, BTreeSet::from(["gl5mod".to_string()]));
+        assert!(rx.try_iter().any(|(_, event)| {
+            matches!(
+                event,
+                CatalogTransferEvent::Item {
+                    outcome: CatalogItemOutcome::Completed(_),
+                    ..
+                }
+            )
+        }));
+        let archives = &snapshot.destination.archives;
+        let saved_name = stored_filename(&logical_name, &hash);
+        assert_eq!(std::fs::read(archives.join(&saved_name)).unwrap(), body);
+        let entries = std::fs::read_dir(archives)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            entries,
+            BTreeSet::from([saved_name, ARCHIVE_INDEX_FILENAME.to_string()])
+        );
+        let refs = app_step2_update_source_refs::load_refs_file_at(&refs_path);
+        let record = &refs.archives["gl5mod"];
+        assert_eq!(record.name, logical_name);
+        assert_eq!(record.hash, hash);
     }
 }
 
