@@ -318,10 +318,22 @@ pub(crate) fn to_source(form: &SourceForm) -> ModDownloadSource {
         SourceKind::DirectLink => {
             source.url = form.link.trim().to_string();
             source.kind = Some("url".to_string());
+            source.pkg_windows = Some(package_or_default(&form.pkg_windows, DEFAULT_PKG_WINDOWS));
+            source.pkg_linux = Some(package_or_default(&form.pkg_linux, DEFAULT_PKG_LINUX));
+            source.pkg_macos = Some(package_or_default(&form.pkg_macos, DEFAULT_PKG_MACOS));
         }
     }
 
     source
+}
+
+fn package_or_default(value: &str, default: &str) -> String {
+    let package = if value.trim().is_empty() {
+        default
+    } else {
+        value
+    };
+    package.to_string()
 }
 
 fn apply_follow(source: &mut ModDownloadSource, form: &SourceForm) {
@@ -440,7 +452,10 @@ fn will_fetch_direct_link(form: &SourceForm) -> String {
         return "paste a link".to_string();
     }
     if mod_downloads::is_direct_archive_url(link) {
-        format!("{} from {}", file_name_from_url(link), host_from_url(link))
+        mod_downloads::parse_dropbox_url(link).map_or_else(
+            || format!("{} from {}", file_name_from_url(link), host_from_url(link)),
+            |url| format!("{} from {}", file_name_from_url(url.path()), url.host()),
+        )
     } else {
         "nothing automatically \u{b7} manual download from this page".to_string()
     }
@@ -590,6 +605,86 @@ mod tests {
         from_source(&source, form.identity, form.save_to, &form.card_key)
     }
 
+    #[test]
+    fn dropbox_direct_link_shows_filename_and_keeps_share_url() {
+        let mut form = base_form(SourceKind::DirectLink);
+        form.link = "https://www.dropbox.com/scl/fi/fixture/mod.zip?rlkey=example&dl=0".to_string();
+
+        assert_eq!(will_fetch(&form), "mod.zip from www.dropbox.com");
+        assert_eq!(to_source(&form).url, form.link);
+    }
+
+    #[test]
+    fn direct_link_save_writes_package_defaults_for_new_and_blank_sources() {
+        let new_form = base_form(SourceKind::DirectLink);
+        let old_source = ModDownloadSource {
+            url: new_form.link.clone(),
+            kind: Some("url".to_string()),
+            pkg_linux: Some(String::new()),
+            pkg_macos: Some(" \t".to_string()),
+            ..ModDownloadSource::default()
+        };
+        let old_form = from_source(
+            &old_source,
+            new_form.identity,
+            new_form.save_to,
+            &new_form.card_key,
+        );
+
+        for form in [new_form, old_form] {
+            let text = source_form_save_text(&form);
+            assert!(text.contains("pkg_windows = \"wzp,rar,7z,zip\""));
+            assert!(text.contains("pkg_linux = \"lin,rar,7z,zip\""));
+            assert!(text.contains("pkg_macos = \"mac,rar,7z,zip\""));
+        }
+    }
+
+    #[test]
+    fn direct_link_save_preserves_current_package_settings_after_kind_switch() {
+        for kind in [SourceKind::GitHub, SourceKind::GitLab] {
+            let mut form = base_form(kind);
+            form.pkg_windows = "  wzp,7z ".to_string();
+            form.pkg_linux.clear();
+            form.pkg_macos = "mac,zip".to_string();
+            form.follow = Follow::Branch;
+            form.branch = "repository-only".to_string();
+
+            form.kind = SourceKind::DirectLink;
+            form.link = "https://example.test/file.zip".to_string();
+
+            let text = source_form_save_text(&form);
+            assert!(text.contains("pkg_windows = \"  wzp,7z \""));
+            assert!(text.contains("pkg_linux = \"lin,rar,7z,zip\""));
+            assert!(text.contains("pkg_macos = \"mac,zip\""));
+            assert!(text.contains("type = \"url\""));
+            assert!(text.contains("url = \"https://example.test/file.zip\""));
+            assert!(text.contains("branch = \"\""));
+        }
+    }
+
+    #[test]
+    fn direct_link_save_preserves_package_settings_from_a_saved_source() {
+        let source = ModDownloadSource {
+            url: "https://example.test/file.zip".to_string(),
+            kind: Some("url".to_string()),
+            pkg_windows: Some("wzp,zip".to_string()),
+            pkg_linux: Some("lin,7z".to_string()),
+            pkg_macos: Some("  mac,rar ".to_string()),
+            ..ModDownloadSource::default()
+        };
+        let form = from_source(
+            &source,
+            SourceFormIdentity::default(),
+            ModSourceEditDestination::GlobalDefault,
+            "mod",
+        );
+
+        let text = source_form_save_text(&form);
+        assert!(text.contains("pkg_windows = \"wzp,zip\""));
+        assert!(text.contains("pkg_linux = \"lin,7z\""));
+        assert!(text.contains("pkg_macos = \"  mac,rar \""));
+    }
+
     fn with_saved_packages(mut form: SourceForm) -> SourceForm {
         form.kept.pkg_windows = non_empty_owned(&form.pkg_windows);
         form.kept.pkg_linux = non_empty_owned(&form.pkg_linux);
@@ -673,11 +768,14 @@ mod tests {
         assert_eq!(round_trip(&morpheus), morpheus);
 
         let direct_archive = base_form(SourceKind::DirectLink);
-        assert_eq!(round_trip(&direct_archive), direct_archive);
+        assert_eq!(
+            round_trip(&direct_archive),
+            with_saved_packages(direct_archive)
+        );
 
         let mut direct_page = base_form(SourceKind::DirectLink);
         direct_page.link = "https://example.test/page".to_string();
-        assert_eq!(round_trip(&direct_page), direct_page);
+        assert_eq!(round_trip(&direct_page), with_saved_packages(direct_page));
     }
 
     fn base_form_with(edit: impl FnOnce(&mut SourceForm)) -> SourceForm {

@@ -124,18 +124,7 @@ fn render_grid(
                             "poppins_medium",
                             redesign_text_primary(palette),
                         );
-                        let mut source_text = egui::text::LayoutJob::simple(
-                            row.from.clone(),
-                            egui::FontId::new(13.0, egui::FontFamily::Name("poppins_light".into())),
-                            redesign_text_faint(palette),
-                            from_w,
-                        );
-                        source_text.wrap.max_rows = 3;
-                        ui.add_sized(
-                            egui::vec2(from_w, 18.0),
-                            egui::Label::new(source_text).wrap(),
-                        )
-                        .on_hover_text(&row.from);
+                        render_source_cell(ui, palette, from_w, &row.from);
                         render_status_cell(ui, palette, status_w, &row.status);
 
                         let disabled = matches!(
@@ -155,6 +144,34 @@ fn render_grid(
         });
 
     action
+}
+
+fn render_source_cell(ui: &mut egui::Ui, palette: ThemePalette, w: f32, source: &str) {
+    let (host, reason) = source
+        .split_once('\n')
+        .filter(|(host, _)| !host.contains(' '))
+        .unwrap_or(("", source));
+    let sign_in_pending = reason == "source check failed: GitLab authorization is pending";
+    let label = match (sign_in_pending, host) {
+        (true, "") => "Sign-in pending".to_string(),
+        (true, host) => format!("{host}\nSign-in pending"),
+        (false, _) => source.to_string(),
+    };
+    let mut layout = egui::text::LayoutJob::simple(
+        label,
+        egui::FontId::new(13.0, egui::FontFamily::Name("poppins_light".into())),
+        redesign_text_faint(palette),
+        w,
+    );
+    if !sign_in_pending {
+        layout.wrap.max_rows = 3;
+    }
+    let galley = ui.fonts(|fonts| fonts.layout_job(layout));
+    let needs_hover_text = !galley.elided;
+    let response = ui.add_sized(egui::vec2(w, 18.0), egui::Label::new(galley));
+    if needs_hover_text {
+        response.on_hover_text(source);
+    }
 }
 
 fn watching_line(watched_folder: &str) -> String {
@@ -269,46 +286,76 @@ mod tests {
 
     #[test]
     fn source_check_error_panel_renders_saved_message() {
-        let error = "gitlab.com\nsource check failed: HTTP 403: access denied while checking the pinned commit for this repository";
+        let pending = "gitlab.com\nsource check failed: GitLab authorization is pending";
         for (palette, theme) in [(ThemePalette::Dark, "dark"), (ThemePalette::Light, "light")] {
-            let state = ManualDownloadsState {
-                rows: vec![ManualDownloadRow {
-                    label: "Forgotten Armament".to_string(),
-                    tp_file: String::new(),
-                    from: error.to_string(),
-                    page_url: "https://gitlab.com/example/mod".to_string(),
-                    status: ManualRowStatus::Waiting,
-                }],
-                ..ManualDownloadsState::default()
-            };
-            let mut harness = Harness::builder()
-                .with_size(egui::vec2(1100.0, 360.0))
-                .with_max_steps(12)
-                .build_state(
-                    move |ctx, fonts_ready| {
-                        if !*fonts_ready {
-                            crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
-                            *fonts_ready = true;
-                            ctx.request_repaint();
-                            return;
-                        }
-                        ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(palette));
-                        egui::CentralPanel::default().show(ctx, |ui| {
-                            let _ = render(ui, palette, &state, egui::Frame::NONE, None);
-                        });
-                    },
-                    false,
-                );
-            harness.run_steps(3);
-            harness.get_by_label(error);
-            if let Some(output) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR") {
-                let output = std::path::PathBuf::from(output);
-                std::fs::create_dir_all(&output).unwrap();
-                harness
-                    .render()
-                    .unwrap()
-                    .save(output.join(format!("source-check-error-{theme}.png")))
-                    .unwrap();
+            for (source, label) in [
+                (pending, "gitlab.com\nSign-in pending"),
+                (
+                    "gitlab.com\nsource check failed: HTTP 403: access denied while checking the pinned commit for this repository",
+                    "gitlab.com\nsource check failed: HTTP 403: access denied while checking the pinned commit for this repository",
+                ),
+                (
+                    "source check failed: HTTP 403: access denied",
+                    "source check failed: HTTP 403: access denied",
+                ),
+                ("example.org", "example.org"),
+            ] {
+                let state = ManualDownloadsState {
+                    rows: vec![ManualDownloadRow {
+                        label: "Example mod".to_string(),
+                        tp_file: String::new(),
+                        from: source.to_string(),
+                        page_url: "https://example.org/mod".to_string(),
+                        status: ManualRowStatus::Waiting,
+                    }],
+                    ..ManualDownloadsState::default()
+                };
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(1100.0, 360.0))
+                    .with_max_steps(12)
+                    .build_state(
+                        move |ctx, fonts_ready| {
+                            if !*fonts_ready {
+                                crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
+                                *fonts_ready = true;
+                                ctx.request_repaint();
+                                return;
+                            }
+                            ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
+                                palette,
+                            ));
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                let _ = render(ui, palette, &state, egui::Frame::NONE, None);
+                            });
+                        },
+                        false,
+                    );
+                harness.run_steps(3);
+                for expected in ["waiting", "Open page", "Pick file…", label] {
+                    let check_bounds = source == pending && expected == label;
+                    let painted = harness.output().shapes.iter().any(|clipped| {
+                        matches!(&clipped.shape, egui::Shape::Text(text)
+                        if text.galley.text() == expected
+                            && (!check_bounds || !text.galley.elided
+                                && clipped.clip_rect.contains_rect(text.visual_bounding_rect())))
+                    });
+                    assert!(painted, "missing or clipped text {expected:?}");
+                }
+                let before_hover = harness.query_all_by_label(source).count();
+                harness.get_by_label(label).hover();
+                harness.run_steps(4);
+                assert_eq!(harness.query_all_by_label(source).count(), before_hover + 1);
+                if source == pending
+                    && let Some(output) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR")
+                {
+                    let output = std::path::PathBuf::from(output);
+                    std::fs::create_dir_all(&output).unwrap();
+                    harness
+                        .render()
+                        .unwrap()
+                        .save(output.join(format!("source-check-error-{theme}.png")))
+                        .unwrap();
+                }
             }
         }
     }

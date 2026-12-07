@@ -7,6 +7,7 @@ use eframe::egui;
 
 use crate::ui::orchestrator::nav_destination::NavDestination;
 use crate::ui::orchestrator::orchestrator_app::OrchestratorApp;
+use crate::ui::orchestrator::page_router;
 use crate::ui::workspace::state_workspace::WorkspaceStep;
 use crate::ui::workspace::{
     workspace_header, workspace_hint_line, workspace_nav_bar, workspace_progress_bar,
@@ -33,9 +34,13 @@ pub fn render(
     });
 
     enforce_mod_language_rescan_gate(orchestrator);
+    let pending_start = orchestrator.workspace_destination_prep_rx.is_some()
+        || orchestrator.step5_prep_rx.is_some()
+        || orchestrator.step5_pending_start.is_some();
     let disable_prev = orchestrator.workspace_view.install_complete
-        || orchestrator.wizard_state.step5.install_running
-        || orchestrator.workspace_step5.install_clicked;
+        || page_router::step5_attempt_in_progress(&orchestrator.wizard_state, pending_start)
+        || (orchestrator.workspace_step5.install_clicked
+            && orchestrator.wizard_state.step5.last_cancel_mode == "none");
     let nav_status = nav_status_text(orchestrator, current);
     let outcome =
         workspace_nav_bar::render(ui, palette, current, disable_prev, nav_status.as_deref());

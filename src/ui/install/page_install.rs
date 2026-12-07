@@ -1049,6 +1049,100 @@ mod tests {
         }
     }
 
+    fn create_step5_navigation_harness() -> Harness<'static, OrchestratorApp> {
+        let mut app = orch_for_install_test();
+        app.workspace_view.modlist_id = "WORKSPACESTEP5".to_string();
+        app.workspace_view.modlist_name = "Example modlist".to_string();
+        app.workspace_view.loaded_workspace_id = Some(app.workspace_view.modlist_id.clone());
+        configure_workspace_step5(&mut app);
+        step5_harness(egui::vec2(1280.0, 820.0), app, |ui, app, ctx| {
+            crate::ui::workspace::workspace_view::render(ui, app, "WORKSPACESTEP5", ctx);
+        })
+    }
+
+    fn assert_create_previous_is_disabled(harness: &mut Harness<'_, OrchestratorApp>) {
+        use crate::ui::workspace::state_workspace::WorkspaceStep;
+
+        harness.run_steps(2);
+        click_step5(harness, "Previous");
+        assert_eq!(
+            harness.state().workspace_view.current_step,
+            WorkspaceStep::Step5
+        );
+    }
+
+    #[test]
+    fn bio_007_create_previous_reopens_after_force_cancel_exit() {
+        use crate::app::step5::install_flow::{
+            confirm_cancel_request, parser_sharing_pending_for_test,
+        };
+        use crate::ui::workspace::state_workspace::WorkspaceStep;
+
+        for exit_code in [1, 0] {
+            let mut harness = create_step5_navigation_harness();
+            harness
+                .state_mut()
+                .wizard_state
+                .step5
+                .start_install_requested = true;
+            assert_create_previous_is_disabled(&mut harness);
+
+            let app = harness.state_mut();
+            app.wizard_state.step5.start_install_requested = false;
+            app.wizard_state.step5.prep_running = true;
+            assert_create_previous_is_disabled(&mut harness);
+
+            let app = harness.state_mut();
+            app.wizard_state.step5.prep_running = false;
+            app.step5_pending_start = Some(parser_sharing_pending_for_test(&app.wizard_state));
+            assert_create_previous_is_disabled(&mut harness);
+
+            let app = harness.state_mut();
+            app.step5_pending_start = None;
+            app.workspace_step5.install_clicked = true;
+            mark_step5_running(app);
+            assert_create_previous_is_disabled(&mut harness);
+
+            let app = harness.state_mut();
+            app.wizard_state.step5.cancel_force_checked = true;
+            confirm_cancel_request(&mut app.wizard_state, app.step5_terminal.as_mut());
+            assert!(app.wizard_state.step5.cancel_requested);
+            assert_create_previous_is_disabled(&mut harness);
+
+            let app = harness.state_mut();
+            let terminal = app.step5_terminal.as_mut().expect("fixture terminal");
+            crate::app::step5_runtime_status::process_exit_event(&mut app.wizard_state, terminal);
+            let step5 = &mut app.wizard_state.step5;
+            assert_eq!(step5.last_exit_code, Some(1));
+            assert!(!step5.install_running);
+            assert!(!step5.cancel_requested);
+            assert_eq!(step5.last_cancel_mode, "force");
+            step5.last_exit_code = Some(exit_code);
+            assert!(app.workspace_step5.install_clicked);
+            harness.run_steps(2);
+            click_step5(&mut harness, "Previous");
+            assert_eq!(
+                harness.state().workspace_view.current_step,
+                WorkspaceStep::Step4
+            );
+        }
+    }
+
+    #[test]
+    fn bio_007_create_previous_keeps_non_cancelled_completion_locked() {
+        let mut harness = create_step5_navigation_harness();
+        let app = harness.state_mut();
+        app.workspace_step5.install_clicked = true;
+        app.wizard_state.step5.has_run_once = true;
+        for exit_code in [0, 1] {
+            let step5 = &mut harness.state_mut().wizard_state.step5;
+            step5.last_exit_code = Some(exit_code);
+            step5.last_install_failed = exit_code != 0;
+            assert_eq!(step5.last_cancel_mode, "none");
+            assert_create_previous_is_disabled(&mut harness);
+        }
+    }
+
     #[test]
     fn bio_001_step5_render_gallery_controls_and_auto_start() {
         for size in [egui::vec2(1280.0, 820.0), egui::vec2(1024.0, 700.0)] {

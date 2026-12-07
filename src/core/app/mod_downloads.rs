@@ -607,12 +607,14 @@ pub(crate) fn save_source_block_with_context(
         if !source_input.has_mod_parent {
             return Err(new_source_parent_error());
         }
+        let move_parent_fields = save_options.name.is_some()
+            && (!global || !source_parent_exists(&content, &source_input.tp2, false));
         let mod_block = edited_name
             .map(str::to_string)
             .or_else(|| mod_name_below(&path, &source_input.tp2))
             .map_or_else(
                 || source_block.to_string(),
-                |name| with_mod_name(source_block, &name),
+                |name| prepare_appended_mod_block(source_block, &name, move_parent_fields),
             );
         let updated = append_mod_block(&content, &mod_block);
         let updated = apply_parent_update(
@@ -766,7 +768,7 @@ pub(crate) fn mod_name_below(target: &Path, tp2: &str) -> Option<String> {
     two_tier_from_overlays(default_load, user_load).mod_name(tp2)
 }
 
-fn with_mod_name(mod_block: &str, name: &str) -> String {
+fn prepare_appended_mod_block(mod_block: &str, name: &str, move_parent_fields: bool) -> String {
     let Ok(mut document) = mod_block.parse::<toml_edit::DocumentMut>() else {
         return mod_block.to_string();
     };
@@ -778,6 +780,19 @@ fn with_mod_name(mod_block: &str, name: &str) -> String {
         return mod_block.to_string();
     };
     parent["name"] = toml_edit::value(name);
+    if move_parent_fields
+        && let Some(source) = parent
+            .get_mut("sources")
+            .and_then(toml_edit::Item::as_array_of_tables_mut)
+            .and_then(|sources| sources.get_mut(0))
+    {
+        let parent_fields = ["aliases", "config_files"].map(|field| (field, source.remove(field)));
+        for (field, value) in parent_fields {
+            if let Some(value) = value {
+                parent[field] = value;
+            }
+        }
+    }
     document.to_string()
 }
 
@@ -1770,8 +1785,21 @@ pub(crate) fn preferred_pkg_for_current_platform(source: &ModDownloadSource) -> 
     }
 }
 
+pub(crate) fn parse_dropbox_url(url: &str) -> Option<ureq::RequestUrl> {
+    let parsed = ureq::get(url.trim()).request_url().ok()?;
+    (matches!(parsed.scheme(), "http" | "https")
+        && matches!(
+            parsed.host(),
+            "dropbox.com" | "www.dropbox.com" | "dl.dropboxusercontent.com"
+        ))
+    .then_some(parsed)
+}
+
 pub(crate) fn is_direct_archive_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
+    let lower = parse_dropbox_url(url)
+        .as_ref()
+        .map_or_else(|| url.trim(), ureq::RequestUrl::path)
+        .to_ascii_lowercase();
     [
         ".zip", ".7z", ".rar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz",
     ]
@@ -3810,7 +3838,7 @@ names.cdtweaks = \"My Tweaks\"
         )
     }
 
-    fn clear_name_new_parent_case(tp2: &str, global: bool) {
+    fn clear_name_new_parent_case(tp2: &str, global: bool, promoting: bool) {
         let _ambient = AmbientGuard::acquire();
         let root = ConfigDirGuard::new("clear_name_new_parent");
         let user_path = mod_downloads_user_path();
@@ -3818,13 +3846,18 @@ names.cdtweaks = \"My Tweaks\"
         std::fs::write(&user_path, user_mod_downloads_content()).unwrap();
         let list_path = root.0.join("list/mod_downloads_user.toml");
         set_active_modlist_dir(Some(list_path.parent().unwrap().to_path_buf()));
-        let source = clear_name_source(tp2, &[]);
+        let source = clear_name_source(tp2, &["bio-clear-new-alias"]);
+        let block = clear_name_source_block(&source);
+        if promoting {
+            std::fs::create_dir_all(list_path.parent().unwrap()).unwrap();
+            std::fs::write(&list_path, &block).unwrap();
+        }
         save_source_block_with_context(
             tp2,
             &source.source_label,
             &source.source_id,
             false,
-            &clear_name_source_block(&source),
+            &block,
             (!global).then_some(list_path.as_path()),
             SourceBlockSaveContext {
                 global,
@@ -3836,7 +3869,7 @@ names.cdtweaks = \"My Tweaks\"
         let path = if global { &user_path } else { &list_path };
         let saved = std::fs::read_to_string(path).unwrap();
         let parsed: toml::Value = toml::from_str(&saved).unwrap();
-        let parent = &parsed["mods"][0];
+        let parent = parsed["mods"][0].as_table().unwrap();
         let expected = if tp2 == "tdd" {
             load_mod_download_sources_from_texts(default_mod_downloads_content(), "", "")
                 .mod_name(tp2)
@@ -3845,15 +3878,23 @@ names.cdtweaks = \"My Tweaks\"
             tp2.to_string()
         };
         assert_eq!(parent["name"].as_str(), Some(expected.as_str()));
-        assert_eq!(parent["sources"][0]["commit"].as_str(), Some("edited-pin"));
+        assert_eq!(parent["categories"][0].as_str(), Some("Quest"));
+        let source = parent["sources"][0].as_table().unwrap();
+        let (fields, other) = if promoting || tp2 == "tdd" {
+            (source, parent)
+        } else {
+            (parent, source)
+        };
+        assert_eq!(fields["aliases"][0].as_str(), Some("bio-clear-new-alias"));
         assert_eq!(
-            parent["sources"][0]["label"].as_str(),
-            Some("Maintainer label")
-        );
-        assert_eq!(
-            parent["sources"][0]["config_files"][0].as_str(),
+            fields["config_files"][0].as_str(),
             Some("config/settings.ini")
         );
+        assert!(!other.contains_key("aliases"));
+        assert!(!other.contains_key("config_files"));
+        assert!(!source.contains_key("categories"));
+        assert_eq!(source["commit"].as_str(), Some("edited-pin"));
+        assert_eq!(source["label"].as_str(), Some("Maintainer label"));
         assert!(
             saved
                 .replace("\r\n", "\n")
@@ -3868,9 +3909,10 @@ names.cdtweaks = \"My Tweaks\"
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for global in [false, true] {
             for tp2 in ["tdd", "bio-clear-unknown"] {
-                clear_name_new_parent_case(tp2, global);
+                clear_name_new_parent_case(tp2, global, false);
             }
         }
+        clear_name_new_parent_case("bio-clear-unknown", true, true);
     }
 
     fn clear_name_parent_source<'a>(

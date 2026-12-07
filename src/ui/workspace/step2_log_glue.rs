@@ -22,7 +22,7 @@ use crate::ui::orchestrator::orchestrator_app::OrchestratorApp;
 use crate::ui::workspace::state_workspace::{LogCheck, RescanSnapshot, WeiduLogImportForm};
 use crate::ui::workspace::step_action_dispatch::handle_step2_via_bio;
 use crate::ui::workspace::versions::versions_drawer::close_versions_drawer;
-use crate::ui::workspace::workspace_header::save_draft;
+use crate::ui::workspace::workspace_header::{save_draft, save_draft_after_weidu_import};
 
 const UNTICKED_WARNING_SLOT: &str = "weidu-log-unticked";
 
@@ -262,7 +262,7 @@ pub fn import_weidu_logs(orchestrator: &mut OrchestratorApp, form: WeiduLogImpor
     refresh_logged_missing(&mut orchestrator.wizard_state);
     reseed_added_mod_pending_downloads(&mut orchestrator.wizard_state);
     orchestrator.mark_workspace_dirty();
-    save_draft(orchestrator);
+    save_draft_after_weidu_import(orchestrator);
     announce_log_results(orchestrator);
     if !fetch_missing {
         return;
@@ -966,6 +966,118 @@ mod tests {
             store_path.is_file(),
             "the import must write the workspace file"
         );
+    }
+
+    #[test]
+    fn import_with_all_mods_missing_saves_draft_then_refreshes_on_arrival() {
+        let root = TempRoot::new();
+        let log_path = root.write_log("weidu.log", TWO_COMPONENT_LOG);
+        let mut app = app_with_a_saved_list("logimport-defer-empty-draft", &root);
+        app.wizard_state.step2.bgee_mods.clear();
+        let toasts_before = app.notification_manager.history().len();
+
+        import_weidu_logs(&mut app, import_form(Some(log_path), true));
+
+        assert_eq!(toasts_since(&app, toasts_before), missing_x_toasts());
+        assert_eq!(
+            app.wizard_state.step2.logged_missing_keys(),
+            BTreeSet::from([x_key()])
+        );
+        let kept = imported_log_path(&app.wizard_state.step1, true).expect("BGEE slot");
+        assert_eq!(
+            std::fs::read_to_string(kept).expect("retained log"),
+            TWO_COMPONENT_LOG
+        );
+        let draft = app.workspace_stores[SAVE_DRAFT_ID]
+            .load()
+            .expect("saved draft");
+        assert_eq!(draft.order_bgee, Vec::new());
+        assert!(draft.last_share_code.is_none());
+
+        app.wizard_state.step2.bgee_mods = vec![scanned_x_mod()];
+        tick_arrived_logged_mods_and_announce(&mut app, &BTreeSet::from([x_key()]));
+
+        assert_eq!(app.wizard_state.step2.logged_missing_count(), 0);
+        assert_the_draft_was_saved_with_the_counts(&app);
+        let draft = app.workspace_stores[SAVE_DRAFT_ID]
+            .load()
+            .expect("updated draft");
+        let code = draft.last_share_code.as_deref().expect("refreshed code");
+        let preview =
+            crate::app::modlist_share::preview_modlist_share_code(code).expect("valid code");
+        assert_eq!(preview.bgee_entries, 2);
+        let entry = app.registry.find(SAVE_DRAFT_ID).unwrap();
+        assert_eq!(entry.latest_share_code.as_deref(), Some(code));
+    }
+
+    #[test]
+    fn import_with_all_mods_missing_keeps_the_previous_code() {
+        let root = TempRoot::new();
+        let log_path = root.write_log("weidu.log", ARRIVAL_LOG);
+        let mut app = app_with_a_saved_list("logimport-defer-existing-code", &root);
+
+        import_weidu_logs(&mut app, import_form(Some(log_path.clone()), true));
+
+        assert_eq!(
+            app.wizard_state.step2.logged_missing_keys(),
+            BTreeSet::from([y_key()])
+        );
+        let prior = app.workspace_stores[SAVE_DRAFT_ID]
+            .load()
+            .expect("saved partial draft");
+        let previous_code = prior
+            .last_share_code
+            .as_deref()
+            .expect("code for available components");
+        let preview = crate::app::modlist_share::preview_modlist_share_code(previous_code)
+            .expect("valid partial code");
+        assert_eq!(preview.bgee_entries, 2);
+        app.wizard_state.step2.bgee_mods.clear();
+        let toasts_before = app.notification_manager.history().len();
+
+        import_weidu_logs(&mut app, import_form(Some(log_path), true));
+
+        assert_eq!(app.wizard_state.step2.logged_missing_count(), 2);
+        assert!(
+            toasts_since(&app, toasts_before)
+                .iter()
+                .all(|(kind, _)| *kind != egui_toast::ToastKind::Error)
+        );
+        let current = app.workspace_stores[SAVE_DRAFT_ID]
+            .load()
+            .expect("saved pending draft");
+        assert_eq!(current.last_share_code.as_deref(), Some(previous_code));
+        let entry = app.registry.find(SAVE_DRAFT_ID).unwrap();
+        assert_eq!(entry.latest_share_code.as_deref(), Some(previous_code));
+    }
+
+    #[test]
+    fn import_reports_a_share_export_failure_after_saving_the_draft() {
+        use crate::app::mod_downloads::{ensure_mod_downloads_files, mod_downloads_user_path};
+
+        let root = TempRoot::new();
+        let log_path = root.write_log("weidu.log", TWO_COMPONENT_LOG);
+        let mut app = app_with_a_saved_list("logimport-share-export-failure", &root);
+        let sources_path = mod_downloads_user_path();
+        let user_dir = sources_path.parent().expect("user sources directory");
+        let app_root = app.registry_store.path().parent().expect("app root");
+        assert_eq!(
+            user_dir,
+            app_root.join(crate::platform_defaults::CONFIG_USER_FOLDER)
+        );
+        std::fs::rename(user_dir, user_dir.with_extension("original"))
+            .expect("move user directory");
+        std::fs::write(user_dir, "blocks the source directory").expect("block user directory");
+        let export_error = ensure_mod_downloads_files().expect_err("source directory is blocked");
+        let toasts_before = app.notification_manager.history().len();
+
+        import_weidu_logs(&mut app, import_form(Some(log_path), false));
+
+        assert_the_draft_was_saved_with_the_counts(&app);
+        assert!(toasts_since(&app, toasts_before).contains(&(
+            egui_toast::ToastKind::Error,
+            format!("Draft saved, but the share code could not be updated: {export_error}"),
+        )));
     }
 
     #[test]
