@@ -462,6 +462,15 @@ fn save_source_form(
             } else {
                 None
             };
+            if form.save_to == ModSourceEditDestination::ThisModlist
+                && form.identity.may_change_id
+                && !form.identity.is_new_mod
+            {
+                state.step2.selected_source_ids.insert(
+                    mod_downloads::normalize_mod_download_tp2(&card_key),
+                    new_source.source_id,
+                );
+            }
             finish_saving_mod_download_source_editor(state, step2_update_check_rx, &card_key);
             if let Some(err) = added_list_error {
                 state.step2.scan_status = format!(
@@ -3259,6 +3268,147 @@ mod tests {
         assert!(modlist.contains("owner/widget"), "{modlist}");
         let user_default = read_or_empty(&crate::app::mod_downloads::mod_downloads_user_path());
         assert!(!user_default.contains("widget"), "{user_default}");
+    }
+
+    const MAIN: &str = "artisanskitpack";
+    const NPC: &str = "artisanskitpack_npc";
+    const TWEAKS: &str = "artisanskitpack_tweak";
+    const UPSTREAM_ID: &str = "theartisanbg";
+    const FORK_ID: &str = "Born2BSalty";
+    const UPSTREAM_REPO: &str = "TheArtisanBG/The-Artisan-s-Kitpack";
+    const FORK_REPO: &str = "Born2BSalty/The-Artisan-s-Kitpack";
+    const UPSTREAM_COMMIT: &str = "85928f964f6965fd37980bf679d7eeb9af410256";
+    const FORK_COMMIT: &str = "4d55e1a0da3ddf1444b4b240b9b08982ef7b09ad";
+
+    fn kitpack_log_fixture(path: &std::path::Path) -> WizardState {
+        use crate::app::state::{LogPendingOrigin, Step1State, Step2LogPendingDownload};
+        use std::fmt::Write as _;
+
+        let mut state = WizardState::default();
+        state.step1.install_mode = Step1State::INSTALL_MODE_WEIDU_LOGS_REVIEW_EDIT.to_string();
+        state.step1.sync_install_mode_flags();
+        state.step1.mods_folder = path.parent().unwrap().to_string_lossy().into_owned();
+        state.step2.active_game_tab = "BG2EE".to_string();
+        let mut list_sources = "format = 2\n".to_string();
+        for tp2 in [MAIN, NPC, TWEAKS] {
+            writeln!(
+                list_sources,
+                "\n[[mods]]\ntp2 = \"{tp2}\"\n\
+                 [[mods.sources]]\nid = \"{UPSTREAM_ID}\"\ntype = \"github\"\n\
+                 repo = \"{UPSTREAM_REPO}\"\ncommit = \"{UPSTREAM_COMMIT}\"\ndefault = true"
+            )
+            .unwrap();
+            state
+                .step2
+                .selected_source_ids
+                .insert(tp2.to_string(), UPSTREAM_ID.to_string());
+            state
+                .step2
+                .log_pending_downloads
+                .push(Step2LogPendingDownload {
+                    game_tab: "BG2EE".to_string(),
+                    tp_file: format!("setup-{tp2}.tp2"),
+                    label: tp2.to_string(),
+                    requested_version: Some("v1.0".to_string()),
+                    origin: LogPendingOrigin::WeiduLog,
+                });
+        }
+        std::fs::write(path, list_sources).unwrap();
+        state
+    }
+
+    #[test]
+    fn saving_discovered_fork_replaces_only_its_log_pending_fetch_asset() {
+        use std::time::{Duration, Instant};
+
+        use crate::app::app_step2_update_check::poll_step2_update_check;
+        use crate::app::app_step2_update_preview::{UpdateCheckScope, preview_update_selected};
+        use crate::app::mod_downloads::{self, RepositoryProvider};
+        use crate::app::source_form::Follow;
+        use crate::app::state::Step2DiscoveredFork;
+        use crate::app::step2_action::Step2Action;
+        use crate::app::versions_view::build_versions_view;
+        use crate::ui::workspace::versions::versions_sheets::seed_source_form_from_fork;
+
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _config = SourceFormConfigDirGuard::new("log_pending_fork");
+        let target = TargetDirGuard::create("log_pending_fork");
+        let _ambient = AmbientGuard::acquire();
+        mod_downloads::set_active_modlist_dir(Some(target.0.clone()));
+        let path = mod_downloads::active_modlist_downloads_path().unwrap();
+        mod_downloads::ensure_mod_downloads_files().unwrap();
+        let mut state = kitpack_log_fixture(&path);
+        let wait_for_check = |state: &mut WizardState, rx: &mut Option<_>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state.step2.update_selected_check_running {
+                assert!(Instant::now() < deadline, "Commit lookup did not finish");
+                poll_step2_update_check(state, rx);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let mut rx = None;
+        let sources = mod_downloads::load_mod_download_sources();
+        assert!(sources.error.is_none(), "{:?}", sources.error);
+        preview_update_selected(&mut state, &mut rx, &sources, UpdateCheckScope::LogPending);
+        wait_for_check(&mut state, &mut rx);
+        assert_eq!(state.step2.update_selected_update_assets.len(), 3);
+
+        let discovered_fork = Step2DiscoveredFork {
+            provider: RepositoryProvider::GitHub,
+            full_name: FORK_REPO.to_string(),
+            html_url: format!("https://github.com/{FORK_REPO}"),
+            owner_login: FORK_ID.to_string(),
+            default_branch: "master".to_string(),
+            updated_at: String::new(),
+        };
+        let mut form = seed_source_form_from_fork(NPC, NPC, &discovered_fork);
+        form.save_to = ModSourceEditDestination::ThisModlist;
+        form.follow = Follow::Commit;
+        form.commit = FORK_COMMIT.to_string();
+        state.step2.versions_ui.source_form = Some(form);
+        super::handle_step2_download_source_action(
+            &mut state,
+            &mut rx,
+            Step2Action::SaveSourceForm,
+        );
+        assert!(
+            state.step2.versions_ui.source_form.is_none(),
+            "{}",
+            state.step2.scan_status
+        );
+        assert!(state.step2.update_selected_check_running);
+        wait_for_check(&mut state, &mut rx);
+
+        let tiers = mod_downloads::load_source_tiers(&std::fs::read_to_string(path).unwrap());
+        let view = build_versions_view(&state, &tiers, None);
+        let npc_card = view.cards.iter().find(|card| card.tp2 == NPC).unwrap();
+        assert_eq!(npc_card.layer, "This modlist");
+        let checked = npc_card
+            .sources
+            .iter()
+            .find(|option| option.current)
+            .unwrap();
+        assert_eq!(checked.source_id, FORK_ID);
+
+        let assets = &state.step2.update_selected_update_assets;
+        assert_eq!(assets.len(), 3);
+        for (tp2, source_id, repo, commit) in [
+            (NPC, FORK_ID, FORK_REPO, FORK_COMMIT),
+            (MAIN, UPSTREAM_ID, UPSTREAM_REPO, UPSTREAM_COMMIT),
+            (TWEAKS, UPSTREAM_ID, UPSTREAM_REPO, UPSTREAM_COMMIT),
+        ] {
+            let asset = assets
+                .iter()
+                .find(|asset| mod_downloads::normalize_mod_download_tp2(&asset.tp_file) == tp2)
+                .unwrap();
+            assert_eq!(asset.source_id, source_id);
+            assert_eq!(
+                asset.asset_url,
+                format!("https://github.com/{repo}/archive/{commit}.zip")
+            );
+        }
     }
 
     #[test]

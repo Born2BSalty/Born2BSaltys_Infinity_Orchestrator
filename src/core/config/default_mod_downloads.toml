@@ -669,6 +669,35 @@ config_files = []
   pkg_linux = "lin,rar,7z,zip"
   pkg_macos = "mac,rar,7z,zip"
 
+#////////////////////////////////////////////////#
+#//                    Kish                    //#
+#////////////////////////////////////////////////#
+
+[[mods]]
+name = "NPC_STRONGHOLDS"
+tp2 = "npc_strongholds"
+categories = ["NPC Expansion", "Quests", "Soundsets", "BG2", "BG2EE"]
+aliases = []
+config_files = []
+
+  [[mods.sources]]
+  id = "kish-mirror"
+  label = "Kish (GitHub mirror)"
+  type = "github"
+  url = "https://github.com/Born2BSalty/npc-strongholds-mirror"
+  repo = "Born2BSalty/npc-strongholds-mirror"
+  exact_github = []
+  commit = ""
+  tag = ""
+  branch = ""
+  release = ""
+  channel = ""
+  asset = ""
+  subdir_require = ""
+  pkg_windows = "wzp,rar,7z,zip"
+  pkg_linux = "lin,rar,7z,zip"
+  pkg_macos = "mac,rar,7z,zip"
+
 #/////////////////////////////////////////////////////////////////////////////////////////#
 #//                                      GitLab                                         //#
 #/////////////////////////////////////////////////////////////////////////////////////////#
@@ -26319,31 +26348,6 @@ config_files = []
   branch = ""
   channel = ""
   asset = ""
-  pkg_windows = "wzp,rar,7z,zip"
-  pkg_linux = "lin,rar,7z,zip"
-  pkg_macos = "mac,rar,7z,zip"
-
-[[mods]]
-name = "NPC_STRONGHOLDS"
-tp2 = "npc_strongholds"
-categories = ["NPC Expansion", "Quests", "Soundsets", "BG2", "BG2EE"]
-aliases = []
-config_files = []
-
-  [[mods.sources]]
-  id = "new-source"
-  label = ""
-  type = "url"
-  url = "https://www.dropbox.com/scl/fi/h6w5q1b6popamuhslbuvq/NPC_Strongholds.zip?rlkey=wilpm6v6xaapnhycdng2grx1q&e=1&dl=0"
-  repo = ""
-  exact_github = []
-  commit = ""
-  tag = ""
-  branch = ""
-  release = ""
-  channel = ""
-  asset = ""
-  subdir_require = ""
   pkg_windows = "wzp,rar,7z,zip"
   pkg_linux = "lin,rar,7z,zip"
   pkg_macos = "mac,rar,7z,zip"
