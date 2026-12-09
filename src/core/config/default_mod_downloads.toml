@@ -10,6 +10,28 @@
 #////////////////////////////////////////////////#
 
 [[mods]]
+categories = ["Quests", "Campaign", "SoD", "BG2EE", "EET"]
+name = "Trials of the Luremaster"
+tp2 = "A7-TotLM-BG2EE"
+aliases = []
+config_files = []
+
+  [[mods.sources]]
+  id = "argent77"
+  label = "Argent77"
+  type = "github"
+  url = "https://github.com/Argent77/A7-TotLM-BG2EE"
+  repo = "Argent77/A7-TotLM-BG2EE"
+  commit = ""
+  tag = ""
+  branch = ""
+  channel = ""
+  asset = ""
+  pkg_windows = "wzp,rar,7z,zip"
+  pkg_linux = "lin,rar,7z,zip"
+  pkg_macos = "mac,rar,7z,zip"
+
+[[mods]]
 categories = ["Graphics", "Tools"]
 name = "A7-TextureConvert"
 tp2 = "A7-TextureConvert"
@@ -28661,28 +28683,6 @@ config_files = []
   pkg_macos = "mac,rar,7z,zip"
 
 [[mods]]
-categories = ["Quests", "Campaign", "SoD", "BG2EE", "EET"]
-name = "Trials of the Luremaster"
-tp2 = "A7-TotLM-BG2EE"
-aliases = []
-config_files = []
-
-  [[mods.sources]]
-  id = "primary"
-  label = "Source"
-  type = "url"
-  url = "http://www.shsforums.net/files/file/1251-trials-of-the-luremaster-for-bg2ee/"
-  repo = ""
-  commit = ""
-  tag = ""
-  branch = ""
-  channel = ""
-  asset = ""
-  pkg_windows = "wzp,rar,7z,zip"
-  pkg_linux = "lin,rar,7z,zip"
-  pkg_macos = "mac,rar,7z,zip"
-
-[[mods]]
 categories = ["Tweaks", "Rules", "Difficulty", "Fixes", "BG2", "BGEE", "SoD", "BG2EE", "EET"]
 name = "TB Tweaks"
 tp2 = "tb#tweaks"
@@ -28892,14 +28892,14 @@ aliases = []
 config_files = []
 
   [[mods.sources]]
-  id = "primary"
-  label = "Source"
-  type = "url"
-  url = "https://www.gibberlings3.net/mods/npcs/auren/"
-  repo = ""
+  id = "gibberlings3"
+  label = "Gibberlings3"
+  type = "github"
+  url = "https://github.com/Gibberlings3/AurenAseph"
+  repo = "Gibberlings3/AurenAseph"
   commit = ""
   tag = ""
-  branch = ""
+  branch = "master"
   channel = ""
   asset = ""
   pkg_windows = "wzp,rar,7z,zip"
@@ -28914,11 +28914,11 @@ aliases = []
 config_files = []
 
   [[mods.sources]]
-  id = "primary"
-  label = "Source"
-  type = "url"
-  url = "https://www.gibberlings3.net/mods/npcs/tyris/"
-  repo = ""
+  id = "gibberlings3"
+  label = "Gibberlings3"
+  type = "github"
+  url = "https://github.com/Gibberlings3/TyrisFlare"
+  repo = "Gibberlings3/TyrisFlare"
   commit = ""
   tag = ""
   branch = ""
