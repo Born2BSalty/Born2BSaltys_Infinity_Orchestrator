@@ -225,6 +225,10 @@ impl StagingJob {
             .map_err(|error| context("persist recovery record", &path, &error))
     }
 
+    pub(crate) const fn is_retained(&self) -> bool {
+        self.retained
+    }
+
     pub(crate) fn recovery_diagnostic(&self) -> String {
         if !self.retained {
             return String::new();

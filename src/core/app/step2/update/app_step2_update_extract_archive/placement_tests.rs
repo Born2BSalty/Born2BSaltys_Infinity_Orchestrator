@@ -107,6 +107,7 @@ fn assert_unchanged_placement_removed_staging(root: &Path, mods: &Path, error: &
     assert!(error.contains("injected Backup"), "{error}");
     assert!(!error.contains("retained staging"), "{error}");
     assert!(!error.contains("recovery record"), "{error}");
+    assert!(!error.contains(".bio-tmp"), "{error}");
 }
 
 fn assert_changed_placement_kept_recovery(root: &Path, mods: &Path, fault: &Fault, error: &str) {
@@ -1053,6 +1054,7 @@ fn placement_failure_before_any_disk_change_removes_staging() {
     assert!(error.contains("promotion target already exists"), "{error}");
     assert!(!error.contains("retained staging"), "{error}");
     assert!(!error.contains("recovery record"), "{error}");
+    assert!(!error.contains(".bio-tmp"), "{error}");
     assert!(!mods.join(".bio-tmp").exists());
     assert_eq!(
         fs::read(mods.join("fixture/keep")).unwrap(),
@@ -1087,6 +1089,16 @@ fn placement_failure_after_backup_keeps_staging_and_recovery() {
         .map(|entry| entry.unwrap().path())
         .collect::<Vec<_>>();
     assert_eq!(jobs.len(), 1);
+    let staging_path = error
+        .split("; staging ")
+        .nth(1)
+        .and_then(|rest| rest.split(": ").next())
+        .unwrap_or_else(|| panic!("missing staging segment: {error}"));
+    let job_tail = Path::new(".bio-tmp").join(jobs[0].file_name().unwrap());
+    assert!(
+        staging_path.ends_with(&job_tail.display().to_string()),
+        "{error}"
+    );
     assert!(jobs[0].join("retain").exists());
     let recovery = fs::read_to_string(jobs[0].join("recovery.txt")).unwrap();
     assert!(recovery.contains("completed backup"), "{recovery}");
@@ -1141,6 +1153,7 @@ fn failed_backup_rename_removes_staging_and_keeps_old_tree() {
     assert!(error.contains("backup mod"), "{error}");
     assert!(!error.contains("retained staging"), "{error}");
     assert!(!error.contains("recovery record"), "{error}");
+    assert!(!error.contains(".bio-tmp"), "{error}");
     assert!(!mods.join(".bio-tmp").exists());
     assert_eq!(
         fs::read(mods.join("fixture/fixture.tp2")).unwrap(),

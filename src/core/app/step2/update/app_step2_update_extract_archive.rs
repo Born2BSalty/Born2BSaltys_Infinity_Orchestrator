@@ -129,12 +129,16 @@ fn extract_one_archive_with_ops(
         Ok((target_root, installed_record(job)))
     })()
     .map_err(|error: String| {
+        let staging_segment = if staging.is_retained() {
+            format!("; staging {}", staging.path().display())
+        } else {
+            String::new()
+        };
         format!(
-            "extract/install {} from {} under captured Mods Folder {}; staging {}: {error}{}",
+            "extract/install {} from {} under captured Mods Folder {}{staging_segment}: {error}{}",
             job.tp_file,
             job.archive_path.display(),
             job.mods_root.display(),
-            staging.path().display(),
             staging.recovery_diagnostic()
         )
     });

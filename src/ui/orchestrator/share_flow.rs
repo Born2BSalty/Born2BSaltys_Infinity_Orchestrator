@@ -87,6 +87,13 @@ impl OrchestratorApp {
                 &ShareMeta::from_entry(&candidate, false),
             )?;
         }
+        let code = share_export::restamp_share_format_version(&code).unwrap_or_else(|err| {
+            warn!(
+                target = "orchestrator",
+                "Share keeps the code's version: {err}"
+            );
+            code
+        });
         if let Some(refreshed) = workspace {
             self.persist_shared_workspace(id, refreshed, &code, is_active)?;
         }
@@ -799,6 +806,78 @@ mod tests {
         assert_eq!(
             super::merge_workspace_into_code(&clean, None, &none).unwrap(),
             clean
+        );
+    }
+
+    fn raw_v1_code(payload: &serde_json::Value) -> String {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(payload.to_string().as_bytes())
+            .expect("compress");
+        let compressed = encoder.finish().expect("finish");
+        format!(
+            "BIO-MODLIST-V1:{}",
+            crate::app::modlist_share::base64url_encode(&compressed)
+        )
+    }
+
+    fn format_version_of(code: &str) -> u64 {
+        let encoded = code.strip_prefix("BIO-MODLIST-V1:").expect("prefix");
+        let compressed = crate::app::modlist_share::base64url_decode(encoded).expect("base64");
+        let mut decoder = flate2::read::ZlibDecoder::new(compressed.as_slice());
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut decoder, &mut text).expect("inflate");
+        serde_json::from_str::<serde_json::Value>(&text).expect("json")["format_version"]
+            .as_u64()
+            .expect("version")
+    }
+
+    #[test]
+    fn share_without_workspace_restamps_stored_gitlab_code() {
+        let stored = raw_v1_code(&serde_json::json!({
+            "format_version": 1,
+            "game_install": "BGEE",
+            "install_mode": "start_from_scratch",
+            "weidu_logs": { "bgee": "~CRUCIBLE/CRUCIBLE.TP2~ #0 #0 // A component" },
+            "source_overrides": {
+                "mod_downloads_user_toml": "format = 2\n\n[[mods]]\nname = \"Crucible\"\ntp2 = \"crucible\"\n  [[mods.sources]]\n  id = \"primary\"\n  type = \"gitlab\"\n  repo = \"morpheus562/crucible\"\n  url = \"https://gitlab.com/morpheus562/crucible\"\n",
+            },
+        }));
+        assert_eq!(format_version_of(&stored), 1);
+        let mut app = OrchestratorApp::new_isolated_for_test("share-flow-restamp");
+        app.registry.entries.push(ModlistEntry {
+            id: "GITLABLIST01".to_string(),
+            name: "Crucible run".to_string(),
+            game: Game::BGEE,
+            state: ModlistState::Installed,
+            author: Some("@original".to_string()),
+            latest_share_code: Some(stored.clone()),
+            ..Default::default()
+        });
+        assert!(!app.workspace_state.contains_key("GITLABLIST01"));
+        assert!(isolated_store(&app, "GITLABLIST01").load().is_err());
+
+        let code = app
+            .code_for_share_with_phrases("GITLABLIST01", &[])
+            .expect("valid fixture export")
+            .expect("a code to share");
+
+        assert_ne!(code, stored);
+        assert_eq!(format_version_of(&code), 2);
+        assert_eq!(
+            app.registry
+                .find("GITLABLIST01")
+                .unwrap()
+                .latest_share_code
+                .as_deref(),
+            Some(code.as_str())
+        );
+        assert!(
+            app.persistence_cycle
+                .last_dirty_at
+                .contains_key(REGISTRY_DIRTY_KEY)
         );
     }
 }

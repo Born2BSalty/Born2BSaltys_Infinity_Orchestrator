@@ -442,6 +442,20 @@ fn rewrite_payload(
     ))
 }
 
+pub(crate) fn restamp_share_format_version(code: &str) -> Result<String, String> {
+    let mut payload = decode_payload_object(code)?;
+    if !crate::app::modlist_share::stamp_share_format_version(&mut payload) {
+        return Ok(code.to_string());
+    }
+    let out_bytes =
+        serde_json::to_vec(&payload).map_err(|err| format!("re-serialize failed: {err}"))?;
+    let recompressed = zlib_compress(&out_bytes)?;
+    Ok(format!(
+        "{SHARE_CODE_PREFIX}{}",
+        base64url_encode(&recompressed)
+    ))
+}
+
 fn lineage_json(forked_from: &[ForkAncestor]) -> Value {
     Value::Array(
         forked_from
@@ -1506,6 +1520,39 @@ mod tests {
         let v = decode_payload(&rewritten);
         assert_eq!(v["format_version"], json!(2));
         assert_eq!(v["name"], json!("Crucible list"));
+    }
+
+    #[test]
+    fn restamp_turns_stored_v1_gitlab_code_into_v2() {
+        let stored = make_base(&json!({
+            "format_version": 1,
+            "game_install": "BGEE",
+            "install_mode": "start_from_scratch",
+            "source_overrides": {
+                "mod_downloads_user_toml": "format = 2\n\n[[mods]]\nname = \"Crucible\"\ntp2 = \"crucible\"\n  [[mods.sources]]\n  id = \"primary\"\n  type = \"gitlab\"\n  repo = \"morpheus562/crucible\"\n  url = \"https://gitlab.com/morpheus562/crucible\"\n",
+            },
+        }));
+
+        let restamped = restamp_share_format_version(&stored).unwrap();
+
+        assert_ne!(restamped, stored);
+        let v = decode_payload(&restamped);
+        assert_eq!(v["format_version"], json!(2));
+        assert_eq!(v["game_install"], json!("BGEE"));
+    }
+
+    #[test]
+    fn restamp_leaves_v1_github_code_byte_identical() {
+        let stored = make_base(&json!({
+            "format_version": 1,
+            "game_install": "BGEE",
+            "install_mode": "start_from_scratch",
+            "source_overrides": {
+                "mod_downloads_user_toml": "format = 2\n\n[[mods]]\nname = \"Tweaks\"\ntp2 = \"cdtweaks\"\n  [[mods.sources]]\n  id = \"primary\"\n  type = \"github\"\n  repo = \"Gibberlings3/Tweaks-Anthology\"\n  url = \"https://github.com/Gibberlings3/Tweaks-Anthology\"\n",
+            },
+        }));
+
+        assert_eq!(restamp_share_format_version(&stored).unwrap(), stored);
     }
 }
 
