@@ -464,6 +464,24 @@ impl Step2State {
             .map(|(_, archive)| archive)
     }
 
+    pub(crate) fn record_manual_archive(&mut self, asset: &Step2UpdateAsset) {
+        if !self.is_manual_archive(asset) {
+            self.update_run.manual_archive_assets.push(asset.clone());
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_manual_archive(&self, asset: &Step2UpdateAsset) -> bool {
+        self.update_run
+            .manual_archive_assets
+            .iter()
+            .any(|manual| manual.same_download_identity(asset))
+    }
+
+    pub(crate) fn clear_manual_archives(&mut self) {
+        self.update_run.manual_archive_assets.clear();
+    }
+
     pub(crate) fn record_download_asset_outcome(&mut self, asset: &Step2UpdateAsset, ok: bool) {
         self.update_run
             .download_failed_assets

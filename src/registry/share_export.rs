@@ -299,6 +299,7 @@ pub(crate) fn overlay_workspace_wlb(
     let output = rewrite_payload(&base, |obj| {
         let original = obj.clone();
         overlay_workspace_logs(obj, workspace);
+        crate::app::modlist_share::stamp_share_format_version(obj);
         changed = *obj != original;
     })?;
     Ok(if changed { output } else { base })
@@ -430,6 +431,7 @@ fn rewrite_payload(
 ) -> Result<String, String> {
     let mut payload = decode_payload_object(code)?;
     edit(&mut payload);
+    crate::app::modlist_share::stamp_share_format_version(&mut payload);
 
     let out_bytes =
         serde_json::to_vec(&payload).map_err(|err| format!("re-serialize failed: {err}"))?;
@@ -1484,6 +1486,26 @@ mod tests {
         assert!(v.get("author").is_none());
         assert!(v.get("description").is_none());
         assert!(v.get("forked_from").is_none());
+    }
+
+    #[test]
+    fn rewrite_keeps_gitlab_payload_at_format_2() {
+        let base = make_base(&json!({
+            "format_version": 1,
+            "game_install": "BGEE",
+            "install_mode": "start_from_scratch",
+            "source_overrides": {
+                "mod_downloads_user_toml": "format = 2\n\n[[mods]]\nname = \"Crucible\"\ntp2 = \"crucible\"\n  [[mods.sources]]\n  id = \"primary\"\n  type = \"gitlab\"\n  repo = \"morpheus562/crucible\"\n  url = \"https://gitlab.com/morpheus562/crucible\"\n",
+            },
+        }));
+
+        let renamed = set_packed_name(&base, "Crucible list").unwrap();
+        assert_eq!(decode_payload(&renamed)["format_version"], json!(2));
+
+        let rewritten = set_allow_auto_install(&renamed, false).unwrap();
+        let v = decode_payload(&rewritten);
+        assert_eq!(v["format_version"], json!(2));
+        assert_eq!(v["name"], json!("Crucible list"));
     }
 }
 

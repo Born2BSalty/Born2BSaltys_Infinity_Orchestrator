@@ -514,13 +514,16 @@ impl RepositorySession {
             .session
             .view()
             .ok_or_else(|| "GitLab authorization is busy; retry".to_string())?;
-        if view.running {
-            return Err("GitLab authorization is pending".to_string());
+        let signed_out = view.anonymous_allowed && (view.running || view.failure.is_some());
+        if !signed_out {
+            if view.running {
+                return Err("GitLab authorization is pending".to_string());
+            }
+            if let Some(error) = view.failure {
+                return Err(error);
+            }
         }
-        if let Some(error) = view.failure {
-            return Err(error);
-        }
-        let snapshot = if client_id.is_none() && view.login.is_empty() {
+        let snapshot = if signed_out || (client_id.is_none() && view.login.is_empty()) {
             None
         } else {
             self.session.credentials(client_id, oauth, api, clock)?
@@ -968,13 +971,13 @@ pub(super) mod gitlab_gl4_tests {
         }
     }
     #[test]
-    fn gitlab_actual_dispatch_credential_errors_never_retry_anonymously() {
-        for mode in ["load", "pending", "failure", "expired"] {
+    fn gitlab_actual_dispatch_goes_signed_out_only_without_a_saved_account() {
+        for mode in ["load", "pending", "failure", "expired", "restore"] {
             let session = Arc::new(GitLabSession::new(Arc::new(Store {
                 fail_load: mode == "load",
             })));
             if mode != "load" {
-                let ticket = session.begin(false).unwrap();
+                let ticket = session.begin(mode == "restore").unwrap();
                 if mode == "failure" {
                     session.fail(&ticket, "fixture denied");
                 }
@@ -996,7 +999,11 @@ pub(super) mod gitlab_gl4_tests {
                         .unwrap();
                 }
             }
+            let signed_out = matches!(mode, "load" | "pending" | "failure");
             let api = Fixture::default();
+            if signed_out {
+                commit_response(&api);
+            }
             let mut request = request();
             request.gitlab_context = Some(context(&session));
             let outcome = check_gitlab_for_worker(
@@ -1006,8 +1013,17 @@ pub(super) mod gitlab_gl4_tests {
                 &api,
                 &Clock::default(),
             );
-            assert!(outcome.error.is_some(), "{mode}");
-            assert!(api.calls.borrow().is_empty(), "{mode}");
+            assert_eq!(outcome.error.is_none(), signed_out, "{mode}");
+            assert_eq!(api.calls.borrow().len(), usize::from(signed_out), "{mode}");
+            if signed_out {
+                assert_eq!(api.calls.borrow()[0].1, None, "{mode}");
+            }
+            if mode == "restore" {
+                assert_eq!(
+                    outcome.error.as_deref(),
+                    Some("GitLab authorization is pending")
+                );
+            }
             api.finish();
         }
     }
@@ -1267,7 +1283,7 @@ mod gitlab_gl6_tests {
     #[test]
     fn gitlab_gl6_loading_replacement_rejects_pending_account_without_disk_cache() {
         let session = super::gitlab_gl4_tests::session();
-        let ticket = session.begin(false).unwrap();
+        let ticket = session.begin(true).unwrap();
         let context = RepositorySession::new(session).unwrap();
         let mut list = ReleaseListState::begin(
             "Group/Sub/Mod".to_string(),

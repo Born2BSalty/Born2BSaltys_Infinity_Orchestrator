@@ -355,6 +355,24 @@ fn sweep_removes_only_proven_abandoned_disposable_jobs() {
 }
 
 #[test]
+fn dropped_retention_lets_finish_remove_the_job() {
+    let fixture = Fixture::new("drop-retention");
+    let mods = fixture.dir("mods");
+    let mut job = StagingJob::create(&mods, "unchanged", Path::new("a.zip")).unwrap();
+    fs::write(job.payload().join("extracted"), b"copy").unwrap();
+    job.retain("placement pending").unwrap();
+    let path = job.path().to_path_buf();
+    job.drop_retention().unwrap();
+    assert!(!path.join("retain").exists());
+    assert!(!path.join("recovery.txt").exists());
+    assert_eq!(job.recovery_diagnostic(), "");
+    job.finish().unwrap();
+    assert!(!path.exists());
+    assert!(!mods.join(".bio-tmp").exists());
+    fixture.finish();
+}
+
+#[test]
 fn jobs_and_sweeps_leave_legacy_locks_alone_and_do_not_create_unknown_roots() {
     let fixture = Fixture::new("missing-sweep");
     let missing = fixture.root.join("missing");

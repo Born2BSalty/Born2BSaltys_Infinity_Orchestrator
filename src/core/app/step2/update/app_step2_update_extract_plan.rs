@@ -102,8 +102,13 @@ pub(crate) fn build_extract_jobs(
         if archive_path.parent() != Some(archive_dir) || !archive_path.is_file() {
             continue;
         }
-        let source = resolve_asset_source(&source_load, asset);
-        if source.is_none() {
+        let is_manual = state.step2.is_manual_archive(asset);
+        let source = resolve_asset_source(&source_load, asset).or_else(|| {
+            is_manual
+                .then(|| resolve_selected_source(state, &source_load, &asset.tp_file))
+                .flatten()
+        });
+        if source.is_none() && !is_manual {
             state
                 .step2
                 .update_selected_extract_failed_sources
@@ -113,7 +118,11 @@ pub(crate) fn build_extract_jobs(
                 ));
             continue;
         }
-        let installed_source_id = Some(asset.source_id.clone());
+        let installed_source_id = if is_manual {
+            source.as_ref().map(|source| source.source_id.clone())
+        } else {
+            Some(asset.source_id.clone())
+        };
         let tp2_rename = source.as_ref().and_then(|source| source.tp2_rename.clone());
         let subdir_require = source
             .as_ref()
@@ -182,6 +191,22 @@ fn resolve_asset_source(
         .find_sources(&asset.tp_file)
         .into_iter()
         .find(|source| mod_downloads::normalize_source_id(&source.source_id) == id)
+}
+
+fn resolve_selected_source(
+    state: &WizardState,
+    sources: &mod_downloads::ModDownloadsLoad,
+    tp_file: &str,
+) -> Option<mod_downloads::ModDownloadSource> {
+    let tp2_key = mod_downloads::normalize_mod_download_tp2(tp_file);
+    sources.resolve_source(
+        tp_file,
+        state
+            .step2
+            .selected_source_ids
+            .get(&tp2_key)
+            .map(String::as_str),
+    )
 }
 
 fn extract_source_ref(
@@ -745,6 +770,110 @@ mod tests {
         assert_eq!(
             extract_source_ref(&asset, Some(&source)).as_deref(),
             Some("questpack-v35-win")
+        );
+    }
+
+    fn manual_asset(tp_file: &str, label: &str) -> Step2UpdateAsset {
+        Step2UpdateAsset {
+            source_id: "manual".to_string(),
+            asset_name: format!("{tp_file}-manual.zip"),
+            asset_url: String::new(),
+            ..asset(tp_file, label, "manual")
+        }
+    }
+
+    fn manual_plan_state(root: &TestRoot, asset: &Step2UpdateAsset) -> (WizardState, PathBuf) {
+        let archive_dir = root.archive_dir();
+        fs::write(
+            archive_dir.join(app_step2_update_download::archive_file_name(asset)),
+            b"x",
+        )
+        .unwrap();
+        let mut state = WizardState::default();
+        state.step1.mods_folder = root.0.join("mods").to_string_lossy().into_owned();
+        state.step2.update_selected_update_assets = vec![asset.clone()];
+        (state, archive_dir)
+    }
+
+    #[test]
+    fn manual_archive_without_matching_source_still_extracts() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = TestRoot::new("manual_no_source");
+        root.write_sources(&["other"]);
+        let manual = manual_asset("alpha.tp2", "Alpha");
+        let (mut state, archive_dir) = manual_plan_state(&root, &manual);
+        state.step2.record_manual_archive(&manual);
+        assert!(state.step2.is_manual_archive(&manual));
+
+        let refs_path = root.0.join("refs.toml");
+        let jobs = build_extract_jobs(&mut state, &archive_dir, Some(&refs_path), None).jobs;
+
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            state.step2.update_selected_extract_failed_sources,
+            [] as [String; 0]
+        );
+        assert_eq!(jobs[0].installed_source_id, None);
+        assert_eq!(jobs[0].aliases, [] as [String; 0]);
+        assert!(jobs[0].tp2_rename.is_none());
+
+        state.step2.clear_manual_archives();
+        assert!(!state.step2.is_manual_archive(&manual));
+    }
+
+    #[test]
+    fn manual_archive_uses_selected_source_hints_when_present() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = TestRoot::new("manual_selected_source");
+        let user_dir = root.0.join(crate::platform_defaults::CONFIG_USER_FOLDER);
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(
+            user_dir.join("mod_downloads_user.toml"),
+            "[[mods]]\nname = \"Folder Named\"\ntp2 = \"filename\"\naliases = [\"foldername\"]\n\n  [[mods.sources]]\n  id = \"primary\"\n  type = \"url\"\n  url = \"https://example.test/foldername.zip\"\n\n  [[mods.sources]]\n  id = \"chosen\"\n  type = \"url\"\n  url = \"https://example.test/chosen.zip\"\n",
+        )
+        .unwrap();
+        let manual = manual_asset("foldername/setup-foldername.tp2", "FOLDERNAME");
+        let (mut state, archive_dir) = manual_plan_state(&root, &manual);
+        state
+            .step2
+            .selected_source_ids
+            .insert("foldername".to_string(), "chosen".to_string());
+        state.step2.record_manual_archive(&manual);
+
+        let jobs = build_extract_jobs(&mut state, &archive_dir, None, None).jobs;
+
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            state.step2.update_selected_extract_failed_sources,
+            [] as [String; 0]
+        );
+        assert_eq!(jobs[0].installed_source_id.as_deref(), Some("chosen"));
+        assert_eq!(
+            jobs[0].aliases,
+            vec!["filename".to_string(), "foldername".to_string()]
+        );
+    }
+
+    #[test]
+    fn automatic_asset_without_source_still_fails() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = TestRoot::new("automatic_no_source");
+        root.write_sources(&["other"]);
+        let automatic = manual_asset("alpha.tp2", "Alpha");
+        let (mut state, archive_dir) = manual_plan_state(&root, &automatic);
+
+        let jobs = build_extract_jobs(&mut state, &archive_dir, None, None).jobs;
+
+        assert!(jobs.is_empty());
+        assert_eq!(
+            state.step2.update_selected_extract_failed_sources,
+            ["Alpha: downloaded source is no longer available".to_string()]
         );
     }
 

@@ -364,6 +364,7 @@ fn apply_full_update_preview_state(
 
 fn clear_full_update_preview_results(state: &mut WizardState) {
     state.step2.update_selected_update_assets.clear();
+    state.step2.clear_manual_archives();
     state.step2.update_selected_update_sources.clear();
     state.step2.update_selected_locked_update_assets.clear();
     state.step2.update_selected_locked_update_sources.clear();

@@ -250,6 +250,20 @@ impl StagingJob {
         Ok(())
     }
 
+    pub(crate) fn drop_retention(&mut self) -> Result<(), String> {
+        require_dir(&self.job_path)?;
+        for name in ["recovery.txt", "retain"] {
+            let path = self.job_path.join(name);
+            if entry_exists(&path)? {
+                require_file(&path)?;
+                fs::remove_file(&path)
+                    .map_err(|error| context("drop unused recovery retention", &path, &error))?;
+            }
+        }
+        self.retained = false;
+        Ok(())
+    }
+
     pub(crate) fn finish(self) -> Result<(), CleanupDiagnostic> {
         self.finish_with(remove_entry)
     }

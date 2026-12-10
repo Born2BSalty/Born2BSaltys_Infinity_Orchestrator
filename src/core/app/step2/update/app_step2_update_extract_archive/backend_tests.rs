@@ -225,6 +225,39 @@ fn zip_and_sevenzip_traversal_members_cannot_overwrite_external_sentinel() {
 }
 
 #[test]
+fn tar_gz_with_pax_global_header_extracts_its_files() {
+    let fixture = Fixture::new("tar-pax-global");
+    let output = fixture.dir("output");
+    let archive = fixture.root.join("git-archive.tar.gz");
+    let encoder = flate2::write::GzEncoder::new(
+        fs::File::create(&archive).unwrap(),
+        flate2::Compression::default(),
+    );
+    let mut builder = tar::Builder::new(encoder);
+    let comment: &[u8] = b"52 comment=0123456789abcdef0123456789abcdef01234567\n";
+    let mut global = tar::Header::new_ustar();
+    global.set_entry_type(tar::EntryType::XGlobalHeader);
+    global.set_size(u64::try_from(comment.len()).unwrap());
+    global.set_mode(0o644);
+    global.set_cksum();
+    builder
+        .append_data(&mut global, "pax_global_header", comment)
+        .unwrap();
+    let mut file = tar::Header::new_ustar();
+    file.set_size(u64::try_from(INERT.len()).unwrap());
+    file.set_mode(0o644);
+    file.set_cksum();
+    builder
+        .append_data(&mut file, "fixture/fixture.tp2", INERT)
+        .unwrap();
+    builder.into_inner().unwrap().finish().unwrap();
+    extract_archive(&archive, &archive, &output).unwrap();
+    assert_eq!(fs::read(output.join("fixture/fixture.tp2")).unwrap(), INERT);
+    assert!(!output.join("pax_global_header").exists());
+    fixture.finish();
+}
+
+#[test]
 fn tar_symlink_member_is_rejected_without_writing_through_target() {
     let fixture = Fixture::new("tar-symlink");
     let output = fixture.dir("output");

@@ -1386,21 +1386,20 @@ fn apply_manual_match(
     let tp2_prefix = crate::app::app_step2_update_download::tp2_archive_name(&request.tp_file);
     let (source_id, tag) = decompose_manual_store_name(&store_name, &tp2_prefix);
     let dest = archive_dir.join(&store_name);
-    orchestrator
-        .wizard_state
-        .step2
-        .update_selected_update_assets
-        .push(Step2UpdateAsset {
-            game_tab: request.game_tab.clone(),
-            tp_file: request.tp_file.clone(),
-            label: request.label.clone(),
-            source_id,
-            tag,
-            asset_name: store_name,
-            asset_url: String::new(),
-            installed_source_ref: None,
-            resolved_repository: None,
-        });
+    let asset = Step2UpdateAsset {
+        game_tab: request.game_tab.clone(),
+        tp_file: request.tp_file.clone(),
+        label: request.label.clone(),
+        source_id,
+        tag,
+        asset_name: store_name,
+        asset_url: String::new(),
+        installed_source_ref: None,
+        resolved_repository: None,
+    };
+    let step2 = &mut orchestrator.wizard_state.step2;
+    step2.record_manual_archive(&asset);
+    step2.update_selected_update_assets.push(asset);
     push_downloaded_entry_once(
         &mut orchestrator
             .wizard_state

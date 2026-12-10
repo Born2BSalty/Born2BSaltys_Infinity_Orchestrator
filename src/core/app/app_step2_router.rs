@@ -1196,6 +1196,7 @@ fn invalidate_update_selected_results(state: &mut WizardState) {
     state.step2.update_selected_check_done_count = 0;
     state.step2.update_selected_check_total_count = 0;
     state.step2.update_selected_update_assets.clear();
+    state.step2.clear_manual_archives();
     state.step2.update_selected_update_sources.clear();
     state.step2.update_selected_locked_update_assets.clear();
     state.step2.update_selected_locked_update_sources.clear();

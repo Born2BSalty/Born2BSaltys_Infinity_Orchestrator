@@ -85,6 +85,69 @@ fn assert_incomplete_copy_is_recoverable(
     assert!(!retained.join("prepared").exists());
 }
 
+fn assert_unchanged_placement_removed_staging(root: &Path, mods: &Path, error: &str) {
+    assert!(!mods.join(".bio-tmp").exists(), "{error}");
+    assert_eq!(
+        fs::read(mods.join("fixture/fixture.tp2")).unwrap(),
+        b"old tp2"
+    );
+    assert_eq!(
+        fs::read(mods.join("fixture/data.bin")).unwrap(),
+        b"old data"
+    );
+    assert_eq!(
+        files_named(root, "fixture.tp2", b"new tp2"),
+        [] as [PathBuf; 0]
+    );
+    let backups = fs::read_dir(root.join("backups"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(backups, [std::ffi::OsString::from("preexisting")]);
+    assert!(error.contains("injected Backup"), "{error}");
+    assert!(!error.contains("retained staging"), "{error}");
+    assert!(!error.contains("recovery record"), "{error}");
+}
+
+fn assert_changed_placement_kept_recovery(root: &Path, mods: &Path, fault: &Fault, error: &str) {
+    let operation = fault.fail;
+    let old_roots = files_named(root, "fixture.tp2", b"old tp2");
+    let new_roots = files_named(root, "fixture.tp2", b"new tp2");
+    assert!(
+        !old_roots.is_empty(),
+        "old tree lost at {operation:?}: {error}"
+    );
+    assert!(
+        !new_roots.is_empty(),
+        "new tree lost at {operation:?}: {error}"
+    );
+    assert!(old_roots.iter().any(|path| {
+        fs::read(path.parent().unwrap().join("data.bin")).is_ok_and(|bytes| bytes == b"old data")
+    }));
+    assert!(new_roots.iter().any(|path| {
+        fs::read(path.parent().unwrap().join("data.bin")).is_ok_and(|bytes| bytes == b"new data")
+    }));
+    assert!(
+        error.contains(&root.display().to_string()),
+        "missing recovery root: {error}"
+    );
+    let destination = mods.join("fixture");
+    if operation == PlacementOperation::CopyDirectory {
+        assert_eq!(
+            fault.copy_destinations.as_slice(),
+            std::slice::from_ref(&destination)
+        );
+        assert!(!destination.exists());
+    }
+    if operation == PlacementOperation::CopyFile {
+        assert_incomplete_copy_is_recoverable(mods, fault, error, &new_roots);
+    }
+    let _ = sweep_abandoned(mods).unwrap();
+    for path in new_roots {
+        assert!(path.exists(), "sweep deleted recoverable tree");
+    }
+}
+
 #[test]
 fn backup_copy_and_config_errors_preserve_complete_recoverable_trees() {
     for operation in [
@@ -127,43 +190,10 @@ fn backup_copy_and_config_errors_preserve_complete_recoverable_trees() {
             error.contains(&format!("injected {operation:?}")),
             "{error}"
         );
-        let old_roots = files_named(&fixture.root, "fixture.tp2", b"old tp2");
-        let new_roots = files_named(&fixture.root, "fixture.tp2", b"new tp2");
-        assert!(
-            !old_roots.is_empty(),
-            "old tree lost at {operation:?}: {error}"
-        );
-        assert!(
-            !new_roots.is_empty(),
-            "new tree lost at {operation:?}: {error}"
-        );
-        assert!(old_roots.iter().any(|path| {
-            fs::read(path.parent().unwrap().join("data.bin"))
-                .is_ok_and(|bytes| bytes == b"old data")
-        }));
-        assert!(new_roots.iter().any(|path| {
-            fs::read(path.parent().unwrap().join("data.bin"))
-                .is_ok_and(|bytes| bytes == b"new data")
-        }));
-        assert!(
-            error.contains(&fixture.root.display().to_string()),
-            "missing recovery root: {error}"
-        );
-        let destination = mods.join("fixture");
-        if operation == PlacementOperation::CopyDirectory {
-            assert_eq!(
-                fault.copy_destinations.as_slice(),
-                std::slice::from_ref(&destination)
-            );
-            assert!(!destination.exists());
-        }
-        if operation == PlacementOperation::CopyFile {
-            assert_incomplete_copy_is_recoverable(&mods, &fault, &error, &new_roots);
-        }
-        let before = new_roots;
-        let _ = sweep_abandoned(&mods).unwrap();
-        for path in before {
-            assert!(path.exists(), "sweep deleted recoverable tree");
+        if operation == PlacementOperation::Backup {
+            assert_unchanged_placement_removed_staging(&fixture.root, &mods, &error);
+        } else {
+            assert_changed_placement_kept_recovery(&fixture.root, &mods, &fault, &error);
         }
         assert_eq!(fs::read(mods.join("unrelated/keep")).unwrap(), b"unrelated");
         assert_eq!(
@@ -981,5 +1011,151 @@ fn mixed_case_existing_namespace_allows_direct_copy_from_owned_payload() {
     assert_eq!(record.source_ref.as_deref(), Some("fixture-version"));
     state.assert_wrapper_cleaned_own_job();
     state.finish();
+    fixture.finish();
+}
+
+struct AppearingPromotionTarget;
+
+impl PlacementOps for AppearingPromotionTarget {
+    fn checkpoint(
+        &mut self,
+        operation: PlacementOperation,
+        _source: &Path,
+        destination: &Path,
+    ) -> Result<(), String> {
+        if operation == PlacementOperation::Rename {
+            fs::create_dir(destination).unwrap();
+            fs::write(destination.join("keep"), b"competing destination").unwrap();
+        }
+        Ok(())
+    }
+}
+
+fn backup_entries(fixture: &Fixture) -> Vec<PathBuf> {
+    fs::read_dir(fixture.root.join("backups")).map_or_else(
+        |_| Vec::new(),
+        |entries| entries.map(|entry| entry.unwrap().path()).collect(),
+    )
+}
+
+#[test]
+fn placement_failure_before_any_disk_change_removes_staging() {
+    let fixture = Fixture::new("unchanged-placement");
+    let mods = fixture.dir("mods");
+    let archive = fixture.root.join("inert.zip");
+    write_zip(&archive, &[("fixture/fixture.tp2", b"new tp2")]);
+    let error = extract_one_archive_with_ops(
+        &job(&fixture, &mods, &archive),
+        false,
+        &mut AppearingPromotionTarget,
+    )
+    .unwrap_err();
+    assert!(error.contains("promotion target already exists"), "{error}");
+    assert!(!error.contains("retained staging"), "{error}");
+    assert!(!error.contains("recovery record"), "{error}");
+    assert!(!mods.join(".bio-tmp").exists());
+    assert_eq!(
+        fs::read(mods.join("fixture/keep")).unwrap(),
+        b"competing destination"
+    );
+    assert!(!mods.join("fixture/fixture.tp2").exists());
+    assert_eq!(backup_entries(&fixture), [] as [PathBuf; 0]);
+    fixture.finish();
+}
+
+#[test]
+fn placement_failure_after_backup_keeps_staging_and_recovery() {
+    let fixture = Fixture::new("changed-placement");
+    let mods = fixture.dir("mods");
+    fixture.file("mods/fixture/fixture.tp2", b"old tp2");
+    let archive = fixture.root.join("inert.zip");
+    write_zip(&archive, &[("fixture/fixture.tp2", b"new tp2")]);
+    let mut extract_job = job(&fixture, &mods, &archive);
+    extract_job.target_root = Some(mods.join("fixture"));
+    let error = extract_one_archive_with_ops(&extract_job, false, &mut AppearingPromotionTarget)
+        .unwrap_err();
+    assert!(error.contains("promotion target already exists"), "{error}");
+    assert!(error.contains("recovery record"), "{error}");
+    let backups = backup_entries(&fixture);
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        fs::read(backups[0].join("fixture.tp2")).unwrap(),
+        b"old tp2"
+    );
+    let jobs = fs::read_dir(mods.join(".bio-tmp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].join("retain").exists());
+    let recovery = fs::read_to_string(jobs[0].join("recovery.txt")).unwrap();
+    assert!(recovery.contains("completed backup"), "{recovery}");
+    let staged = files_named(&jobs[0], "fixture.tp2", b"new tp2");
+    assert_eq!(staged.len(), 1);
+    assert_eq!(sweep_abandoned(&mods).unwrap().removed, [] as [PathBuf; 0]);
+    assert!(staged[0].is_file());
+    fixture.finish();
+}
+
+#[cfg(windows)]
+struct LockedOldTree(Option<fs::File>);
+
+#[cfg(windows)]
+impl PlacementOps for LockedOldTree {
+    fn checkpoint(
+        &mut self,
+        operation: PlacementOperation,
+        source: &Path,
+        _destination: &Path,
+    ) -> Result<(), String> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        if operation == PlacementOperation::Backup {
+            self.0 = Some(
+                fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(source.join("fixture.tp2"))
+                    .unwrap(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_backup_rename_removes_staging_and_keeps_old_tree() {
+    let fixture = Fixture::new("locked-backup");
+    let mods = fixture.dir("mods");
+    fixture.file("mods/fixture/fixture.tp2", b"old tp2");
+    fixture.file("mods/fixture/data.bin", b"old data");
+    let archive = fixture.root.join("inert.zip");
+    write_zip(&archive, &[("fixture/fixture.tp2", b"new tp2")]);
+    let mut extract_job = job(&fixture, &mods, &archive);
+    extract_job.target_root = Some(mods.join("fixture"));
+    let mut locked = LockedOldTree(None);
+    let error = extract_one_archive_with_ops(&extract_job, false, &mut locked).unwrap_err();
+    assert!(locked.0.is_some());
+    drop(locked);
+    assert!(error.contains("backup mod"), "{error}");
+    assert!(!error.contains("retained staging"), "{error}");
+    assert!(!error.contains("recovery record"), "{error}");
+    assert!(!mods.join(".bio-tmp").exists());
+    assert_eq!(
+        fs::read(mods.join("fixture/fixture.tp2")).unwrap(),
+        b"old tp2"
+    );
+    assert_eq!(
+        fs::read(mods.join("fixture/data.bin")).unwrap(),
+        b"old data"
+    );
+    assert_eq!(
+        backup_entries(&fixture)
+            .iter()
+            .filter(|path| path.join("fixture.tp2").exists())
+            .count(),
+        0
+    );
     fixture.finish();
 }

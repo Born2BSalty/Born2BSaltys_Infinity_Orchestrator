@@ -24,6 +24,10 @@ use crate::app::step3_separators::{
 use crate::app::step5::diagnostics::build_weidu_export_lines;
 
 const SHARE_CODE_PREFIX: &str = "BIO-MODLIST-V1:";
+const BASE_SHARE_FORMAT_VERSION: u64 = 1;
+const GITLAB_SHARE_FORMAT_VERSION: u64 = 2;
+const SUPPORTED_SHARE_FORMAT_VERSIONS: [u64; 2] =
+    [BASE_SHARE_FORMAT_VERSION, GITLAB_SHARE_FORMAT_VERSION];
 
 static PENDING_WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static LAST_WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -175,7 +179,7 @@ pub(crate) fn export_modlist_share_code_with(
     }
     push_pending_warnings(config_warnings);
     let mut payload = json!({
-        "format_version": 1,
+        "format_version": BASE_SHARE_FORMAT_VERSION,
         "bio_version": env!("CARGO_PKG_VERSION"),
         "game_install": state.step1.game_install.clone(),
         "install_mode": state.step1.install_mode.clone(),
@@ -298,11 +302,78 @@ fn insert_unresolved_mods(payload: &mut serde_json::Value, unresolved_mods: &[St
 }
 
 pub(crate) fn encode_share_payload_text(payload_text: &str) -> Result<String, String> {
-    let compressed = zlib_compress(payload_text.as_bytes())?;
+    let restamped = restamped_payload_text(payload_text)?;
+    let compressed = zlib_compress(restamped.as_deref().unwrap_or(payload_text).as_bytes())?;
     Ok(format!(
         "{SHARE_CODE_PREFIX}{}",
         base64url_encode(&compressed)
     ))
+}
+
+fn restamped_payload_text(payload_text: &str) -> Result<Option<String>, String> {
+    let Ok(serde_json::Value::Object(mut payload)) = serde_json::from_str(payload_text) else {
+        return Ok(None);
+    };
+    if !stamp_share_format_version(&mut payload) {
+        return Ok(None);
+    }
+    serde_json::to_string(&payload)
+        .map(Some)
+        .map_err(|err| err.to_string())
+}
+
+pub(crate) fn stamp_share_format_version(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let Some(current) = payload
+        .get("format_version")
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return false;
+    };
+    if !SUPPORTED_SHARE_FORMAT_VERSIONS.contains(&current) {
+        return false;
+    }
+    let wanted = if payload_carries_gitlab(payload) {
+        GITLAB_SHARE_FORMAT_VERSION
+    } else {
+        BASE_SHARE_FORMAT_VERSION
+    };
+    if current == wanted {
+        return false;
+    }
+    payload.insert("format_version".to_string(), json!(wanted));
+    true
+}
+
+fn payload_carries_gitlab(payload: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let nested_text = |section: &str, key: &str| {
+        payload
+            .get(section)
+            .and_then(|value| value.get(key))
+            .and_then(serde_json::Value::as_str)
+    };
+    nested_text("source_overrides", "mod_downloads_user_toml")
+        .is_some_and(source_overrides_carry_gitlab)
+        || nested_text("installed_refs", "mod_installed_refs_toml").is_some_and(|text| {
+            !crate::app::app_step2_update_source_refs::parse_refs_file_text(text)
+                .resolved_repositories
+                .is_empty()
+        })
+}
+
+fn source_overrides_carry_gitlab(text: &str) -> bool {
+    crate::app::mod_downloads::load_mod_download_sources_from_texts("", text, "")
+        .sources
+        .iter()
+        .any(|source| {
+            source.gitlab.is_some()
+                || !source.exact_gitlab.is_empty()
+                || source
+                    .kind
+                    .as_deref()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("gitlab"))
+        })
 }
 
 fn insert_export_provenance(payload: &mut serde_json::Value, state: &WizardState) {
@@ -663,7 +734,7 @@ pub(crate) fn decode_share_payload(code: &str) -> Result<ModlistSharePayload, St
     )
     .remove("choice_phrase")
     .unwrap_or_default();
-    if payload.format_version != 1 {
+    if !SUPPORTED_SHARE_FORMAT_VERSIONS.contains(&payload.format_version) {
         return Err(format!(
             "Unsupported modlist share format version: {}",
             payload.format_version
@@ -1555,6 +1626,22 @@ fn pin_source_with_repository(
     installed_ref: Option<&str>,
     repository: Option<&str>,
 ) -> bool {
+    if repository.is_none()
+        && let Some(own_repository) = source
+            .gitlab
+            .as_deref()
+            .map(|repo| format!("https://gitlab.com/{repo}"))
+    {
+        if let Some((pinned, _)) = crate::app::mod_source_history::bookmark_block_with_repository(
+            source,
+            installed_source_id,
+            installed_ref,
+            Some(&own_repository),
+        ) {
+            *source = pinned;
+        }
+        return true;
+    }
     if source.gitlab.is_some() || repository.is_some() {
         let Some((pinned, _)) = crate::app::mod_source_history::bookmark_block_with_repository(
             source,
@@ -4109,6 +4196,7 @@ mod tests {
             let code = export_modlist_share_code(&state).unwrap();
             assert!(code.starts_with(SHARE_CODE_PREFIX));
             let payload = decode_share_payload(&code).unwrap();
+            assert_eq!(payload.format_version, 2);
             let exported = payload
                 .source_overrides
                 .mod_downloads_user_toml
@@ -4171,7 +4259,7 @@ mod tests {
         }
 
         #[test]
-        fn gitlab_resolved_export_refuses_unproven_or_foreign_context() {
+        fn gitlab_resolved_export_refuses_foreign_context() {
             let mut state = WizardState::default();
             state.step2.bgee_mods = vec![make_step2_mod("gl5mod", "Chosen name")];
             let source = crate::app::mod_source_history::source();
@@ -4179,22 +4267,71 @@ mod tests {
                 "format = 2\n{}",
                 serialize_resolved_mod("gl5mod", "Chosen name", &source)
             );
-            for repository in [None, Some("https://github.com/Other/Mod")] {
-                let mut refs =
-                    crate::app::app_step2_update_source_refs::ModSourceRefsFile::default();
-                refs.refs.insert("gl5mod".to_string(), "v1".to_string());
-                refs.sources
-                    .insert("gl5mod".to_string(), "kept-id".to_string());
-                if let Some(repository) = repository {
-                    refs.resolved_repositories
-                        .insert("gl5mod".to_string(), repository.to_string());
-                }
-                let resolved =
-                    build_resolved_source_overrides_from_texts(&state, "", "", &source_text, &refs)
-                        .unwrap();
-                assert!(resolved.toml.is_none());
-                assert_eq!(resolved.unresolved, vec!["Chosen name"]);
-            }
+            let mut refs = crate::app::app_step2_update_source_refs::ModSourceRefsFile::default();
+            refs.refs.insert("gl5mod".to_string(), "v1".to_string());
+            refs.sources
+                .insert("gl5mod".to_string(), "kept-id".to_string());
+            refs.resolved_repositories.insert(
+                "gl5mod".to_string(),
+                "https://github.com/Other/Mod".to_string(),
+            );
+            let resolved =
+                build_resolved_source_overrides_from_texts(&state, "", "", &source_text, &refs)
+                    .unwrap();
+            assert!(resolved.toml.is_none());
+            assert_eq!(resolved.unresolved, vec!["Chosen name"]);
+        }
+
+        const CRUCIBLE_SOURCE_TOML: &str = "format = 2\n\n[[mods]]\nname = \"Crucible\"\ntp2 = \"crucible\"\n  [[mods.sources]]\n  id = \"primary\"\n  type = \"gitlab\"\n  repo = \"morpheus562/crucible\"\n  url = \"https://gitlab.com/morpheus562/crucible\"\n";
+
+        fn exported_crucible(
+            refs: &crate::app::app_step2_update_source_refs::ModSourceRefsFile,
+        ) -> crate::app::mod_downloads::ModDownloadSource {
+            let mut state = WizardState::default();
+            state.step2.bgee_mods = vec![make_step2_mod("crucible", "Crucible")];
+            let resolved = build_resolved_source_overrides_from_texts(
+                &state,
+                "",
+                "",
+                CRUCIBLE_SOURCE_TOML,
+                refs,
+            )
+            .unwrap();
+            assert!(resolved.unresolved.is_empty(), "{:?}", resolved.unresolved);
+            let exported = resolved.toml.expect("Crucible is exported");
+            crate::app::mod_downloads::load_mod_download_sources_from_texts("", &exported, "")
+                .find_sources("crucible")
+                .into_iter()
+                .next()
+                .expect("Crucible source block")
+        }
+
+        #[test]
+        fn legacy_gitlab_install_without_ref_exports_unpinned_source() {
+            let mut refs = crate::app::app_step2_update_source_refs::ModSourceRefsFile::default();
+            refs.sources
+                .insert("crucible".to_string(), "primary".to_string());
+            let exported = exported_crucible(&refs);
+            assert_eq!(exported.gitlab.as_deref(), Some("morpheus562/crucible"));
+            assert_eq!(exported.source_id, "primary");
+            assert_eq!(exported.commit, None);
+            assert_eq!(exported.tag, None);
+            assert_eq!(exported.release, None);
+            assert_eq!(exported.branch, None);
+        }
+
+        #[test]
+        fn gitlab_install_with_ref_but_no_resolved_repository_pins_to_source_repo() {
+            let sha = "a".repeat(40);
+            let mut refs = crate::app::app_step2_update_source_refs::ModSourceRefsFile::default();
+            refs.sources
+                .insert("crucible".to_string(), "primary".to_string());
+            refs.refs
+                .insert("crucible".to_string(), format!("main@{sha}"));
+            let exported = exported_crucible(&refs);
+            assert_eq!(exported.gitlab.as_deref(), Some("morpheus562/crucible"));
+            assert_eq!(exported.url, "https://gitlab.com/morpheus562/crucible");
+            assert_eq!(exported.commit.as_deref(), Some(sha.as_str()));
         }
     }
 }
