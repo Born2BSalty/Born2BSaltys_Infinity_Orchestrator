@@ -225,6 +225,10 @@ impl StagingJob {
             .map_err(|error| context("persist recovery record", &path, &error))
     }
 
+    pub(crate) const fn is_retained(&self) -> bool {
+        self.retained
+    }
+
     pub(crate) fn recovery_diagnostic(&self) -> String {
         if !self.retained {
             return String::new();
@@ -246,6 +250,20 @@ impl StagingJob {
         let record = self.job_path.join("recovery.txt");
         fs::remove_file(&record)
             .map_err(|error| context("remove completed recovery record", &record, &error))?;
+        self.retained = false;
+        Ok(())
+    }
+
+    pub(crate) fn drop_retention(&mut self) -> Result<(), String> {
+        require_dir(&self.job_path)?;
+        for name in ["recovery.txt", "retain"] {
+            let path = self.job_path.join(name);
+            if entry_exists(&path)? {
+                require_file(&path)?;
+                fs::remove_file(&path)
+                    .map_err(|error| context("drop unused recovery retention", &path, &error))?;
+            }
+        }
         self.retained = false;
         Ok(())
     }

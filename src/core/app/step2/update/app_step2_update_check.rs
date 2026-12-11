@@ -250,6 +250,7 @@ fn clear_previous_update_check_results(
         clear_targeted_update_check_results(state, outcomes);
     } else {
         state.step2.update_selected_update_assets.clear();
+        state.step2.clear_manual_archives();
         state.step2.update_selected_in_sync_assets.clear();
         state.step2.update_selected_update_sources.clear();
         state.step2.update_selected_missing_sources.clear();

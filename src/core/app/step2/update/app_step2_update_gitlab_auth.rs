@@ -164,6 +164,7 @@ pub(super) struct GitLabSessionView {
     pub(super) login: String,
     pub(super) running: bool,
     pub(super) failure: Option<String>,
+    pub(super) anonymous_allowed: bool,
 }
 
 pub(super) struct SessionState {
@@ -171,6 +172,14 @@ pub(super) struct SessionState {
     cancel: Arc<AtomicBool>,
     loaded: bool,
     record: Option<GitLabTokenRecord>,
+    saved_account: bool,
+}
+
+impl SessionState {
+    const fn set_saved_account(&mut self, saved: bool) {
+        self.saved_account = saved;
+        self.view.anonymous_allowed = !saved;
+    }
 }
 
 impl Default for GitLabSession {
@@ -184,10 +193,14 @@ impl GitLabSession {
         Self {
             store,
             state: Mutex::new(SessionState {
-                view: GitLabSessionView::default(),
+                view: GitLabSessionView {
+                    anonymous_allowed: true,
+                    ..GitLabSessionView::default()
+                },
                 cancel: Arc::new(AtomicBool::new(false)),
                 loaded: false,
                 record: None,
+                saved_account: false,
             }),
             refresh: Mutex::new(()),
         }
@@ -213,6 +226,8 @@ impl GitLabSession {
         state.view.running = true;
         state.loaded = !restore;
         state.record = None;
+        let saved = restore || state.saved_account;
+        state.set_saved_account(saved);
         Ok(GitLabSessionTicket {
             generation: state.view.generation,
             cancel: Arc::clone(&state.cancel),
@@ -247,11 +262,14 @@ impl GitLabSession {
     }
 
     pub(in crate::app) fn clear_store(&self, ticket: &GitLabSessionTicket) -> Result<(), String> {
-        let state = self.lock()?;
+        let mut state = self.lock()?;
         Self::require_current(&state, ticket)?;
         self.store
             .delete()
-            .map_err(|_| "GitLab secure storage could not be cleared".to_string())
+            .map_err(|_| "GitLab secure storage could not be cleared".to_string())?;
+        state.set_saved_account(false);
+        drop(state);
+        Ok(())
     }
 
     pub(in crate::app) fn finish_empty(&self, ticket: &GitLabSessionTicket) -> Result<(), String> {
@@ -259,6 +277,7 @@ impl GitLabSession {
         Self::require_current(&state, ticket)?;
         state.loaded = true;
         state.record = None;
+        state.set_saved_account(false);
         state.view.login.clear();
         state.view.running = false;
         drop(state);
@@ -301,6 +320,7 @@ impl GitLabSession {
         };
         state.record = Some(record);
         state.loaded = true;
+        state.set_saved_account(true);
         state.view.running = false;
         state.view.login = login;
         state.view.failure = None;
@@ -327,6 +347,9 @@ impl GitLabSession {
         let ticket = {
             let state = self.lock()?;
             if state.view.running {
+                if !state.saved_account {
+                    return Ok(None);
+                }
                 return Err("GitLab authorization is pending".to_string());
             }
             GitLabSessionTicket {
@@ -334,7 +357,16 @@ impl GitLabSession {
                 cancel: Arc::clone(&state.cancel),
             }
         };
-        self.resolve(&ticket, client_id, transport, api, clock)
+        let result = self.resolve(&ticket, client_id, transport, api, clock);
+        if result.is_err() && self.anonymous_allowed_for(&ticket) {
+            return Ok(None);
+        }
+        result
+    }
+
+    fn anonymous_allowed_for(&self, ticket: &GitLabSessionTicket) -> bool {
+        self.lock()
+            .is_ok_and(|state| state.view.generation == ticket.generation && !state.saved_account)
     }
 
     pub(in crate::app) fn restore<T: GitLabOAuthTransport, A: GitLabTransport, C: GitLabClock>(
@@ -380,6 +412,9 @@ impl GitLabSession {
             let state = self.lock()?;
             Self::require_current(&state, ticket)?;
             if let Some(error) = &state.view.failure {
+                if !state.saved_account {
+                    return Ok(None);
+                }
                 return Err(error.clone());
             }
             (state.loaded, state.record.clone(), state.view.login.clone())
@@ -387,8 +422,13 @@ impl GitLabSession {
         let record = if loaded {
             record
         } else {
-            self.store
-                .load()
+            let stored = self.store.load();
+            {
+                let mut state = self.lock()?;
+                Self::require_current(&state, ticket)?;
+                state.set_saved_account(matches!(stored, Ok(Some(_))));
+            }
+            stored
                 .map_err(|_| "GitLab secure storage could not be read".to_string())?
                 .map(|value| GitLabTokenRecord::decode(&value, client_id))
                 .transpose()?
@@ -498,7 +538,7 @@ mod gitlab_auth_tests {
     }
 
     #[test]
-    fn missing_store_is_public_none_but_load_and_corrupt_store_are_errors() {
+    fn missing_and_unreadable_store_are_public_none_but_corrupt_store_is_an_error() {
         let store = Arc::new(Store::default());
         let session = make_session(&store);
         let script = Script::default();
@@ -527,13 +567,93 @@ mod gitlab_auth_tests {
             }
             let session = make_session(&store);
             let script = Script::default();
-            let error = session
-                .credentials(Some(CLIENT), &script, &script, &clock)
-                .unwrap_err();
-            assert!(!error.contains(ACCESS));
-            assert!(session.view().unwrap().failure.is_some());
+            for _ in 0..2 {
+                let result = session.credentials(Some(CLIENT), &script, &script, &clock);
+                if failure == "load" {
+                    assert!(result.unwrap().is_none());
+                } else {
+                    assert!(!result.unwrap_err().contains(ACCESS));
+                }
+            }
+            let view = session.view().unwrap();
+            assert!(!view.failure.unwrap().contains(ACCESS));
+            assert_eq!(view.anonymous_allowed, failure == "load");
+            assert_eq!(*store.calls.lock().unwrap(), vec!["load"]);
             assert!(script.calls.lock().unwrap().is_empty());
             assert!(script.api_calls.lock().unwrap().is_empty());
+            script.finish();
+        }
+    }
+
+    #[test]
+    fn restore_load_error_reports_failure_then_requests_go_signed_out() {
+        let store = Arc::new(Store::default());
+        *store.fail.lock().unwrap() = Some("load");
+        let session = make_session(&store);
+        let script = Script::default();
+        let clock = Clock::default();
+        let ticket = session.begin(true).unwrap();
+        let error = session
+            .restore(&ticket, Some(CLIENT), &script, &script, &clock)
+            .unwrap_err();
+        assert_eq!(error, "GitLab secure storage could not be read");
+        let view = session.view().unwrap();
+        assert_eq!(view.failure.as_deref(), Some(error.as_str()));
+        assert!(view.anonymous_allowed);
+        assert!(!view.running);
+        assert!(
+            session
+                .credentials(Some(CLIENT), &script, &script, &clock)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(*store.calls.lock().unwrap(), vec!["load"]);
+        script.finish();
+    }
+
+    #[test]
+    fn restore_pending_with_saved_account_still_waits() {
+        let store = Arc::new(Store::default());
+        seed(&store, &record(2000, Some(REFRESH)));
+        let session = make_session(&store);
+        let script = Script::default();
+        session.begin(true).unwrap();
+        let view = session.view().unwrap();
+        assert!(view.running);
+        assert!(!view.anonymous_allowed);
+        assert_eq!(
+            session
+                .credentials(Some(CLIENT), &script, &script, &Clock::default())
+                .unwrap_err(),
+            "GitLab authorization is pending"
+        );
+        assert!(store.calls.lock().unwrap().is_empty());
+        assert!(script.calls.lock().unwrap().is_empty());
+        assert!(script.api_calls.lock().unwrap().is_empty());
+        script.finish();
+    }
+
+    #[test]
+    fn interactive_sign_in_pending_or_failed_without_saved_account_is_signed_out() {
+        for failed in [false, true] {
+            let store = Arc::new(Store::default());
+            let session = make_session(&store);
+            let script = Script::default();
+            let ticket = session.begin(false).unwrap();
+            session.clear_store(&ticket).unwrap();
+            if failed {
+                session.fail(&ticket, "GitLab authorization was denied");
+            }
+            let view = session.view().unwrap();
+            assert!(view.anonymous_allowed);
+            assert_eq!(view.running, !failed);
+            assert!(
+                session
+                    .credentials(Some(CLIENT), &script, &script, &Clock::default())
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(*store.calls.lock().unwrap(), vec!["delete"]);
             script.finish();
         }
     }

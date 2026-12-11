@@ -129,12 +129,16 @@ fn extract_one_archive_with_ops(
         Ok((target_root, installed_record(job)))
     })()
     .map_err(|error: String| {
+        let staging_segment = if staging.is_retained() {
+            format!("; staging {}", staging.path().display())
+        } else {
+            String::new()
+        };
         format!(
-            "extract/install {} from {} under captured Mods Folder {}; staging {}: {error}{}",
+            "extract/install {} from {} under captured Mods Folder {}{staging_segment}: {error}{}",
             job.tp_file,
             job.archive_path.display(),
             job.mods_root.display(),
-            staging.path().display(),
             staging.recovery_diagnostic()
         )
     });
@@ -448,6 +452,7 @@ fn replace_mod_root_with_ops(
         backup_root.display()
     ))?;
     let mut backups = Vec::new();
+    let mut promotion_started = false;
     let result = (|| {
         if let Some(existing_root) = existing_root
             && existing_root != target_root
@@ -474,13 +479,37 @@ fn replace_mod_root_with_ops(
                 &mut backups,
             )?;
         }
-        rename_or_copy(extracted_root, target_root, staging, ops)?;
+        rename_or_copy(
+            extracted_root,
+            target_root,
+            staging,
+            ops,
+            &mut promotion_started,
+        )?;
         staging.record_recovery(&format!(
             "promoted installed tree={}",
             target_root.display()
         ))
     })();
-    result.map_err(|error| format!("{error}; recovery staging={}; extracted={}; final Mods destination={}; completed backups={backups:?}", staging.path().display(), extracted_root.display(), target_root.display()))
+    let disk_changed = promotion_started || !backups.is_empty();
+    result.map_err(|error| {
+        if !disk_changed {
+            match staging.drop_retention() {
+                Ok(()) => {
+                    return format!(
+                        "{error}; nothing changed on disk; final Mods destination={}",
+                        target_root.display()
+                    );
+                }
+                Err(drop_error) => tracing::warn!(
+                    target = "orchestrator",
+                    "placement changed nothing; staging {} still retained: {drop_error}",
+                    staging.path().display()
+                ),
+            }
+        }
+        format!("{error}; recovery staging={}; extracted={}; final Mods destination={}; completed backups={backups:?}", staging.path().display(), extracted_root.display(), target_root.display())
+    })
 }
 
 fn backup_and_record(
@@ -609,6 +638,7 @@ fn rename_or_copy(
     dst: &Path,
     staging: &StagingJob,
     ops: &mut impl PlacementOps,
+    disk_changed: &mut bool,
 ) -> Result<(), String> {
     staging.validate_replacement_candidate(dst)?;
     staging.validate_promotion_source(src)?;
@@ -627,10 +657,16 @@ fn rename_or_copy(
         })
     });
     let Err(rename_error) = renamed else {
+        *disk_changed = true;
         return Ok(());
     };
-    copy_dir_all(src, dst, staging, ops)
-        .map_err(|error| format!("{error}; initial rename: {rename_error}"))
+    let copied = copy_dir_all(src, dst, staging, ops);
+    *disk_changed = copied.is_ok() || !confirmed_absent(&fs::symlink_metadata(dst));
+    copied.map_err(|error| format!("{error}; initial rename: {rename_error}"))
+}
+
+fn confirmed_absent(probe: &std::io::Result<fs::Metadata>) -> bool {
+    matches!(probe, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn require_absent_target(path: &Path) -> Result<(), String> {

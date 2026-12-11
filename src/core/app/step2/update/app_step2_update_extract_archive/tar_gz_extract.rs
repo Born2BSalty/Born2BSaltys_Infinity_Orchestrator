@@ -68,6 +68,13 @@ pub(super) fn extract_tar_gz_archive(archive_path: &Path, out_dir: &Path) -> Res
             .into_owned();
         crate::mods::member_destination(out_dir, &relative)?;
         let kind = entry.header().entry_type();
+        if kind.is_pax_global_extensions()
+            || kind.is_pax_local_extensions()
+            || kind.is_gnu_longname()
+            || kind.is_gnu_longlink()
+        {
+            continue;
+        }
         if !kind.is_file() && !kind.is_dir() {
             return Err(format!(
                 "unsupported linked/special TAR.GZ member {} in {} under {}",

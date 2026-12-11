@@ -945,7 +945,6 @@ impl Default for UreqGitLabDownloadTransport {
                 .redirects(0)
                 .timeout_connect(Duration::from_secs(20))
                 .timeout_read(Duration::from_mins(2))
-                .timeout(Duration::from_mins(10))
                 .build(),
         }
     }
@@ -3372,11 +3371,10 @@ pub(super) mod gitlab_gl5_tests {
     }
 
     #[test]
-    fn gitlab_actual_session_transfer_refreshes_and_never_retries_credential_failures_anonymously()
-    {
+    fn gitlab_actual_session_transfer_goes_signed_out_only_without_a_saved_account() {
         for mode in [
             "public", "current", "refresh", "load", "pending", "failure", "expired", "revoked",
-            "store",
+            "store", "restore",
         ] {
             let root = Root::new();
             let store = Arc::new(Store::default());
@@ -3386,10 +3384,10 @@ pub(super) mod gitlab_gl5_tests {
                 *store.fail.lock().unwrap() = Some("load");
             }
             if !matches!(mode, "public" | "load") {
-                let ticket = session.begin(false).unwrap();
+                let ticket = session.begin(mode == "restore").unwrap();
                 if mode == "failure" {
                     session.fail(&ticket, "fixture denied");
-                } else if mode != "pending" {
+                } else if !matches!(mode, "pending" | "restore") {
                     let expired = matches!(mode, "refresh" | "expired" | "revoked" | "store");
                     session
                         .commit(
@@ -3415,7 +3413,8 @@ pub(super) mod gitlab_gl5_tests {
             }
             let context = RepositorySession::new(Arc::clone(&session)).unwrap();
             let transport = Transport::default();
-            let success = matches!(mode, "public" | "current" | "refresh");
+            let signed_out = matches!(mode, "public" | "load" | "pending" | "failure");
+            let success = signed_out || matches!(mode, "current" | "refresh");
             if success {
                 transport.reply(200, &[], b"zip");
             }
@@ -3447,10 +3446,12 @@ pub(super) mod gitlab_gl5_tests {
                 "{mode}"
             );
             if success {
-                let expected = match mode {
-                    "public" => None,
-                    "refresh" => Some("Bearer rotated-access".to_string()),
-                    _ => Some(format!("Bearer {ACCESS}")),
+                let expected = if signed_out {
+                    None
+                } else if mode == "refresh" {
+                    Some("Bearer rotated-access".to_string())
+                } else {
+                    Some(format!("Bearer {ACCESS}"))
                 };
                 assert_eq!(transport.calls.borrow()[0].1, expected);
                 let events: Vec<_> = rx.try_iter().collect();
@@ -3462,6 +3463,9 @@ pub(super) mod gitlab_gl5_tests {
                 let message = result.unwrap_err().error;
                 assert!(!message.contains(ACCESS));
                 assert!(!message.contains(REFRESH));
+                if mode == "restore" {
+                    assert_eq!(message, "GitLab authorization is pending");
+                }
             }
             script.finish();
             transport.finish();

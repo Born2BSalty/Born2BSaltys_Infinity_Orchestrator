@@ -1347,6 +1347,7 @@ fn apply_manual_match(
     if !guard_manual_placement(orchestrator, index, archive_dir) {
         return false;
     }
+    let verified = matches!(result, ProbeMatch::Meta { .. });
     let store_name = match result {
         ProbeMatch::Meta { store_name } | ProbeMatch::Tp2 { store_name } => store_name,
     };
@@ -1359,7 +1360,7 @@ fn apply_manual_match(
     else {
         return false;
     };
-    let Some(placed) = place_manual_archive(
+    let Some((placed, existing_verified)) = place_manual_archive(
         orchestrator,
         index,
         probe_path,
@@ -1370,6 +1371,7 @@ fn apply_manual_match(
     ) else {
         return false;
     };
+    let verified = existing_verified.unwrap_or(verified);
     orchestrator
         .install_screen_state
         .manual_downloads
@@ -1386,21 +1388,20 @@ fn apply_manual_match(
     let tp2_prefix = crate::app::app_step2_update_download::tp2_archive_name(&request.tp_file);
     let (source_id, tag) = decompose_manual_store_name(&store_name, &tp2_prefix);
     let dest = archive_dir.join(&store_name);
-    orchestrator
-        .wizard_state
-        .step2
-        .update_selected_update_assets
-        .push(Step2UpdateAsset {
-            game_tab: request.game_tab.clone(),
-            tp_file: request.tp_file.clone(),
-            label: request.label.clone(),
-            source_id,
-            tag,
-            asset_name: store_name,
-            asset_url: String::new(),
-            installed_source_ref: None,
-            resolved_repository: None,
-        });
+    let asset = Step2UpdateAsset {
+        game_tab: request.game_tab.clone(),
+        tp_file: request.tp_file.clone(),
+        label: request.label.clone(),
+        source_id,
+        tag,
+        asset_name: store_name,
+        asset_url: String::new(),
+        installed_source_ref: None,
+        resolved_repository: None,
+    };
+    let step2 = &mut orchestrator.wizard_state.step2;
+    step2.record_manual_archive(&asset, verified);
+    step2.update_selected_update_assets.push(asset);
     push_downloaded_entry_once(
         &mut orchestrator
             .wizard_state
@@ -1421,19 +1422,19 @@ fn place_manual_archive(
     store_name: &str,
     request: &ManualDownloadRequest,
     expected: &[crate::registry::share_export::ArchiveMeta],
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, Option<bool>)> {
     if !guard_manual_placement(orchestrator, index, archive_dir) {
         return None;
     }
     let target = archive_dir.join(store_name);
     let placed = if probe_path != target && target.exists() {
         let wanted_sizes: HashSet<u64> = expected.iter().map(|meta| meta.size).collect();
-        let verified = manual_archive_probe::probe_archive(&target, &wanted_sizes)
+        let existing_match = manual_archive_probe::probe_archive(&target, &wanted_sizes)
             .ok()
             .and_then(|target_probe| {
                 manual_archive_probe::match_request(&target_probe, request, expected).ok()
             });
-        if verified.is_none() {
+        let Some(existing_match) = existing_match else {
             let file_name = probe_path
                 .file_name()
                 .and_then(|value| value.to_str())
@@ -1444,8 +1445,11 @@ fn place_manual_archive(
                 format!("{file_name}: a different file already sits at {store_name}"),
             );
             return None;
-        }
-        target
+        };
+        (
+            target,
+            Some(existing_file_verified(&existing_match, store_name)),
+        )
     } else {
         let already_handled = orchestrator
             .install_screen_state
@@ -1459,7 +1463,7 @@ fn place_manual_archive(
             manual_archive_probe::place_into_store(probe_path, archive_dir, store_name)
         };
         match placement {
-            Ok(path) => path,
+            Ok(path) => (path, None),
             Err(err) => {
                 push_manual_unmatched(
                     &mut orchestrator.install_screen_state.manual_downloads,
@@ -1470,6 +1474,10 @@ fn place_manual_archive(
         }
     };
     Some(placed)
+}
+
+fn existing_file_verified(existing_match: &ProbeMatch, store_name: &str) -> bool {
+    matches!(existing_match, ProbeMatch::Meta { store_name: name } if name == store_name)
 }
 
 fn find_manual_match(
@@ -3025,6 +3033,28 @@ fn box_frame(palette: ThemePalette) -> egui::Frame {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn existing_file_is_verified_only_by_the_entry_with_its_own_store_name() {
+        let meta = |name: &str| super::ProbeMatch::Meta {
+            store_name: name.to_string(),
+        };
+        let tp2_only = super::ProbeMatch::Tp2 {
+            store_name: "mod__primary__1.2.zip".to_string(),
+        };
+        assert!(super::existing_file_verified(
+            &meta("mod__primary__v1.2.zip"),
+            "mod__primary__v1.2.zip"
+        ));
+        assert!(!super::existing_file_verified(
+            &meta("mod__primary__v1.2.zip"),
+            "mod__primary__1.2.zip"
+        ));
+        assert!(!super::existing_file_verified(
+            &tp2_only,
+            "mod__primary__1.2.zip"
+        ));
+    }
+
     struct WorkingGalleryApp {
         app: OrchestratorApp,
         owner: crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot,

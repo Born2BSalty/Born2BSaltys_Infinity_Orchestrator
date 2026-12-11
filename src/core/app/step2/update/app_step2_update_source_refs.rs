@@ -145,8 +145,14 @@ fn save_refs_file_at(target: &Path, refs: &ModSourceRefsFile) -> io::Result<()> 
 
 fn insert_record(refs: &mut ModSourceRefsFile, record: &InstalledRecord) {
     let key = normalize_mod_download_tp2(&record.tp2);
-    if let Some(source_ref) = &record.source_ref {
-        refs.refs.insert(key.clone(), source_ref.trim().to_string());
+    match record.source_ref.as_deref().map(str::trim) {
+        Some("") => {
+            refs.refs.remove(&key);
+        }
+        Some(source_ref) => {
+            refs.refs.insert(key.clone(), source_ref.to_string());
+        }
+        None => {}
     }
     if let Some(source_id) = &record.source_id {
         refs.sources
@@ -645,6 +651,37 @@ mod tests {
                 .join(MODS_FOLDER_REFS_DIR_NAME)
                 .join(format!("{}.toml", mods_folder_key(r"C:\Games\Mods")))
         );
+    }
+
+    #[test]
+    fn empty_installed_ref_clears_the_recorded_ref_in_both_files() {
+        let root = FolderRefsRoot::new();
+        let label = root.dir("mods").to_string_lossy().into_owned();
+        let targets = RefsTargets {
+            list: root.0.join("list").join(MOD_SOURCE_REFS_FILE_NAME),
+            ..root.folder_targets(&label)
+        };
+        let folder_path = targets.folder.clone().unwrap();
+        save_installed_records(&[full_record("Alpha/Alpha.tp2", "v1.0", "aa")], &targets).unwrap();
+
+        let cleared_ref = InstalledRecord {
+            source_id: Some("chosen".to_string()),
+            source_ref: Some(String::new()),
+            archive: Some(record("alpha3.zip", 3, "a3")),
+            ..installed("Alpha/Alpha.tp2")
+        };
+        save_installed_records(&[cleared_ref], &targets).unwrap();
+
+        let key = normalize_mod_download_tp2("Alpha/Alpha.tp2");
+        for path in [&targets.list, &folder_path] {
+            let loaded = load_refs_file_at(path);
+            assert_eq!(loaded.refs.get(&key), None);
+            assert_eq!(loaded.sources.get(&key).map(String::as_str), Some("chosen"));
+            assert_eq!(
+                loaded.archives.get(&key),
+                Some(&record("alpha3.zip", 3, "a3"))
+            );
+        }
     }
 
     #[test]
