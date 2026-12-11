@@ -102,7 +102,8 @@ pub(crate) fn build_extract_jobs(
         if archive_path.parent() != Some(archive_dir) || !archive_path.is_file() {
             continue;
         }
-        let is_manual = state.step2.is_manual_archive(asset);
+        let manual_verified = state.step2.manual_archive_verified(asset);
+        let is_manual = manual_verified.is_some();
         let source = resolve_asset_source(&source_load, asset).or_else(|| {
             is_manual
                 .then(|| resolve_selected_source(state, &source_load, &asset.tp_file))
@@ -142,7 +143,7 @@ pub(crate) fn build_extract_jobs(
             backup_root: PathBuf::from(state.step1.mods_backup_folder.trim()),
             target_root: current_mod_root(state, &asset.game_tab, &asset.tp_file),
             backup_version_tag: asset.tag.clone(),
-            installed_source_ref: extract_source_ref(asset, source.as_ref()),
+            installed_source_ref: job_source_ref(asset, source.as_ref(), manual_verified),
             installed_source_id,
             resolved_repository: asset.resolved_repository.clone(),
             remote_file: state
@@ -207,6 +208,18 @@ fn resolve_selected_source(
             .get(&tp2_key)
             .map(String::as_str),
     )
+}
+
+fn job_source_ref(
+    asset: &Step2UpdateAsset,
+    source: Option<&mod_downloads::ModDownloadSource>,
+    manual_verified: Option<bool>,
+) -> Option<String> {
+    if manual_verified == Some(false) {
+        Some(String::new())
+    } else {
+        extract_source_ref(asset, source)
+    }
 }
 
 fn extract_source_ref(
@@ -804,7 +817,7 @@ mod tests {
         root.write_sources(&["other"]);
         let manual = manual_asset("alpha.tp2", "Alpha");
         let (mut state, archive_dir) = manual_plan_state(&root, &manual);
-        state.step2.record_manual_archive(&manual);
+        state.step2.record_manual_archive(&manual, false);
         assert!(state.step2.is_manual_archive(&manual));
 
         let refs_path = root.0.join("refs.toml");
@@ -823,12 +836,8 @@ mod tests {
         assert!(!state.step2.is_manual_archive(&manual));
     }
 
-    #[test]
-    fn manual_archive_uses_selected_source_hints_when_present() {
-        let _lock = AMBIENT_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = TestRoot::new("manual_selected_source");
+    fn selected_source_manual_jobs(name: &str, verified: bool) -> Vec<Step2UpdateExtractJob> {
+        let root = TestRoot::new(name);
         let user_dir = root.0.join(crate::platform_defaults::CONFIG_USER_FOLDER);
         fs::create_dir_all(&user_dir).unwrap();
         fs::write(
@@ -842,20 +851,52 @@ mod tests {
             .step2
             .selected_source_ids
             .insert("foldername".to_string(), "chosen".to_string());
-        state.step2.record_manual_archive(&manual);
+        state.step2.record_manual_archive(&manual, verified);
 
         let jobs = build_extract_jobs(&mut state, &archive_dir, None, None).jobs;
 
-        assert_eq!(jobs.len(), 1);
         assert_eq!(
             state.step2.update_selected_extract_failed_sources,
             [] as [String; 0]
         );
+        jobs
+    }
+
+    #[test]
+    fn manual_archive_uses_selected_source_hints_when_present() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let jobs = selected_source_manual_jobs("manual_selected_source", false);
+
+        assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].installed_source_id.as_deref(), Some("chosen"));
         assert_eq!(
             jobs[0].aliases,
             vec!["filename".to_string(), "foldername".to_string()]
         );
+    }
+
+    #[test]
+    fn unverified_manual_archive_clears_the_installed_ref() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let jobs = selected_source_manual_jobs("manual_unverified_ref", false);
+
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].installed_source_ref.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn verified_manual_archive_keeps_its_installed_ref() {
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let jobs = selected_source_manual_jobs("manual_verified_ref", true);
+
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].installed_source_ref.as_deref(), Some("manual"));
     }
 
     #[test]

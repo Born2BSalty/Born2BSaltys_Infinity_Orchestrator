@@ -246,6 +246,50 @@ fn failed_rename_copies_directly_into_final_mod_folder() {
     fixture.finish();
 }
 
+#[test]
+fn failed_rename_and_copy_keep_staging_only_once_the_destination_exists() {
+    for operation in [
+        PlacementOperation::CopyDirectory,
+        PlacementOperation::CopyFile,
+    ] {
+        let fixture = Fixture::new("fresh-copy-fault");
+        let mods = fixture.dir("mods");
+        let archive = fixture.root.join("inert.zip");
+        write_zip(
+            &archive,
+            &[
+                ("fixture/fixture.tp2", b"new tp2"),
+                ("fixture/data.bin", b"new data"),
+            ],
+        );
+        let mut fault = Fault {
+            fail: operation,
+            force_copy: true,
+            observed: Vec::new(),
+            copy_destinations: Vec::new(),
+        };
+        let error =
+            extract_one_archive_with_ops(&job(&fixture, &mods, &archive), false, &mut fault)
+                .unwrap_err();
+        assert!(
+            error.contains(&format!("injected {operation:?}")),
+            "{error}"
+        );
+        let destination = mods.join("fixture");
+        if operation == PlacementOperation::CopyDirectory {
+            assert!(!destination.exists());
+            assert!(!mods.join(".bio-tmp").exists(), "{error}");
+            assert!(error.contains("nothing changed on disk"), "{error}");
+            assert!(!error.contains("; staging "), "{error}");
+        } else {
+            assert!(destination.exists());
+            assert_eq!(fs::read_dir(mods.join(".bio-tmp")).unwrap().count(), 1);
+            assert!(error.contains("; staging "), "{error}");
+        }
+        fixture.finish();
+    }
+}
+
 struct ChangedCopyParent<'a> {
     fixture: &'a mut Fixture,
     unrelated: &'a Path,

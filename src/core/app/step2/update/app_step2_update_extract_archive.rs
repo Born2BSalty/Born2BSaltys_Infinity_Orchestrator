@@ -656,12 +656,13 @@ fn rename_or_copy(
             )
         })
     });
-    *disk_changed = true;
     let Err(rename_error) = renamed else {
+        *disk_changed = true;
         return Ok(());
     };
-    copy_dir_all(src, dst, staging, ops)
-        .map_err(|error| format!("{error}; initial rename: {rename_error}"))
+    let copied = copy_dir_all(src, dst, staging, ops);
+    *disk_changed = copied.is_ok() || fs::symlink_metadata(dst).is_ok();
+    copied.map_err(|error| format!("{error}; initial rename: {rename_error}"))
 }
 
 fn require_absent_target(path: &Path) -> Result<(), String> {

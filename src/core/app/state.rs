@@ -31,7 +31,7 @@ pub(crate) struct Step2UpdateRunState {
         Option<crate::app::github_release_list::RepositorySession>,
     download_failed_assets: Vec<Step2UpdateAsset>,
     download_assets: Option<Vec<Option<Step2UpdateAsset>>>,
-    manual_archive_assets: Vec<Step2UpdateAsset>,
+    manual_archive_assets: Vec<(Step2UpdateAsset, bool)>,
     resolved_archives: Vec<(
         Step2UpdateAsset,
         crate::install_runtime::archive_store::ResolvedArchive,

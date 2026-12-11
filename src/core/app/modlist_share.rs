@@ -1626,28 +1626,10 @@ fn pin_source_with_repository(
     installed_ref: Option<&str>,
     repository: Option<&str>,
 ) -> bool {
-    if repository.is_none()
-        && let Some(own_repository) = source
-            .gitlab
-            .as_deref()
-            .map(|repo| format!("https://gitlab.com/{repo}"))
-    {
-        let id = installed_source_id.unwrap_or(&source.source_id);
-        let Some((pinned, _)) = crate::app::mod_source_history::bookmark_block_with_repository(
-            source,
-            Some(id),
-            installed_ref,
-            Some(&own_repository),
-        ) else {
-            let same_source = crate::app::mod_downloads::normalize_source_id(id)
-                == crate::app::mod_downloads::normalize_source_id(&source.source_id);
-            let has_ref = installed_ref.is_some_and(|installed| !installed.trim().is_empty());
-            return !(same_source && has_ref);
-        };
-        *source = pinned;
+    if repository.is_none() && source.gitlab.is_some() {
         return true;
     }
-    if source.gitlab.is_some() || repository.is_some() {
+    if repository.is_some() {
         let Some((pinned, _)) = crate::app::mod_source_history::bookmark_block_with_repository(
             source,
             installed_source_id,
@@ -4326,38 +4308,25 @@ mod tests {
         }
 
         #[test]
-        fn gitlab_install_with_ref_but_no_resolved_repository_pins_to_source_repo() {
-            let sha = "a".repeat(40);
-            let mut refs = crate::app::app_step2_update_source_refs::ModSourceRefsFile::default();
-            refs.sources
-                .insert("crucible".to_string(), "primary".to_string());
-            refs.refs
-                .insert("crucible".to_string(), format!("main@{sha}"));
-            let exported = exported_crucible(&refs);
-            assert_eq!(exported.gitlab.as_deref(), Some("morpheus562/crucible"));
-            assert_eq!(exported.url, "https://gitlab.com/morpheus562/crucible");
-            assert_eq!(exported.commit.as_deref(), Some(sha.as_str()));
-        }
-
-        #[test]
-        fn gitlab_without_repository_and_unpinnable_ref_is_unresolved() {
-            let mut state = WizardState::default();
-            state.step2.bgee_mods = vec![make_step2_mod("crucible", "Crucible")];
-            let mut refs = crate::app::app_step2_update_source_refs::ModSourceRefsFile::default();
-            refs.sources
-                .insert("crucible".to_string(), "primary".to_string());
-            refs.refs
-                .insert("crucible".to_string(), "main@abc1234".to_string());
-            let resolved = build_resolved_source_overrides_from_texts(
-                &state,
-                "",
-                "",
-                CRUCIBLE_SOURCE_TOML,
-                &refs,
-            )
-            .unwrap();
-            assert!(resolved.toml.is_none());
-            assert_eq!(resolved.unresolved, vec!["Crucible"]);
+        fn gitlab_install_with_ref_but_no_recorded_repository_exports_unpinned() {
+            for installed_ref in [
+                format!("main@{}", "a".repeat(40)),
+                "main@abc1234".to_string(),
+                "v1.3".to_string(),
+            ] {
+                let mut refs =
+                    crate::app::app_step2_update_source_refs::ModSourceRefsFile::default();
+                refs.sources
+                    .insert("crucible".to_string(), "primary".to_string());
+                refs.refs.insert("crucible".to_string(), installed_ref);
+                let exported = exported_crucible(&refs);
+                assert_eq!(exported.gitlab.as_deref(), Some("morpheus562/crucible"));
+                assert_eq!(exported.url, "https://gitlab.com/morpheus562/crucible");
+                assert_eq!(exported.commit, None);
+                assert_eq!(exported.tag, None);
+                assert_eq!(exported.release, None);
+                assert_eq!(exported.branch, None);
+            }
         }
 
         #[test]
