@@ -124,14 +124,7 @@ fn render_grid(
                             "poppins_medium",
                             redesign_text_primary(palette),
                         );
-                        sized_label(
-                            ui,
-                            from_w,
-                            &row.from,
-                            13.0,
-                            "poppins_light",
-                            redesign_text_faint(palette),
-                        );
+                        render_source_cell(ui, palette, from_w, &row.from);
                         render_status_cell(ui, palette, status_w, &row.status);
 
                         let disabled = matches!(
@@ -151,6 +144,34 @@ fn render_grid(
         });
 
     action
+}
+
+fn render_source_cell(ui: &mut egui::Ui, palette: ThemePalette, w: f32, source: &str) {
+    let (host, reason) = source
+        .split_once('\n')
+        .filter(|(host, _)| !host.contains(' '))
+        .unwrap_or(("", source));
+    let sign_in_pending = reason == "source check failed: GitLab authorization is pending";
+    let label = match (sign_in_pending, host) {
+        (true, "") => "Sign-in pending".to_string(),
+        (true, host) => format!("{host}\nSign-in pending"),
+        (false, _) => source.to_string(),
+    };
+    let mut layout = egui::text::LayoutJob::simple(
+        label,
+        egui::FontId::new(13.0, egui::FontFamily::Name("poppins_light".into())),
+        redesign_text_faint(palette),
+        w,
+    );
+    if !sign_in_pending {
+        layout.wrap.max_rows = 3;
+    }
+    let galley = ui.fonts(|fonts| fonts.layout_job(layout));
+    let needs_hover_text = !galley.elided;
+    let response = ui.add_sized(egui::vec2(w, 18.0), egui::Label::new(galley));
+    if needs_hover_text {
+        response.on_hover_text(source);
+    }
 }
 
 fn watching_line(watched_folder: &str) -> String {
@@ -259,7 +280,85 @@ fn render_actions_cell(
 
 #[cfg(test)]
 mod tests {
-    use super::{capped_unmatched_list, watching_line};
+    use super::*;
+    use crate::ui::install::state_install::ManualDownloadRow;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn source_check_error_panel_renders_saved_message() {
+        let pending = "gitlab.com\nsource check failed: GitLab authorization is pending";
+        for (palette, theme) in [(ThemePalette::Dark, "dark"), (ThemePalette::Light, "light")] {
+            for (source, label) in [
+                (pending, "gitlab.com\nSign-in pending"),
+                (
+                    "gitlab.com\nsource check failed: HTTP 403: access denied while checking the pinned commit for this repository",
+                    "gitlab.com\nsource check failed: HTTP 403: access denied while checking the pinned commit for this repository",
+                ),
+                (
+                    "source check failed: HTTP 403: access denied",
+                    "source check failed: HTTP 403: access denied",
+                ),
+                ("example.org", "example.org"),
+            ] {
+                let state = ManualDownloadsState {
+                    rows: vec![ManualDownloadRow {
+                        label: "Example mod".to_string(),
+                        tp_file: String::new(),
+                        from: source.to_string(),
+                        page_url: "https://example.org/mod".to_string(),
+                        status: ManualRowStatus::Waiting,
+                    }],
+                    ..ManualDownloadsState::default()
+                };
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(1100.0, 360.0))
+                    .with_max_steps(12)
+                    .build_state(
+                        move |ctx, fonts_ready| {
+                            if !*fonts_ready {
+                                crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
+                                *fonts_ready = true;
+                                ctx.request_repaint();
+                                return;
+                            }
+                            ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
+                                palette,
+                            ));
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                let _ = render(ui, palette, &state, egui::Frame::NONE, None);
+                            });
+                        },
+                        false,
+                    );
+                harness.run_steps(3);
+                for expected in ["waiting", "Open page", "Pick file…", label] {
+                    let check_bounds = source == pending && expected == label;
+                    let painted = harness.output().shapes.iter().any(|clipped| {
+                        matches!(&clipped.shape, egui::Shape::Text(text)
+                        if text.galley.text() == expected
+                            && (!check_bounds || !text.galley.elided
+                                && clipped.clip_rect.contains_rect(text.visual_bounding_rect())))
+                    });
+                    assert!(painted, "missing or clipped text {expected:?}");
+                }
+                let before_hover = harness.query_all_by_label(source).count();
+                harness.get_by_label(label).hover();
+                harness.run_steps(4);
+                assert_eq!(harness.query_all_by_label(source).count(), before_hover + 1);
+                if source == pending
+                    && let Some(output) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR")
+                {
+                    let output = std::path::PathBuf::from(output);
+                    std::fs::create_dir_all(&output).unwrap();
+                    harness
+                        .render()
+                        .unwrap()
+                        .save(output.join(format!("source-check-error-{theme}.png")))
+                        .unwrap();
+                }
+            }
+        }
+    }
 
     #[test]
     fn watching_line_copy_with_and_without_folder() {

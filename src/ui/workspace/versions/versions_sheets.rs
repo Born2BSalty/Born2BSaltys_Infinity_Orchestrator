@@ -257,7 +257,10 @@ pub(crate) fn seed_source_form_from_fork(
         name: name.to_string(),
         source_id: source_fork.owner_login.clone(),
         source_label: source_fork.owner_login.clone(),
-        github: Some(source_fork.full_name.clone()),
+        github: (source_fork.provider == crate::app::mod_downloads::RepositoryProvider::GitHub)
+            .then(|| source_fork.full_name.clone()),
+        gitlab: (source_fork.provider == crate::app::mod_downloads::RepositoryProvider::GitLab)
+            .then(|| source_fork.full_name.clone()),
         branch: Some(source_fork.default_branch.clone()),
         ..ModDownloadSource::default()
     };
@@ -481,14 +484,15 @@ fn render_edit_source_body(
         category_options: &env.categories,
     };
     let outcome = versions_form::render(ctx, ui, palette, form, &form_env);
-    outcome
-        .request_release_list
-        .map(|repo| Step2Action::RequestReleaseList { repo })
+    outcome.request_release_list.and_then(|repo| {
+        crate::app::github_release_list::source_form_provider(form)
+            .map(|provider| Step2Action::RequestReleaseList { repo, provider })
+    })
 }
 
 fn missing_field_message(form: &SourceForm) -> Option<String> {
     match form.kind {
-        SourceKind::GitHub => form
+        SourceKind::GitHub | SourceKind::GitLab => form
             .repo
             .trim()
             .is_empty()
@@ -605,8 +609,8 @@ pub(crate) fn render_forks_with_backdrop(
                         palette,
                         "Forks",
                         &header_mod_label(
-                            &step2.mod_download_forks_popup_tp2,
-                            &step2.mod_download_forks_popup_label,
+                            &step2.mod_download_forks_popup_target.tp2,
+                            &step2.mod_download_forks_popup_target.label,
                         ),
                         outcome,
                     );
@@ -691,8 +695,8 @@ fn render_forks_list(
                     ui,
                     palette,
                     fork,
-                    &step2.mod_download_forks_popup_tp2,
-                    &step2.mod_download_forks_popup_label,
+                    &step2.mod_download_forks_popup_target.tp2,
+                    &step2.mod_download_forks_popup_target.label,
                     outcome,
                 );
             }
@@ -701,7 +705,7 @@ fn render_forks_list(
     forks_note(
         ui,
         palette,
-        "GitHub lists direct forks only. Add a fork it misses as a new source.",
+        "Only direct forks are listed. Add a fork it misses as a new source.",
         12.0,
     );
 }

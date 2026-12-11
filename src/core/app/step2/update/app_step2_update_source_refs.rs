@@ -26,6 +26,8 @@ pub(crate) struct ModSourceRefsFile {
     pub(crate) sources: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) archives: BTreeMap<String, InstalledArchiveRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) resolved_repositories: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -89,7 +91,17 @@ pub(crate) struct InstalledRecord {
     pub(crate) tp2: String,
     pub(crate) source_id: Option<String>,
     pub(crate) source_ref: Option<String>,
+    pub(crate) resolved_repository: Option<String>,
     pub(crate) archive: Option<InstalledArchiveRecord>,
+}
+
+pub(crate) fn canonical_resolved_repository(value: &str) -> Option<String> {
+    if !value.starts_with("https://gitlab.com/") {
+        return None;
+    }
+    crate::app::mod_downloads::normalize_gitlab_repository(value)
+        .ok()
+        .map(|repo| format!("https://gitlab.com/{repo}"))
 }
 
 fn normalized_mods_folder(mods_folder: &str) -> String {
@@ -133,12 +145,30 @@ fn save_refs_file_at(target: &Path, refs: &ModSourceRefsFile) -> io::Result<()> 
 
 fn insert_record(refs: &mut ModSourceRefsFile, record: &InstalledRecord) {
     let key = normalize_mod_download_tp2(&record.tp2);
-    if let Some(source_ref) = &record.source_ref {
-        refs.refs.insert(key.clone(), source_ref.trim().to_string());
+    match record.source_ref.as_deref().map(str::trim) {
+        Some("") => {
+            refs.refs.remove(&key);
+        }
+        Some(source_ref) => {
+            refs.refs.insert(key.clone(), source_ref.to_string());
+        }
+        None => {}
     }
     if let Some(source_id) = &record.source_id {
         refs.sources
             .insert(key.clone(), source_id.trim().to_string());
+    }
+    match record
+        .resolved_repository
+        .as_deref()
+        .and_then(canonical_resolved_repository)
+    {
+        Some(repository) => {
+            refs.resolved_repositories.insert(key.clone(), repository);
+        }
+        None => {
+            refs.resolved_repositories.remove(&key);
+        }
     }
     if let Some(archive) = &record.archive {
         refs.archives.insert(key, archive.clone());
@@ -290,6 +320,17 @@ impl InstalledRefLookup {
     }
 
     #[must_use]
+    pub(crate) fn source_context(&self, tp2: &str) -> Option<(String, String, Option<String>)> {
+        let key = normalize_mod_download_tp2(tp2);
+        let winner = self.winner(&key);
+        Some((
+            winner.sources.get(&key)?.clone(),
+            winner.refs.get(&key)?.clone(),
+            winner.resolved_repositories.get(&key).cloned(),
+        ))
+    }
+
+    #[must_use]
     pub(crate) fn archive(&self, tp2: &str) -> Option<&InstalledArchiveRecord> {
         let key = normalize_mod_download_tp2(tp2);
         self.winner(&key).archives.get(&key)
@@ -368,24 +409,47 @@ fn prune_and_seed_folder_file(
 }
 
 fn retain_present(refs: &mut ModSourceRefsFile, present_tp2s: &BTreeSet<String>) -> usize {
-    let before = refs.refs.len() + refs.sources.len() + refs.archives.len();
+    let before = refs.refs.len()
+        + refs.sources.len()
+        + refs.archives.len()
+        + refs.resolved_repositories.len();
     refs.refs.retain(|tp2, _| present_tp2s.contains(tp2));
     refs.sources.retain(|tp2, _| present_tp2s.contains(tp2));
     refs.archives.retain(|tp2, _| present_tp2s.contains(tp2));
-    before.saturating_sub(refs.refs.len() + refs.sources.len() + refs.archives.len())
+    refs.resolved_repositories
+        .retain(|tp2, _| present_tp2s.contains(tp2));
+    before.saturating_sub(
+        refs.refs.len()
+            + refs.sources.len()
+            + refs.archives.len()
+            + refs.resolved_repositories.len(),
+    )
 }
 
 fn seed_missing(folder: &mut ModSourceRefsFile, list: &ModSourceRefsFile) -> usize {
     let mut added = 0;
-    for (tp2, archive) in &list.archives {
+    let keys = list
+        .archives
+        .keys()
+        .chain(list.resolved_repositories.keys())
+        .collect::<BTreeSet<_>>();
+    for tp2 in keys {
         if folder.refs.contains_key(tp2)
             || folder.sources.contains_key(tp2)
             || folder.archives.contains_key(tp2)
+            || folder.resolved_repositories.contains_key(tp2)
         {
             continue;
         }
-        folder.archives.insert(tp2.clone(), archive.clone());
-        added += 1;
+        if let Some(archive) = list.archives.get(tp2) {
+            folder.archives.insert(tp2.clone(), archive.clone());
+            added += 1;
+        }
+        added += seed_value(
+            &mut folder.resolved_repositories,
+            &list.resolved_repositories,
+            tp2,
+        );
         added += seed_value(&mut folder.sources, &list.sources, tp2);
         added += seed_value(&mut folder.refs, &list.refs, tp2);
     }
@@ -508,6 +572,7 @@ mod tests {
 
     fn installed(tp2: &str) -> InstalledRecord {
         InstalledRecord {
+            resolved_repository: None,
             tp2: tp2.to_string(),
             source_id: None,
             source_ref: None,
@@ -586,6 +651,37 @@ mod tests {
                 .join(MODS_FOLDER_REFS_DIR_NAME)
                 .join(format!("{}.toml", mods_folder_key(r"C:\Games\Mods")))
         );
+    }
+
+    #[test]
+    fn empty_installed_ref_clears_the_recorded_ref_in_both_files() {
+        let root = FolderRefsRoot::new();
+        let label = root.dir("mods").to_string_lossy().into_owned();
+        let targets = RefsTargets {
+            list: root.0.join("list").join(MOD_SOURCE_REFS_FILE_NAME),
+            ..root.folder_targets(&label)
+        };
+        let folder_path = targets.folder.clone().unwrap();
+        save_installed_records(&[full_record("Alpha/Alpha.tp2", "v1.0", "aa")], &targets).unwrap();
+
+        let cleared_ref = InstalledRecord {
+            source_id: Some("chosen".to_string()),
+            source_ref: Some(String::new()),
+            archive: Some(record("alpha3.zip", 3, "a3")),
+            ..installed("Alpha/Alpha.tp2")
+        };
+        save_installed_records(&[cleared_ref], &targets).unwrap();
+
+        let key = normalize_mod_download_tp2("Alpha/Alpha.tp2");
+        for path in [&targets.list, &folder_path] {
+            let loaded = load_refs_file_at(path);
+            assert_eq!(loaded.refs.get(&key), None);
+            assert_eq!(loaded.sources.get(&key).map(String::as_str), Some("chosen"));
+            assert_eq!(
+                loaded.archives.get(&key),
+                Some(&record("alpha3.zip", 3, "a3"))
+            );
+        }
     }
 
     #[test]
@@ -1117,5 +1213,159 @@ mod tests {
             install_ctx_path, per_refs,
             "install context path is the per-modlist file"
         );
+    }
+}
+
+#[cfg(test)]
+mod gitlab_gl5_tests {
+    use super::*;
+    use crate::app::app_step2_update_download::gitlab_gl5_tests::Root;
+
+    fn item(tp2: &str, repository: Option<&str>) -> InstalledRecord {
+        InstalledRecord {
+            tp2: tp2.to_string(),
+            source_id: Some("kept-id".to_string()),
+            source_ref: Some("v1/Case".to_string()),
+            resolved_repository: repository.map(str::to_string),
+            archive: None,
+        }
+    }
+
+    #[test]
+    fn gitlab_actual_refs_save_reload_replacement_and_unrelated_writes_keep_identity() {
+        let root = Root::new();
+        let targets = RefsTargets {
+            list: root.0.join("list.toml"),
+            folder: Some(root.0.join("folder.toml")),
+            folder_label: Some("owned-mods".to_string()),
+        };
+        let repository = "https://gitlab.com/Other/Sub/Mod";
+        save_installed_records(&[item("Mod/setup-Mod.tp2", Some(repository))], &targets).unwrap();
+        save_installed_records(&[item("sibling", None)], &targets).unwrap();
+        for path in [&targets.list, targets.folder.as_ref().unwrap()] {
+            let file = load_refs_file_at(path);
+            assert!(file.archives.is_empty());
+            assert_eq!(
+                file.resolved_repositories.get("mod").map(String::as_str),
+                Some(repository)
+            );
+            assert_eq!(file.sources.get("mod").map(String::as_str), Some("kept-id"));
+            assert_eq!(file.refs.get("mod").map(String::as_str), Some("v1/Case"));
+        }
+        save_installed_records(&[item("mod", None)], &targets).unwrap();
+        assert!(
+            load_refs_file_at(&targets.list)
+                .resolved_repositories
+                .is_empty()
+        );
+        assert!(
+            load_refs_file_at(targets.folder.as_ref().unwrap())
+                .resolved_repositories
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn gitlab_actual_same_winner_context_and_equal_release_repository_policy() {
+        use crate::app::app_step2_update_policy::{
+            source_ref_is_update_with_repository, source_ref_matches_with_repository,
+        };
+        for folder_repository in [None, Some("https://gitlab.com/Folder/Chosen")] {
+            let mut list = ModSourceRefsFile::default();
+            insert_record(
+                &mut list,
+                &item("mod", Some("https://gitlab.com/List/Chosen")),
+            );
+            let mut folder = ModSourceRefsFile::default();
+            insert_record(&mut folder, &item("mod", folder_repository));
+            let lookup = InstalledRefLookup::from_files(Some(folder), list);
+            assert_eq!(
+                lookup.source_context("mod"),
+                Some((
+                    "kept-id".to_string(),
+                    "v1/Case".to_string(),
+                    folder_repository.map(str::to_string)
+                ))
+            );
+            assert!(!source_ref_matches_with_repository(
+                &lookup,
+                "mod",
+                "kept-id",
+                "v1/Case",
+                Some("https://gitlab.com/List/Chosen")
+            ));
+            assert!(source_ref_is_update_with_repository(
+                &lookup,
+                "mod",
+                "kept-id",
+                "v1/Case",
+                Some("https://gitlab.com/List/Chosen")
+            ));
+            assert!(!source_ref_is_update_with_repository(
+                &lookup,
+                "mod",
+                "other-id",
+                "v1/Case",
+                Some("https://gitlab.com/List/Chosen")
+            ));
+            if let Some(repository) = folder_repository {
+                assert!(source_ref_matches_with_repository(
+                    &lookup,
+                    "mod",
+                    "kept-id",
+                    "v1/Case",
+                    Some(repository)
+                ));
+                assert!(!source_ref_matches_with_repository(
+                    &lookup,
+                    "mod",
+                    "kept-id",
+                    "v1/case",
+                    Some(repository)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn gitlab_actual_disk_prune_and_archive_independent_seed_preserve_owner() {
+        let root = Root::new();
+        let list = root.0.join("list.toml");
+        let targets = RefsTargets {
+            list: list.clone(),
+            folder: None,
+            folder_label: None,
+        };
+        save_installed_records(
+            &[
+                item("mod", Some("https://gitlab.com/Other/Mod")),
+                item("removed", Some("https://gitlab.com/Other/Removed")),
+            ],
+            &targets,
+        )
+        .unwrap();
+        let present = BTreeSet::from(["mod".to_string()]);
+        let (removed, loaded) = prune_list_file(&list, &present).unwrap();
+        assert_eq!(removed, 3);
+        assert_eq!(loaded.resolved_repositories.len(), 1);
+        let folder_path = root.0.join("folder.toml");
+        prune_and_seed_folder_file(&folder_path, "owned", &loaded, &present).unwrap();
+        let folder = load_refs_file_at(&folder_path);
+        assert!(folder.archives.is_empty());
+        assert_eq!(folder.resolved_repositories, loaded.resolved_repositories);
+        assert_eq!(folder.sources, loaded.sources);
+        assert_eq!(folder.refs, loaded.refs);
+        let mut winner = ModSourceRefsFile::default();
+        insert_record(&mut winner, &item("mod", None));
+        assert_eq!(seed_missing(&mut winner, &loaded), 0);
+        assert!(winner.resolved_repositories.is_empty());
+    }
+
+    #[test]
+    fn gitlab_absent_provenance_preserves_exact_legacy_serialization() {
+        let legacy = "[refs]\nmod = \"v1\"\n\n[sources]\nmod = \"main\"\n";
+        let parsed = parse_refs_file_text(legacy);
+        assert!(parsed.resolved_repositories.is_empty());
+        assert_eq!(toml::to_string_pretty(&parsed).unwrap(), legacy);
     }
 }

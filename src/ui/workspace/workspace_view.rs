@@ -7,6 +7,7 @@ use eframe::egui;
 
 use crate::ui::orchestrator::nav_destination::NavDestination;
 use crate::ui::orchestrator::orchestrator_app::OrchestratorApp;
+use crate::ui::orchestrator::page_router;
 use crate::ui::workspace::state_workspace::WorkspaceStep;
 use crate::ui::workspace::{
     workspace_header, workspace_hint_line, workspace_nav_bar, workspace_progress_bar,
@@ -28,23 +29,18 @@ pub fn render(
     workspace_progress_bar::render(ui, palette, &orchestrator.workspace_view);
 
     let current = orchestrator.workspace_view.current_step;
-    workspace_hint_line::render(ui, palette, current);
-
-    let nav_reserve = 84.0;
-    let avail_h = ui.available_height();
-    let body_h = (avail_h - nav_reserve).max(0.0);
-    ui.allocate_ui(egui::vec2(ui.available_width(), body_h), |ui| {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                workspace_step_router::render(ui, orchestrator);
-            });
+    render_step_body(ui, palette, current, |ui| {
+        workspace_step_router::render(ui, orchestrator);
     });
 
     enforce_mod_language_rescan_gate(orchestrator);
+    let pending_start = orchestrator.workspace_destination_prep_rx.is_some()
+        || orchestrator.step5_prep_rx.is_some()
+        || orchestrator.step5_pending_start.is_some();
     let disable_prev = orchestrator.workspace_view.install_complete
-        || orchestrator.wizard_state.step5.install_running
-        || orchestrator.workspace_step5.install_clicked;
+        || page_router::step5_attempt_in_progress(&orchestrator.wizard_state, pending_start)
+        || (orchestrator.workspace_step5.install_clicked
+            && orchestrator.wizard_state.step5.last_cancel_mode == "none");
     let nav_status = nav_status_text(orchestrator, current);
     let outcome =
         workspace_nav_bar::render(ui, palette, current, disable_prev, nav_status.as_deref());
@@ -75,6 +71,23 @@ pub fn render(
             orchestrator.nav = NavDestination::Home;
         }
     }
+}
+
+pub(crate) fn render_step_body<R>(
+    ui: &mut egui::Ui,
+    palette: crate::ui::shared::redesign_tokens::ThemePalette,
+    step: WorkspaceStep,
+    render: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    workspace_hint_line::render(ui, palette, step);
+    let body_h = (ui.available_height() - NAV_BAR_RESERVE_PX).max(0.0);
+    ui.allocate_ui(egui::vec2(ui.available_width(), body_h), |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, render)
+            .inner
+    })
+    .inner
 }
 
 pub(crate) const fn enforce_mod_language_rescan_gate(orchestrator: &mut OrchestratorApp) -> bool {
@@ -232,7 +245,7 @@ fn write_step4_weidu_logs_unconditional(
     Ok(())
 }
 
-pub const NAV_BAR_RESERVE_PX: f32 = 84.0;
+const NAV_BAR_RESERVE_PX: f32 = 84.0;
 
 #[cfg(test)]
 mod tests {

@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Born2BSalty
 
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, io};
 
 use chrono::Local;
 use walkdir::WalkDir;
 
 use crate::app::mod_downloads;
+use crate::mods::{self, CleanupDiagnostic, StagingJob};
 
 use super::super::app_step2_update_source_refs::{InstalledRecord, installed_archive_record};
 use super::plan::Step2UpdateExtractJob;
@@ -39,42 +38,129 @@ fn extract_one_archive_with_context(
     job: &Step2UpdateExtractJob,
     restore_configs: bool,
 ) -> Result<(PathBuf, InstalledRecord), String> {
-    let temp_root = temp_extract_root(&job.tp_file);
-    if temp_root.exists() {
-        let _ = fs::remove_dir_all(&temp_root);
-    }
-    fs::create_dir_all(&temp_root).map_err(|err| err.to_string())?;
+    extract_one_archive_with_ops(job, restore_configs, &mut FilesystemPlacement)
+}
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlacementOperation {
+    Backup,
+    Rename,
+    CopyDirectory,
+    CopyFile,
+    Config,
+}
+
+trait PlacementOps {
+    fn checkpoint(
+        &mut self,
+        operation: PlacementOperation,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<(), String>;
+}
+
+struct FilesystemPlacement;
+
+impl PlacementOps for FilesystemPlacement {
+    fn checkpoint(
+        &mut self,
+        _operation: PlacementOperation,
+        _source: &Path,
+        _destination: &Path,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn extract_one_archive_with_ops(
+    job: &Step2UpdateExtractJob,
+    restore_configs: bool,
+    ops: &mut impl PlacementOps,
+) -> Result<(PathBuf, InstalledRecord), String> {
+    mods::sweep_and_log(&job.mods_root);
+    let mut staging = StagingJob::create(&job.mods_root, &job.tp_file, &job.archive_path)?;
     let result = (|| {
-        extract_archive(&job.archive_path, &temp_root)?;
+        let format_path = job
+            .logical_archive_name
+            .as_deref()
+            .map_or(job.archive_path.as_path(), Path::new);
+        extract_archive(&job.archive_path, format_path, staging.payload())?;
         let extracted_root = find_extracted_mod_root(
-            &temp_root,
+            staging.payload(),
             &job.tp_file,
             &job.aliases,
             job.subdir_require.as_deref(),
         )?;
         apply_tp2_rename(&extracted_root, job.tp2_rename.as_ref())?;
         let target_root = resolve_target_root(job, &extracted_root)?;
-        replace_mod_root(
+        replace_mod_root_with_ops(
             job.target_root.as_deref(),
             &target_root,
             &extracted_root,
             &job.backup_root,
             &job.backup_version_tag,
+            &mut staging,
+            ops,
         )?;
         if restore_configs {
+            ops.checkpoint(PlacementOperation::Config, &extracted_root, &target_root)?;
             crate::app::modlist_config_files::restore_pending_mod_configs_for_mod(
                 &job.tp_file,
                 job.installed_source_id.as_deref().unwrap_or_default(),
                 &job.aliases,
                 &target_root,
-            )?;
+            )
+            .map_err(|error| {
+                format!(
+                    "restore configuration in installed tree {}: {error}",
+                    target_root.display()
+                )
+            })?;
+        }
+        if let Err(error) = staging.release_recovery() {
+            tracing::warn!(
+                target = "orchestrator",
+                "installed {} at {}; recovery staging {} retained: {error}",
+                job.tp_file,
+                target_root.display(),
+                staging.path().display()
+            );
         }
         Ok((target_root, installed_record(job)))
-    })();
+    })()
+    .map_err(|error: String| {
+        let staging_segment = if staging.is_retained() {
+            format!("; staging {}", staging.path().display())
+        } else {
+            String::new()
+        };
+        format!(
+            "extract/install {} from {} under captured Mods Folder {}{staging_segment}: {error}{}",
+            job.tp_file,
+            job.archive_path.display(),
+            job.mods_root.display(),
+            staging.recovery_diagnostic()
+        )
+    });
+    finish_extraction(result, staging.finish(), &job.tp_file)
+}
 
-    let _ = fs::remove_dir_all(&temp_root);
-    result
+fn finish_extraction<T>(
+    result: Result<T, String>,
+    cleanup: Result<(), CleanupDiagnostic>,
+    identity: &str,
+) -> Result<T, String> {
+    match (result, cleanup) {
+        (Err(primary), Err(cleanup)) => Err(format!("{primary}; cleanup: {cleanup}")),
+        (Ok(value), Err(cleanup)) => {
+            tracing::warn!(
+                target = "orchestrator",
+                "installed {identity}; cleanup: {cleanup}"
+            );
+            Ok(value)
+        }
+        (result, Ok(())) => result,
+    }
 }
 
 fn installed_record(job: &Step2UpdateExtractJob) -> InstalledRecord {
@@ -87,6 +173,9 @@ fn installed_record(job: &Step2UpdateExtractJob) -> InstalledRecord {
             );
         })
         .ok();
+    if let (Some(archive), Some(logical_name)) = (&mut archive, &job.logical_archive_name) {
+        archive.name.clone_from(logical_name);
+    }
     if let (Some(archive), Some(remote)) = (archive.as_mut(), job.remote_file.as_ref())
         && remote.size.is_none_or(|size| size == archive.size)
     {
@@ -97,6 +186,7 @@ fn installed_record(job: &Step2UpdateExtractJob) -> InstalledRecord {
         tp2: job.tp_file.clone(),
         source_id: job.installed_source_id.clone(),
         source_ref: job.installed_source_ref.clone(),
+        resolved_repository: job.resolved_repository.clone(),
         archive,
     }
 }
@@ -112,32 +202,20 @@ fn resolve_target_root(
     Ok(job.mods_root.join(folder_name))
 }
 
-fn extract_archive(archive_path: &Path, out_dir: &Path) -> Result<(), String> {
-    if zip_extract::is_zip_archive(archive_path) {
+fn extract_archive(archive_path: &Path, format_path: &Path, out_dir: &Path) -> Result<(), String> {
+    if zip_extract::is_zip_archive(format_path) {
         return zip_extract::extract_zip_archive(archive_path, out_dir);
     }
-    if tar_gz_extract::is_tar_gz_archive(archive_path) {
+    if tar_gz_extract::is_tar_gz_archive(format_path) {
         return tar_gz_extract::extract_tar_gz_archive(archive_path, out_dir);
     }
-    if seven_zip_extract::is_seven_zip_archive(archive_path) {
+    if seven_zip_extract::is_seven_zip_archive(format_path) {
         return seven_zip_extract::extract_seven_zip_archive(archive_path, out_dir);
     }
-    if rar_extract::is_rar_archive(archive_path) {
+    if rar_extract::is_rar_archive(format_path) {
         return rar_extract::extract_rar_archive(archive_path, out_dir);
     }
     Err("unsupported archive format (only .zip, .tar.gz, .7z, and .rar supported)".to_string())
-}
-
-fn temp_extract_root(tp_file: &str) -> PathBuf {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!(
-        "bio_step2_update_{}_{}_{}",
-        std::process::id(),
-        ts,
-        mod_downloads::normalize_mod_download_tp2(tp_file)
-    ))
 }
 
 fn find_extracted_mod_root(
@@ -353,29 +431,113 @@ fn find_tp2_rename_source(extracted_root: &Path, from: &str) -> Option<PathBuf> 
     None
 }
 
-fn replace_mod_root(
+fn replace_mod_root_with_ops(
     existing_root: Option<&Path>,
     target_root: &Path,
     extracted_root: &Path,
     backup_root: &Path,
     backup_version_tag: &str,
+    staging: &mut StagingJob,
+    ops: &mut impl PlacementOps,
 ) -> Result<(), String> {
-    if let Some(existing_root) = existing_root
-        && existing_root != target_root
-    {
-        backup_existing_mod_root(existing_root, backup_root, backup_version_tag)?;
+    if let Some(existing_root) = existing_root {
+        staging.validate_replacement_candidate(existing_root)?;
     }
-    if target_root.exists() {
-        backup_existing_mod_root(target_root, backup_root, backup_version_tag)?;
-    }
-    move_dir_or_copy(extracted_root, target_root).map_err(|err| err.to_string())
+    staging.validate_replacement_candidate(target_root)?;
+    staging.validate_promotion_source(extracted_root)?;
+    staging.retain(&format!(
+        "original={existing_root:?}; target={}; extracted={}; backup_root={}",
+        target_root.display(),
+        extracted_root.display(),
+        backup_root.display()
+    ))?;
+    let mut backups = Vec::new();
+    let mut promotion_started = false;
+    let result = (|| {
+        if let Some(existing_root) = existing_root
+            && existing_root != target_root
+            && existing_root.try_exists().map_err(|error| {
+                format!("inspect existing mod {}: {error}", existing_root.display())
+            })?
+        {
+            backup_and_record(
+                existing_root,
+                backup_root,
+                backup_version_tag,
+                staging,
+                ops,
+                &mut backups,
+            )?;
+        }
+        if fs::symlink_metadata(target_root).is_ok() {
+            backup_and_record(
+                target_root,
+                backup_root,
+                backup_version_tag,
+                staging,
+                ops,
+                &mut backups,
+            )?;
+        }
+        rename_or_copy(
+            extracted_root,
+            target_root,
+            staging,
+            ops,
+            &mut promotion_started,
+        )?;
+        staging.record_recovery(&format!(
+            "promoted installed tree={}",
+            target_root.display()
+        ))
+    })();
+    let disk_changed = promotion_started || !backups.is_empty();
+    result.map_err(|error| {
+        if !disk_changed {
+            match staging.drop_retention() {
+                Ok(()) => {
+                    return format!(
+                        "{error}; nothing changed on disk; final Mods destination={}",
+                        target_root.display()
+                    );
+                }
+                Err(drop_error) => tracing::warn!(
+                    target = "orchestrator",
+                    "placement changed nothing; staging {} still retained: {drop_error}",
+                    staging.path().display()
+                ),
+            }
+        }
+        format!("{error}; recovery staging={}; extracted={}; final Mods destination={}; completed backups={backups:?}", staging.path().display(), extracted_root.display(), target_root.display())
+    })
+}
+
+fn backup_and_record(
+    root: &Path,
+    backup_root: &Path,
+    tag: &str,
+    staging: &StagingJob,
+    ops: &mut impl PlacementOps,
+    backups: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    staging.validate_replacement_candidate(root)?;
+    let backup = backup_existing_mod_root(root, backup_root, tag, staging, ops)?;
+    let recorded = staging.record_recovery(&format!(
+        "completed backup {} -> {}",
+        root.display(),
+        backup.display()
+    ));
+    backups.push(backup);
+    recorded
 }
 
 fn backup_existing_mod_root(
     root: &Path,
     backup_root: &Path,
     backup_version_tag: &str,
-) -> Result<(), String> {
+    staging: &StagingJob,
+    ops: &mut impl PlacementOps,
+) -> Result<PathBuf, String> {
     let parent = root
         .parent()
         .ok_or_else(|| "current mod folder has no parent".to_string())?;
@@ -389,9 +551,60 @@ fn backup_existing_mod_root(
     );
     let version_or_ref = sanitize_backup_name_part(backup_version_tag);
     let ts = Local::now().format("%Y-%m-%d_%H-%M-%S");
-    let backup = backup_root.join(format!("{name}__{version_or_ref}__{ts}"));
-    fs::create_dir_all(backup_root).map_err(|err| err.to_string())?;
-    fs::rename(root, &backup).map_err(|err| err.to_string())
+    for suffix in 0..64 {
+        let suffix = if suffix == 0 {
+            String::new()
+        } else {
+            format!("__{suffix}")
+        };
+        let backup = backup_root.join(format!("{name}__{version_or_ref}__{ts}{suffix}"));
+        if backup_candidate_occupied(&backup)? {
+            continue;
+        }
+        staging.validate_replacement_candidate(root)?;
+        staging.validate_replacement_candidate(&backup)?;
+        ops.checkpoint(PlacementOperation::Backup, root, &backup)?;
+        staging.validate_replacement_candidate(root)?;
+        staging.validate_replacement_candidate(&backup)?;
+        fs::create_dir_all(backup_root)
+            .map_err(|error| format!("create backup root {}: {error}", backup_root.display()))?;
+        staging.validate_replacement_candidate(root)?;
+        staging.validate_replacement_candidate(&backup)?;
+        if backup_candidate_occupied(&backup)? {
+            continue;
+        }
+        match fs::rename(root, &backup) {
+            Ok(()) => return Ok(backup),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
+                ) && backup_candidate_occupied(&backup)? => {}
+            Err(error) => {
+                return Err(format!(
+                    "backup mod {} -> {}: {error}",
+                    root.display(),
+                    backup.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "backup candidate collision retry exhausted for {} under {}",
+        root.display(),
+        backup_root.display()
+    ))
+}
+
+fn backup_candidate_occupied(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "inspect backup candidate {}: {error}",
+            path.display()
+        )),
+    }
 }
 
 fn sanitize_backup_name_part(value: &str) -> String {
@@ -420,30 +633,233 @@ fn same_windows_drive(left: &Path, right: &Path) -> bool {
         .is_none_or(|(left, right)| !left.ends_with(':') || left.eq_ignore_ascii_case(right))
 }
 
-fn move_dir_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
-    if matches!(fs::rename(src, dst), Ok(())) {
-        Ok(())
-    } else {
-        copy_dir_all(src, dst)?;
-        fs::remove_dir_all(src)
+fn rename_or_copy(
+    src: &Path,
+    dst: &Path,
+    staging: &StagingJob,
+    ops: &mut impl PlacementOps,
+    disk_changed: &mut bool,
+) -> Result<(), String> {
+    staging.validate_replacement_candidate(dst)?;
+    staging.validate_promotion_source(src)?;
+    require_absent_target(dst)?;
+    let checkpoint = ops.checkpoint(PlacementOperation::Rename, src, dst);
+    staging.validate_replacement_candidate(dst)?;
+    staging.validate_promotion_source(src)?;
+    require_absent_target(dst)?;
+    let renamed = checkpoint.and_then(|()| {
+        fs::rename(src, dst).map_err(|error| {
+            format!(
+                "rename extracted tree {} -> {}: {error}",
+                src.display(),
+                dst.display()
+            )
+        })
+    });
+    let Err(rename_error) = renamed else {
+        *disk_changed = true;
+        return Ok(());
+    };
+    let copied = copy_dir_all(src, dst, staging, ops);
+    *disk_changed = copied.is_ok() || !confirmed_absent(&fs::symlink_metadata(dst));
+    copied.map_err(|error| format!("{error}; initial rename: {rename_error}"))
+}
+
+fn confirmed_absent(probe: &std::io::Result<fs::Metadata>) -> bool {
+    matches!(probe, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn require_absent_target(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "inspect promotion target {}: {error}",
+            path.display()
+        )),
+        Ok(_) => Err(format!(
+            "promotion target already exists; preserve both trees: {}",
+            path.display()
+        )),
     }
 }
 
-fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
+struct CopyDestination<'a> {
+    root: &'a Path,
+    resolved_root: PathBuf,
+}
+
+impl CopyDestination<'_> {
+    fn validate_parent(&self, parent: &Path) -> Result<(), String> {
+        let relative = parent.strip_prefix(self.root).map_err(|_| {
+            format!(
+                "copy parent {} is outside final destination {}",
+                parent.display(),
+                self.root.display()
+            )
+        })?;
+        let mut path = self.root.to_path_buf();
+        require_copy_parent(&path)?;
+        for component in relative.components() {
+            path.push(component);
+            require_copy_parent(&path)?;
+        }
+        let resolved = resolve_copy_destination(parent)?;
+        if resolved != self.resolved_root.join(relative) {
+            return Err(format!("final copy parent changed: {}", parent.display()));
+        }
+        Ok(())
+    }
+}
+
+fn require_copy_parent(path: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("inspect final copy parent {}: {error}", path.display()))?;
+    if !metadata.is_dir() || placement_reparse(&metadata) {
+        return Err(format!(
+            "refusing linked or non-directory final copy parent {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_copy_destination(path: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(path)
+        .map_err(|error| format!("resolve final copy destination {}: {error}", path.display()))
+}
+
+fn copy_dir_all(
+    src: &Path,
+    dst: &Path,
+    staging: &StagingJob,
+    ops: &mut impl PlacementOps,
+) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("final copy destination has no parent: {}", dst.display()))?;
+    let expected_parent = resolve_copy_destination(parent)?;
+    ops.checkpoint(PlacementOperation::CopyDirectory, src, dst)?;
+    staging.validate_replacement_candidate(dst)?;
+    staging.validate_promotion_source(src)?;
+    if resolve_copy_destination(parent)? != expected_parent {
+        return Err(format!("final copy parent changed: {}", parent.display()));
+    }
+    create_copy_directory(src, dst)?;
+    require_copy_parent(dst)?;
+    let resolved_root = resolve_copy_destination(dst)?;
+    if resolved_root.parent() != Some(expected_parent.as_path()) {
+        return Err(format!("final copy destination changed: {}", dst.display()));
+    }
+    let destination = CopyDestination {
+        root: dst,
+        resolved_root,
+    };
+    copy_directory_members(src, dst, src, &destination, staging, ops)
+}
+
+fn create_copy_directory(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir(dst).map_err(|error| {
+        format!(
+            "create final copy directory {} for {}: {error}",
+            dst.display(),
+            src.display()
+        )
+    })
+}
+
+fn copy_directory_members(
+    src: &Path,
+    dst: &Path,
+    source_root: &Path,
+    destination: &CopyDestination<'_>,
+    staging: &StagingJob,
+    ops: &mut impl PlacementOps,
+) -> Result<(), String> {
+    for entry in fs::read_dir(src)
+        .map_err(|error| format!("list placement source {}: {error}", src.display()))?
+    {
+        let entry = entry
+            .map_err(|error| format!("read placement member under {}: {error}", src.display()))?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_all(&from, &to)?;
-        } else if ty.is_file() {
-            fs::copy(&from, &to)?;
+        let relative = from.strip_prefix(source_root).unwrap_or(&from);
+        let metadata = fs::symlink_metadata(&from).map_err(|error| {
+            format!(
+                "inspect placement member {} under {}: {error}",
+                relative.display(),
+                source_root.display()
+            )
+        })?;
+        if placement_reparse(&metadata) {
+            return Err(format!(
+                "refusing linked placement member {} under {}",
+                relative.display(),
+                source_root.display()
+            ));
+        }
+        if metadata.is_dir() {
+            ops.checkpoint(PlacementOperation::CopyDirectory, &from, &to)?;
+            staging.validate_promotion_source(&from)?;
+            destination.validate_parent(dst)?;
+            create_copy_directory(&from, &to)?;
+            copy_directory_members(&from, &to, source_root, destination, staging, ops)?;
+        } else if metadata.is_file() {
+            ops.checkpoint(PlacementOperation::CopyFile, &from, &to)?;
+            staging.validate_promotion_source(src)?;
+            destination.validate_parent(dst)?;
+            copy_placement_file(&from, &to).map_err(|error| {
+                format!(
+                    "copy placement member {} from {} to {}: {error}",
+                    relative.display(),
+                    source_root.display(),
+                    dst.display()
+                )
+            })?;
+        } else {
+            return Err(format!(
+                "unsupported placement member {} under {}",
+                relative.display(),
+                source_root.display()
+            ));
         }
     }
     Ok(())
 }
+
+fn copy_placement_file(source: &Path, destination: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.is_file() || placement_reparse(&metadata) {
+        return Err(io::Error::other(
+            "refusing linked or non-file placement source",
+        ));
+    }
+    let mut source = fs::File::open(source)?;
+    let mut destination = fs::File::create_new(destination)?;
+    io::copy(&mut source, &mut destination)?;
+    destination.set_permissions(metadata.permissions())
+}
+
+fn placement_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+#[cfg(test)]
+#[path = "app_step2_update_extract_archive/backend_tests.rs"]
+mod backend_tests;
+#[cfg(test)]
+#[path = "app_step2_update_extract_archive/placement_tests.rs"]
+mod placement_tests;
+#[cfg(test)]
+#[path = "app_step2_update_extract_archive/staging_tests.rs"]
+mod staging_tests;
 
 #[cfg(test)]
 mod tests {
@@ -492,12 +908,14 @@ mod tests {
         remote_size: Option<u64>,
     ) -> Step2UpdateExtractJob {
         Step2UpdateExtractJob {
+            resolved_repository: None,
             label: "d0questpack".to_string(),
             tp_file: "d0questpack/setup-d0questpack.tp2".to_string(),
             aliases: Vec::new(),
             tp2_rename: None,
             subdir_require: None,
             archive_path: archive_path.to_path_buf(),
+            logical_archive_name: None,
             mods_root: root.0.join("mods"),
             backup_root: root.0.join("backup"),
             target_root: None,
@@ -609,5 +1027,41 @@ mod tests {
         let found = find_extracted_mod_root(&root.0, "d0questpack.tp2", &[], None);
 
         assert_eq!(found, Ok(root.0.join("d0questpack")));
+    }
+}
+
+#[cfg(test)]
+mod gitlab_gl5_tests {
+    use super::*;
+    use crate::app::app_step2_update_download::gitlab_gl5_tests::Root;
+
+    #[test]
+    fn gitlab_installed_identity_survives_missing_archive_facts_and_failed_extract_preserves_old_mod()
+     {
+        let root = Root::new();
+        let outcome = crate::app::app_step2_update_check::alternative_outcome();
+        let asset = crate::app::app_step2_update_check::version_asset(&outcome);
+        let source = crate::app::mod_source_history::source();
+        let job = super::super::plan::build_global_extract_job(
+            &asset,
+            &source,
+            &root.0,
+            &root.0.join("mods"),
+            &root.0.join("backups"),
+            None,
+        );
+        let record = installed_record(&job);
+        assert!(record.archive.is_none());
+        assert_eq!(record.resolved_repository, asset.resolved_repository);
+        assert_eq!(record.source_id.as_deref(), Some("kept-id"));
+        assert_eq!(record.source_ref.as_deref(), Some("v1.2"));
+        fs::create_dir_all(job.mods_root.join("gl5mod")).unwrap();
+        fs::write(job.mods_root.join("gl5mod/gl5mod.tp2"), b"old-mod").unwrap();
+        fs::write(&job.archive_path, b"invalid-zip").unwrap();
+        assert!(extract_one_archive_global(&job).is_err());
+        assert_eq!(
+            fs::read(job.mods_root.join("gl5mod/gl5mod.tp2")).unwrap(),
+            b"old-mod"
+        );
     }
 }

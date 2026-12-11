@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::app::app_step2_log::tracks_imported_logs;
+use crate::install_runtime::registry_transition::count_mods_and_components;
 use crate::registry::operations_rename;
 use crate::registry::share_export::{self, ShareMeta};
 use crate::registry::store_workspace::WorkspaceStore;
@@ -300,6 +302,14 @@ fn render_save_or_share_button(
 }
 
 pub(crate) fn save_draft(orchestrator: &mut OrchestratorApp) {
+    save_draft_with_refresh_policy(orchestrator, false);
+}
+
+pub(crate) fn save_draft_after_weidu_import(orchestrator: &mut OrchestratorApp) {
+    save_draft_with_refresh_policy(orchestrator, true);
+}
+
+fn save_draft_with_refresh_policy(orchestrator: &mut OrchestratorApp, after_weidu_import: bool) {
     let id = orchestrator.workspace_view.modlist_id.clone();
     if id.is_empty() {
         return;
@@ -332,7 +342,17 @@ pub(crate) fn save_draft(orchestrator: &mut OrchestratorApp) {
                 .last_saved_workspaces
                 .insert(id.clone(), extracted);
             write_selection_counts(orchestrator, &id);
-            match rebake_share_code_after_save_draft(orchestrator, &id) {
+            let state = &orchestrator.wizard_state;
+            let waiting_for_logged_components = after_weidu_import
+                && tracks_imported_logs(state)
+                && state.step2.logged_missing_count() > 0
+                && count_mods_and_components(state).1 == 0;
+            let refresh = if waiting_for_logged_components {
+                Ok(())
+            } else {
+                rebake_share_code_after_save_draft(orchestrator, &id)
+            };
+            match refresh {
                 Ok(()) => {
                     orchestrator.workspace_view.save_draft_flash_until =
                         Some(Instant::now() + Duration::from_millis(SAVE_FLASH_MS));
@@ -356,9 +376,7 @@ fn write_selection_counts(orchestrator: &mut OrchestratorApp, id: &str) {
     if step2.is_scanning || (step2.bgee_mods.is_empty() && step2.bg2ee_mods.is_empty()) {
         return;
     }
-    let (mods, components) = crate::install_runtime::registry_transition::count_mods_and_components(
-        &orchestrator.wizard_state,
-    );
+    let (mods, components) = count_mods_and_components(&orchestrator.wizard_state);
     let Some(entry) = orchestrator.registry.find_mut(id) else {
         return;
     };

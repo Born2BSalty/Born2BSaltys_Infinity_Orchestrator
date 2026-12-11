@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Born2BSalty
 
+use crate::app::game_authority::GameSlot;
 use crate::app::step5::answer_capture::{CaptureComponentKey, CaptureSession};
+use crate::app::step5::scripted_inputs::InstallModPlan;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::process::{Child, ChildStdin};
@@ -64,6 +66,8 @@ pub struct EmbeddedTerminal {
     scripted_inputs_by_component: HashMap<String, VecDeque<String>>,
     current_component_key: Option<String>,
     current_component_tp2: Option<String>,
+    current_component_slot: Option<GameSlot>,
+    install_mod_plan: InstallModPlan,
     current_component_id: Option<String>,
     current_component_name: Option<String>,
     current_batch: Vec<BatchComponent>,
@@ -103,6 +107,8 @@ impl EmbeddedTerminal {
             scripted_inputs_by_component: HashMap::new(),
             current_component_key: None,
             current_component_tp2: None,
+            current_component_slot: None,
+            install_mod_plan: InstallModPlan::new(),
             current_component_id: None,
             current_component_name: None,
             current_batch: Vec::new(),

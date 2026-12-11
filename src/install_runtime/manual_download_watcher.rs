@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use super::archive_store::valid_hash;
 use super::manual_archive_probe::{ArchiveProbe, is_in_progress_name, probe_archive};
 
 pub enum WatchEvent {
@@ -57,7 +58,7 @@ pub(crate) fn spawn_watch_thread<S: std::hash::BuildHasher + Send + 'static>(
                     };
                     if is_in_progress_name(name)
                         || name.starts_with(".bio-")
-                        || ignored_names.contains(&name.to_lowercase())
+                        || is_ignored_archive(name, &ignored_names)
                     {
                         continue;
                     }
@@ -90,6 +91,23 @@ pub(crate) fn spawn_watch_thread<S: std::hash::BuildHasher + Send + 'static>(
     (rx, alive)
 }
 
+fn is_ignored_archive<S: std::hash::BuildHasher>(
+    name: &str,
+    ignored_names: &HashSet<String, S>,
+) -> bool {
+    let name = name.to_lowercase();
+    ignored_names.contains(&name)
+        || name
+            .strip_suffix(".tar.gz")
+            .map(|stem| (stem, "tar.gz"))
+            .or_else(|| name.rsplit_once('.'))
+            .and_then(|(stem, extension)| {
+                let (logical_stem, hash) = stem.rsplit_once('.')?;
+                valid_hash(hash).then(|| format!("{logical_stem}.{extension}"))
+            })
+            .is_some_and(|logical_name| ignored_names.contains(&logical_name))
+}
+
 #[cfg(test)]
 pub(crate) fn wait_for_thread_exit(alive: &Arc<()>) {
     for _ in 0..150 {
@@ -107,6 +125,7 @@ mod tests {
 
     struct TempRoot {
         path: PathBuf,
+        owned: bool,
     }
 
     impl TempRoot {
@@ -117,14 +136,18 @@ mod tests {
                 std::process::id(),
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ));
-            fs::create_dir_all(&path).unwrap();
-            Self { path }
+            let mut root = Self { path, owned: false };
+            fs::create_dir(&root.path).unwrap();
+            root.owned = true;
+            root
         }
     }
 
     impl Drop for TempRoot {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
+            if self.owned {
+                let _ = fs::remove_dir_all(&self.path);
+            }
         }
     }
 
@@ -273,5 +296,52 @@ mod tests {
         );
         drop(rx);
         wait_for_thread_exit(&alive);
+    }
+
+    #[test]
+    fn watcher_skips_hash_named_automatic_archive_and_reports_manual_archive() {
+        use super::super::archive_store::{hash_file, stored_filename};
+
+        let root = TempRoot::new();
+        let manual_path = root.path.join("Manual.zip");
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("setup-shared.tp2", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        let contents = zip.finish().unwrap().into_inner();
+        fs::write(&manual_path, &contents).unwrap();
+        let hash = hash_file(&manual_path).unwrap();
+        let automatic_name = stored_filename("own.zip", &hash);
+        fs::write(root.path.join(automatic_name), &contents).unwrap();
+
+        let (rx, alive) = spawn_watch_thread(
+            root.path.clone(),
+            HashSet::from([u64::try_from(contents.len()).unwrap()]),
+            HashSet::from(["own.zip".to_string()]),
+            Duration::from_millis(30),
+        );
+        let found = drain_candidates(&rx, Duration::from_secs(1));
+        drop(rx);
+        wait_for_thread_exit(&alive);
+
+        assert_eq!(found, [manual_path]);
+    }
+
+    #[test]
+    fn watcher_matches_hash_names_to_exact_logical_archive_names() {
+        use super::super::archive_store::stored_filename;
+
+        let ignored_names = HashSet::from(["own.tar.gz".to_string()]);
+        let hash = "0123456789abcdef0123456789abcdef";
+        let automatic_name = stored_filename("Own.TAR.GZ", hash);
+        assert!(is_ignored_archive(&automatic_name, &ignored_names));
+        assert!(is_ignored_archive(
+            &format!("own.tar.{hash}.gz"),
+            &ignored_names
+        ));
+        assert!(!is_ignored_archive(
+            &stored_filename("other.tar.gz", hash),
+            &ignored_names
+        ));
+        assert!(!is_ignored_archive("own.invalid.tar.gz", &ignored_names));
     }
 }

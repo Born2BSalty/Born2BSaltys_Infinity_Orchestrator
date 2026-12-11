@@ -823,6 +823,9 @@ mod tests {
 
     fn make_request(asset: Option<&str>) -> Step2UpdateCheckRequest {
         Step2UpdateCheckRequest {
+            provider: Some(crate::app::mod_downloads::RepositoryProvider::GitHub),
+            exact_gitlab: Vec::new(),
+            gitlab_context: None,
             game_tab: String::new(),
             tp_file: String::new(),
             label: String::new(),

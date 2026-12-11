@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::app::github_forks_list::{ForksListState, ForksStatus};
-use crate::app::github_release_list::{CachedRelease, ReleaseListStatus};
 use crate::app::mod_display_name::mod_display_label_with_name;
 use crate::app::mod_downloads::{self, ModDownloadSource, SourceTiers};
 use crate::app::source_form::{self, SourceFormIdentity};
@@ -14,6 +13,7 @@ pub(crate) enum CatalogKind {
     #[default]
     All,
     GitHub,
+    GitLab,
     WeaselMods,
     MorpheusMart,
     DirectArchive,
@@ -23,6 +23,8 @@ impl CatalogKind {
     pub(crate) fn of(source: &ModDownloadSource) -> Self {
         if source.github.is_some() {
             Self::GitHub
+        } else if source.gitlab.is_some() {
+            Self::GitLab
         } else if mod_downloads::source_is_weaselmods_page_url(&source.url) {
             Self::WeaselMods
         } else if mod_downloads::source_is_morpheus_mart_page_url(&source.url) {
@@ -36,6 +38,7 @@ impl CatalogKind {
         match self {
             Self::All => "All",
             Self::GitHub => "GitHub",
+            Self::GitLab => "GitLab",
             Self::WeaselMods => "Weaselmods",
             Self::MorpheusMart => "Morpheus Mart",
             Self::DirectArchive => "Direct archives",
@@ -208,7 +211,9 @@ impl CatalogScreenState {
                             source.aliases.join(" "),
                             source.source_id,
                             source.source_label,
-                            source.github.as_deref().unwrap_or(&source.url),
+                            source
+                                .repository()
+                                .map_or(source.url.as_str(), |(_, repo)| repo),
                             source.categories.join(" ")
                         )
                     }))
@@ -412,22 +417,6 @@ impl CatalogScreenState {
                 self.editor_step2.forks_list.status = ForksStatus::Failed(error);
             }
         }
-        true
-    }
-
-    pub(crate) fn accept_releases(
-        &mut self,
-        repo: &str,
-        result: Result<Vec<CachedRelease>, String>,
-    ) -> bool {
-        let list = &mut self.editor_step2.versions_ui.release_list;
-        if list.repo != repo {
-            return false;
-        }
-        list.status = match result {
-            Ok(releases) => ReleaseListStatus::Ready(releases),
-            Err(error) => ReleaseListStatus::Failed(error),
-        };
         true
     }
 }

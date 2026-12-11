@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Born2BSalty
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -14,7 +14,9 @@ use tracing::warn;
 use crate::app::app_step2_update_download::archive_file_name;
 use crate::app::state::Step2UpdateAsset;
 use crate::install_runtime::archive_skip::{HASH_CACHE_FILENAME, SkipSummary};
-use crate::install_runtime::archive_store;
+use crate::install_runtime::archive_store::{
+    self, ArchiveIndex, InstallArchiveLock, ResolvedArchive,
+};
 use crate::registry::share_export::ArchiveMeta;
 
 pub const HASH_POOL_SIZE: usize = 10;
@@ -35,6 +37,7 @@ pub enum ArchiveSkipEvent {
     Finished {
         summary: SkipSummary,
         skipped_indices: Vec<usize>,
+        resolved: Vec<(usize, Step2UpdateAsset, ResolvedArchive)>,
     },
 }
 
@@ -74,15 +77,7 @@ impl AsyncCacheFile {
 
     fn save(&self, archive_dir: &Path) {
         let p = archive_dir.join(HASH_CACHE_FILENAME);
-        let tmp = p.with_extension("json.tmp");
-        let json = match serde_json::to_string_pretty(self) {
-            Ok(j) => j,
-            Err(err) => {
-                warn!(target = "orchestrator", "serialize hash cache: {err}");
-                return;
-            }
-        };
-        if let Err(err) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &p)) {
+        if let Err(err) = archive_store::save_json(&p, self) {
             warn!(
                 target = "orchestrator",
                 "persist hash cache {}: {err} (non-fatal — re-hash accelerator only)",
@@ -126,8 +121,8 @@ impl AsyncCacheFile {
 }
 
 fn file_size_mtime(path: &Path) -> Option<(u64, Option<u128>)> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
         return None;
     }
     let size = meta.len();
@@ -150,36 +145,40 @@ fn is_sidecar(path: &Path) -> bool {
     ) || path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
-}
-
-fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if dst.exists() {
-        let _ = std::fs::remove_file(dst);
-    }
-    match std::fs::hard_link(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => std::fs::copy(src, dst).map(|_| ()),
-    }
+        .is_some_and(|e| e.eq_ignore_ascii_case("tmp") || e.eq_ignore_ascii_case("part"))
 }
 
 type CandidateMeta = (PathBuf, u64, Option<u128>);
 
 type CacheWrite = (PathBuf, u64, Option<u128>, String);
 
-type AssetRecord = (usize, bool, Step2UpdateAsset);
+type AssetRecord = (usize, Option<ResolvedArchive>);
+type HashMatches = HashMap<String, Vec<PathBuf>>;
 
 #[must_use]
 pub fn start_async_archive_skip(
     state_snapshot: AsyncSkipInput,
     expected: Vec<ArchiveMeta>,
 ) -> Receiver<ArchiveSkipEvent> {
+    start_archive_skip(state_snapshot, expected, None)
+}
+
+pub(crate) fn start_install_archive_skip(
+    state_snapshot: AsyncSkipInput,
+    expected: Vec<ArchiveMeta>,
+    destination: String,
+) -> Receiver<ArchiveSkipEvent> {
+    start_archive_skip(state_snapshot, expected, Some(destination))
+}
+
+fn start_archive_skip(
+    state_snapshot: AsyncSkipInput,
+    expected: Vec<ArchiveMeta>,
+    destination: Option<String>,
+) -> Receiver<ArchiveSkipEvent> {
     let (tx, rx) = mpsc::channel::<ArchiveSkipEvent>();
     thread::spawn(move || {
-        run_async_archive_skip(state_snapshot, &expected, &tx);
+        run_async_archive_skip(state_snapshot, &expected, destination.as_deref(), &tx);
     });
     rx
 }
@@ -187,6 +186,7 @@ pub fn start_async_archive_skip(
 fn run_async_archive_skip(
     input: AsyncSkipInput,
     expected: &[ArchiveMeta],
+    destination: Option<&str>,
     tx: &Sender<ArchiveSkipEvent>,
 ) {
     let AsyncSkipInput {
@@ -207,11 +207,13 @@ fn run_async_archive_skip(
         let _ = tx.send(ArchiveSkipEvent::Finished {
             summary,
             skipped_indices: Vec::new(),
+            resolved: Vec::new(),
         });
         return;
     }
 
-    if expected.is_empty() {
+    let lock = destination.map_or_default(InstallArchiveLock::load);
+    if expected.is_empty() && lock.resolved.is_empty() {
         emit_always_download(&assets, tx);
         return;
     }
@@ -221,21 +223,37 @@ fn run_async_archive_skip(
         .map(|m| (m.name.clone(), m.clone()))
         .collect();
     let wanted_sizes: std::collections::HashSet<u64> = expected.iter().map(|m| m.size).collect();
-    let wanted_hashes: std::collections::HashSet<String> =
-        expected.iter().map(|m| m.hash.clone()).collect();
+    let wanted_hashes: std::collections::HashSet<String> = expected
+        .iter()
+        .map(|m| m.hash.to_ascii_lowercase())
+        .collect();
 
     let candidate_paths = enumerate_candidates(&archive_dir, &wanted_sizes);
     let candidate_count = candidate_paths.len();
     let (present_by_hash, cache_writes, cache_hits) =
         hash_candidates_parallel(&archive_dir, candidate_paths, &wanted_hashes);
-    let recs = decide_per_asset_parallel(assets, by_name.clone(), present_by_hash, archive_dir, tx);
-    let (summary, skipped_indices) = build_summary(&recs, &by_name, candidate_count, cache_hits);
+    let index = ArchiveIndex::load(&archive_dir);
+    let reuse = ArchiveReuse {
+        archive_dir: &archive_dir,
+        expected: &by_name,
+        present: &present_by_hash,
+        lock: &lock,
+        index: &index,
+        ambiguous: archive_store::ambiguous_archive_names(&assets),
+    };
+    let recs = decide_per_asset_parallel(&assets, &reuse, tx);
+    let (summary, skipped_indices) =
+        build_summary(&recs, &assets, &reuse, candidate_count, cache_hits);
 
     drop(cache_writes);
 
     let _ = tx.send(ArchiveSkipEvent::Finished {
         summary,
         skipped_indices,
+        resolved: recs
+            .into_iter()
+            .filter_map(|(i, result)| result.map(|archive| (i, assets[i].clone(), archive)))
+            .collect(),
     });
 }
 
@@ -256,6 +274,7 @@ fn emit_always_download(assets: &[Step2UpdateAsset], tx: &Sender<ArchiveSkipEven
     let _ = tx.send(ArchiveSkipEvent::Finished {
         summary,
         skipped_indices: Vec::new(),
+        resolved: Vec::new(),
     });
 }
 
@@ -287,14 +306,13 @@ fn hash_candidates_parallel(
     archive_dir: &Path,
     candidate_paths: Vec<CandidateMeta>,
     wanted_hashes: &std::collections::HashSet<String>,
-) -> (HashMap<String, PathBuf>, Vec<CacheWrite>, usize) {
+) -> (HashMatches, Vec<CacheWrite>, usize) {
     let cache_at_entry = AsyncCacheFile::load(archive_dir);
     let candidate_paths = Arc::new(candidate_paths);
     let cache_at_entry = Arc::new(cache_at_entry);
     let wanted_hashes_arc = Arc::new(wanted_hashes.clone());
     let next_candidate = Arc::new(AtomicUsize::new(0));
-    let present_by_hash: Arc<Mutex<HashMap<String, PathBuf>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let present_by_hash: Arc<Mutex<HashMatches>> = Arc::new(Mutex::new(HashMap::new()));
     let cache_writes: Arc<Mutex<Vec<CacheWrite>>> = Arc::new(Mutex::new(Vec::new()));
     let cache_hits = Arc::new(AtomicUsize::new(0));
 
@@ -349,7 +367,7 @@ fn hash_candidates_worker(
     cache_at_entry: &AsyncCacheFile,
     wanted_hashes: &std::collections::HashSet<String>,
     next_candidate: &AtomicUsize,
-    present_by_hash: &Mutex<HashMap<String, PathBuf>>,
+    present_by_hash: &Mutex<HashMatches>,
     cache_writes: &Mutex<Vec<CacheWrite>>,
     cache_hits: &AtomicUsize,
 ) {
@@ -390,130 +408,106 @@ fn hash_candidates_worker(
                 .lock()
                 .expect("present_by_hash mutex")
                 .entry(hash)
-                .or_insert_with(|| path.clone());
+                .or_default()
+                .push(path.clone());
         }
+    }
+}
+
+struct ArchiveReuse<'a> {
+    archive_dir: &'a Path,
+    expected: &'a HashMap<String, ArchiveMeta>,
+    present: &'a HashMatches,
+    lock: &'a InstallArchiveLock,
+    index: &'a ArchiveIndex,
+    ambiguous: BTreeSet<String>,
+}
+
+impl ArchiveReuse<'_> {
+    fn resolve(&self, name: &str) -> Option<ResolvedArchive> {
+        if self.ambiguous.contains(name) {
+            return None;
+        }
+        if let Some(meta) = self.expected.get(name) {
+            let hash = meta.hash.to_ascii_lowercase();
+            let paths = self.present.get(&hash)?;
+            let path = paths
+                .iter()
+                .filter(|path| std::fs::metadata(path).is_ok_and(|value| value.len() == meta.size))
+                .min_by(|a, b| {
+                    let ordinary =
+                        |path: &Path| path.file_name().and_then(|n| n.to_str()) != Some(name);
+                    ordinary(a).cmp(&ordinary(b)).then_with(|| a.cmp(b))
+                })?
+                .clone();
+            return Some(ResolvedArchive { path, hash });
+        }
+        let hash = self.lock.hash_for(name)?;
+        self.index.installed_archive(self.archive_dir, name, hash)
+    }
+
+    fn expects(&self, name: &str) -> bool {
+        !self.ambiguous.contains(name)
+            && (self.expected.contains_key(name) || self.lock.hash_for(name).is_some())
     }
 }
 
 fn decide_per_asset_parallel(
-    assets: Vec<Step2UpdateAsset>,
-    by_name: HashMap<String, ArchiveMeta>,
-    present_by_hash: HashMap<String, PathBuf>,
-    archive_dir: PathBuf,
+    assets: &[Step2UpdateAsset],
+    reuse: &ArchiveReuse<'_>,
     tx: &Sender<ArchiveSkipEvent>,
 ) -> Vec<AssetRecord> {
-    let total_assets = assets.len();
-    let assets = Arc::new(assets);
-    let by_name = Arc::new(by_name);
-    let present_by_hash = Arc::new(present_by_hash);
-    let archive_dir = Arc::new(archive_dir);
-    let next_asset = Arc::new(AtomicUsize::new(0));
-    let asset_results: Arc<Mutex<Vec<AssetRecord>>> =
-        Arc::new(Mutex::new(Vec::with_capacity(total_assets)));
-
-    let worker_count = HASH_POOL_SIZE.min(total_assets);
-    let mut handles = Vec::with_capacity(worker_count);
-    for _ in 0..worker_count {
-        let assets = Arc::clone(&assets);
-        let by_name = Arc::clone(&by_name);
-        let present_by_hash = Arc::clone(&present_by_hash);
-        let archive_dir = Arc::clone(&archive_dir);
-        let next_asset = Arc::clone(&next_asset);
-        let asset_results = Arc::clone(&asset_results);
-        let tx = tx.clone();
-        handles.push(thread::spawn(move || {
-            decide_per_asset_worker(
-                &assets,
-                &by_name,
-                &present_by_hash,
-                &archive_dir,
-                &next_asset,
-                &asset_results,
-                &tx,
-            );
-        }));
-    }
-    for h in handles {
-        let _ = h.join();
-    }
-
-    let mut recs = asset_results.lock().expect("asset_results mutex").clone();
-    recs.sort_by_key(|(i, _, _)| *i);
-    recs
-}
-
-fn decide_per_asset_worker(
-    assets: &[Step2UpdateAsset],
-    by_name: &HashMap<String, ArchiveMeta>,
-    present_by_hash: &HashMap<String, PathBuf>,
-    archive_dir: &Path,
-    next_asset: &AtomicUsize,
-    asset_results: &Mutex<Vec<AssetRecord>>,
-    tx: &Sender<ArchiveSkipEvent>,
-) {
-    loop {
-        let i = next_asset.fetch_add(1, Ordering::SeqCst);
-        if i >= assets.len() {
-            break;
-        }
-        let asset = &assets[i];
-        let _ = tx.send(ArchiveSkipEvent::AssetHashStarted { index: i });
-        let name = archive_file_name(asset);
-        let (was_skipped, dest_display) = by_name
-            .get(&name)
-            .and_then(|meta| present_by_hash.get(&meta.hash))
-            .map_or((false, None), |present_path| {
-                let deterministic = archive_dir.join(&name);
-                let placed = present_path == &deterministic
-                    || match link_or_copy(present_path, &deterministic) {
-                        Ok(()) => true,
-                        Err(err) => {
-                            warn!(
-                                target = "orchestrator",
-                                "present skip-source {} → {}: {err} \
-                                 (falling back to a normal download for this \
-                                 archive)",
-                                present_path.display(),
-                                deterministic.display()
-                            );
-                            false
-                        }
+    let next = AtomicUsize::new(0);
+    let records = Mutex::new(Vec::with_capacity(assets.len()));
+    thread::scope(|scope| {
+        for _ in 0..HASH_POOL_SIZE.min(assets.len()) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(asset) = assets.get(i) else {
+                        break;
                     };
-                if placed {
-                    (true, Some(deterministic.display().to_string()))
-                } else {
-                    (false, None)
+                    let _ = tx.send(ArchiveSkipEvent::AssetHashStarted { index: i });
+                    let name = archive_file_name(asset);
+                    let archive = reuse.resolve(&name);
+                    let _ = tx.send(ArchiveSkipEvent::AssetHashed {
+                        index: i,
+                        was_skipped: archive.is_some(),
+                        label: asset.label.clone(),
+                        dest_display: archive
+                            .as_ref()
+                            .map(|archive| archive.path.display().to_string()),
+                    });
+                    records
+                        .lock()
+                        .expect("asset records mutex")
+                        .push((i, archive));
                 }
             });
-        asset_results
-            .lock()
-            .expect("asset_results mutex")
-            .push((i, was_skipped, asset.clone()));
-        let _ = tx.send(ArchiveSkipEvent::AssetHashed {
-            index: i,
-            was_skipped,
-            label: asset.label.clone(),
-            dest_display,
-        });
-    }
+        }
+    });
+    let mut records = records.into_inner().expect("asset records mutex");
+    records.sort_by_key(|(i, _)| *i);
+    records
 }
 
 fn build_summary(
-    recs: &[AssetRecord],
-    by_name: &HashMap<String, ArchiveMeta>,
+    records: &[AssetRecord],
+    assets: &[Step2UpdateAsset],
+    reuse: &ArchiveReuse<'_>,
     candidate_count: usize,
     cache_hits: usize,
 ) -> (SkipSummary, Vec<usize>) {
     let mut summary = SkipSummary::default();
     let mut skipped_indices: Vec<usize> = Vec::new();
-    for (i, was_skipped, asset) in recs {
+    for (i, archive) in records {
+        let asset = &assets[*i];
         let name = archive_file_name(asset);
-        let has_expected = by_name.contains_key(&name);
-        if *was_skipped {
+        if archive.is_some() {
             summary.skipped_present += 1;
             summary.skipped_assets.push(asset.clone());
             skipped_indices.push(*i);
-        } else if has_expected {
+        } else if reuse.expects(&name) {
             summary.missing_on_disk += 1;
         } else {
             summary.no_expected_hash += 1;
@@ -542,6 +536,7 @@ mod tests {
 
     fn asset(tp: &str, src: &str, tag: &str, name: &str) -> Step2UpdateAsset {
         Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: tp.to_string(),
             label: tp.to_string(),
@@ -573,6 +568,7 @@ mod tests {
                 ArchiveSkipEvent::Finished {
                     summary,
                     skipped_indices,
+                    ..
                 } => {
                     finished = Some((summary, skipped_indices));
                     break;
@@ -715,6 +711,57 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&archive_dir);
+    }
+
+    #[test]
+    fn install_cache_reuses_legacy_hash_named_tar_without_an_alias() {
+        use crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot;
+
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = CallerRoot::new("reused-legacy-tar");
+        let archive_dir = root.root.join("archive");
+        let destination = root.root.join("mods");
+        std::fs::create_dir(&archive_dir).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        let selected = asset("Alpha/Alpha.TP2", "github", "v1", "Alpha.tar.gz");
+        let name = archive_file_name(&selected);
+        let logical = archive_dir.join(&name);
+        std::fs::write(&logical, b"older archive bytes").unwrap();
+        let hash = archive_store::hash_file(&logical).unwrap();
+        let old = archive_dir.join(format!("{}.{hash}.gz", name.strip_suffix(".gz").unwrap()));
+        std::fs::rename(&logical, &old).unwrap();
+        let lock = InstallArchiveLock {
+            resolved: BTreeMap::from([(name, hash.clone())]),
+        };
+        std::fs::write(
+            destination.join(archive_store::INSTALL_LOCK_FILENAME),
+            serde_json::to_vec(&lock).unwrap(),
+        )
+        .unwrap();
+        let input = AsyncSkipInput {
+            archive_dir: archive_dir.clone(),
+            assets: vec![selected.clone()],
+        };
+        let rx = start_install_archive_skip(
+            input,
+            Vec::new(),
+            destination.to_string_lossy().into_owned(),
+        );
+        let resolved = loop {
+            if let ArchiveSkipEvent::Finished { resolved, .. } =
+                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+            {
+                break resolved;
+            }
+        };
+        assert_eq!(
+            resolved,
+            vec![(0, selected, ResolvedArchive { path: old, hash })]
+        );
+        assert!(!logical.exists());
+        assert_eq!(std::fs::read_dir(archive_dir).unwrap().count(), 1);
     }
 
     #[test]

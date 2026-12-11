@@ -525,11 +525,19 @@ pub fn render_live(
         guard_pipeline_working_folders(orchestrator);
     }
     kick_explicit_resolve_once(orchestrator);
+    let flags = orchestrator.install_screen_state.pipeline_flags;
+    if flags.armed()
+        && !flags.explicit_resolve_started()
+        && orchestrator
+            .install_screen_state
+            .pipeline_arm_error
+            .is_none()
+    {
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    }
     enter_manual_hold_once(orchestrator, &inputs);
     stage_and_kick_archive_skip_once(orchestrator, &inputs);
     kick_streaming_downloader_once(orchestrator);
-    verify_downloaded_archives_once(orchestrator, &inputs.destination);
-    ingest_downloaded_archives_once(orchestrator, &inputs.destination);
 
     if orchestrator
         .install_screen_state
@@ -1023,6 +1031,43 @@ pub(crate) fn set_pipeline_arm_error(
 pub(crate) fn kick_explicit_resolve_once(
     orchestrator: &mut crate::ui::orchestrator::orchestrator_app::OrchestratorApp,
 ) {
+    kick_explicit_resolve_once_with(
+        orchestrator,
+        synchronize_install_repository_session,
+        |orchestrator| {
+            crate::install_runtime::auto_build_driver::drive_explicit_resolve(
+                &mut orchestrator.wizard_state,
+                &mut orchestrator.step2_update_check_rx,
+            );
+        },
+    );
+}
+
+fn synchronize_install_repository_session(orchestrator: &mut OrchestratorApp) -> bool {
+    use crate::app::github_release_list::{RepositorySession, synchronize_session};
+
+    let Some(current) =
+        RepositorySession::new(std::sync::Arc::clone(&orchestrator.gitlab_auth.session))
+    else {
+        return false;
+    };
+    synchronize_session(
+        &mut orchestrator.wizard_state.step2,
+        &orchestrator.gitlab_auth.session,
+    );
+    orchestrator
+        .wizard_state
+        .step2
+        .repository_session
+        .as_ref()
+        .is_some_and(|context| context == &current && !context.has_changed())
+}
+
+fn kick_explicit_resolve_once_with(
+    orchestrator: &mut OrchestratorApp,
+    prepare_session: impl FnOnce(&mut OrchestratorApp) -> bool,
+    resolve: impl FnOnce(&mut OrchestratorApp),
+) {
     if !orchestrator.install_screen_state.pipeline_flags.armed() {
         return;
     }
@@ -1037,6 +1082,7 @@ pub(crate) fn kick_explicit_resolve_once(
             .pipeline_arm_error
             .is_some()
         || flags.explicit_resolve_started()
+        || !prepare_session(orchestrator)
     {
         return;
     }
@@ -1044,10 +1090,7 @@ pub(crate) fn kick_explicit_resolve_once(
         .install_screen_state
         .pipeline_flags
         .set_explicit_resolve_started(true);
-    crate::install_runtime::auto_build_driver::drive_explicit_resolve(
-        &mut orchestrator.wizard_state,
-        &mut orchestrator.step2_update_check_rx,
-    );
+    resolve(orchestrator);
     tracing::info!(
         target = "orchestrator",
         "explicit resolve fired — update-check worker started"
@@ -1079,10 +1122,13 @@ fn manual_row_url_host(url: &str) -> Option<String> {
 fn manual_row_from_request(request: &ManualDownloadRequest) -> ManualDownloadRow {
     let from = match &request.reason {
         ManualDownloadReason::NoSourceEntry => "no source entry".to_string(),
-        ManualDownloadReason::NotAutoResolvable | ManualDownloadReason::SourceCheckFailed(_) => {
-            manual_row_url_host(&request.page_url)
-                .unwrap_or_else(|| "source check failed".to_string())
-        }
+        ManualDownloadReason::NotAutoResolvable => manual_row_url_host(&request.page_url)
+            .unwrap_or_else(|| "source check failed".to_string()),
+        ManualDownloadReason::SourceCheckFailed(error) => manual_row_url_host(&request.page_url)
+            .map_or_else(
+                || format!("source check failed: {error}"),
+                |host| format!("{host}\nsource check failed: {error}"),
+            ),
     };
     let display_name = request.display_name.trim();
     let label = if display_name.is_empty() {
@@ -1301,6 +1347,7 @@ fn apply_manual_match(
     if !guard_manual_placement(orchestrator, index, archive_dir) {
         return false;
     }
+    let verified = matches!(result, ProbeMatch::Meta { .. });
     let store_name = match result {
         ProbeMatch::Meta { store_name } | ProbeMatch::Tp2 { store_name } => store_name,
     };
@@ -1313,7 +1360,7 @@ fn apply_manual_match(
     else {
         return false;
     };
-    let Some(placed) = place_manual_archive(
+    let Some((placed, existing_verified)) = place_manual_archive(
         orchestrator,
         index,
         probe_path,
@@ -1324,6 +1371,7 @@ fn apply_manual_match(
     ) else {
         return false;
     };
+    let verified = existing_verified.unwrap_or(verified);
     orchestrator
         .install_screen_state
         .manual_downloads
@@ -1340,20 +1388,20 @@ fn apply_manual_match(
     let tp2_prefix = crate::app::app_step2_update_download::tp2_archive_name(&request.tp_file);
     let (source_id, tag) = decompose_manual_store_name(&store_name, &tp2_prefix);
     let dest = archive_dir.join(&store_name);
-    orchestrator
-        .wizard_state
-        .step2
-        .update_selected_update_assets
-        .push(Step2UpdateAsset {
-            game_tab: request.game_tab.clone(),
-            tp_file: request.tp_file.clone(),
-            label: request.label.clone(),
-            source_id,
-            tag,
-            asset_name: store_name,
-            asset_url: String::new(),
-            installed_source_ref: None,
-        });
+    let asset = Step2UpdateAsset {
+        game_tab: request.game_tab.clone(),
+        tp_file: request.tp_file.clone(),
+        label: request.label.clone(),
+        source_id,
+        tag,
+        asset_name: store_name,
+        asset_url: String::new(),
+        installed_source_ref: None,
+        resolved_repository: None,
+    };
+    let step2 = &mut orchestrator.wizard_state.step2;
+    step2.record_manual_archive(&asset, verified);
+    step2.update_selected_update_assets.push(asset);
     push_downloaded_entry_once(
         &mut orchestrator
             .wizard_state
@@ -1374,19 +1422,19 @@ fn place_manual_archive(
     store_name: &str,
     request: &ManualDownloadRequest,
     expected: &[crate::registry::share_export::ArchiveMeta],
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, Option<bool>)> {
     if !guard_manual_placement(orchestrator, index, archive_dir) {
         return None;
     }
     let target = archive_dir.join(store_name);
     let placed = if probe_path != target && target.exists() {
         let wanted_sizes: HashSet<u64> = expected.iter().map(|meta| meta.size).collect();
-        let verified = manual_archive_probe::probe_archive(&target, &wanted_sizes)
+        let existing_match = manual_archive_probe::probe_archive(&target, &wanted_sizes)
             .ok()
             .and_then(|target_probe| {
                 manual_archive_probe::match_request(&target_probe, request, expected).ok()
             });
-        if verified.is_none() {
+        let Some(existing_match) = existing_match else {
             let file_name = probe_path
                 .file_name()
                 .and_then(|value| value.to_str())
@@ -1397,8 +1445,11 @@ fn place_manual_archive(
                 format!("{file_name}: a different file already sits at {store_name}"),
             );
             return None;
-        }
-        target
+        };
+        (
+            target,
+            Some(existing_file_verified(&existing_match, store_name)),
+        )
     } else {
         let already_handled = orchestrator
             .install_screen_state
@@ -1412,7 +1463,7 @@ fn place_manual_archive(
             manual_archive_probe::place_into_store(probe_path, archive_dir, store_name)
         };
         match placement {
-            Ok(path) => path,
+            Ok(path) => (path, None),
             Err(err) => {
                 push_manual_unmatched(
                     &mut orchestrator.install_screen_state.manual_downloads,
@@ -1423,6 +1474,10 @@ fn place_manual_archive(
         }
     };
     Some(placed)
+}
+
+fn existing_file_verified(existing_match: &ProbeMatch, store_name: &str) -> bool {
+    matches!(existing_match, ProbeMatch::Meta { store_name: name } if name == store_name)
 }
 
 fn find_manual_match(
@@ -1982,7 +2037,7 @@ pub(crate) fn stage_and_kick_archive_skip_once(
             .install_screen_state
             .pipeline_flags
             .set_archives_staged(true);
-        archive_store::stage_known_archives(&mut orchestrator.wizard_state, &inputs.destination);
+        orchestrator.wizard_state.step2.clear_archive_resolutions();
 
         let expected =
             crate::registry::share_export::decode_archive_meta(&inputs.code).unwrap_or_default();
@@ -2046,8 +2101,11 @@ pub(crate) fn stage_and_kick_archive_skip_once(
                 .update_selected_update_assets
                 .clone(),
         };
-        let rx =
-            crate::install_runtime::archive_skip_async::start_async_archive_skip(input, expected);
+        let rx = crate::install_runtime::archive_skip_async::start_install_archive_skip(
+            input,
+            expected,
+            inputs.destination.clone(),
+        );
         orchestrator.archive_skip_rx = Some(rx);
         tracing::info!(
             target = "orchestrator",
@@ -2101,12 +2159,11 @@ pub(crate) fn kick_streaming_downloader_once(orchestrator: &mut OrchestratorApp)
                 .filter(|(_, asset)| asset.asset_url.trim().is_empty())
                 .map(|(index, _)| index),
         );
-        match app_step2_update_download::start_step2_update_download_scoped(
+        match app_step2_update_download::start_install_archive_download(
             &mut orchestrator.wizard_state,
             &mut orchestrator.step2_update_download_rx,
-            None,
             &skip_indices,
-            DownloadOrigin::InstallPipeline,
+            &orchestrator.install_screen_state.expected_archive_meta,
         ) {
             Ok(()) => {
                 mark_empty_url_assets_as_cache_hits(orchestrator, &mut skip_indices);
@@ -2185,9 +2242,14 @@ fn mark_empty_url_assets_as_cache_hits(
     {
         if asset.asset_url.trim().is_empty() {
             skip_indices.insert(index);
-            let dest = archive_dir.join(crate::app::app_step2_update_download::archive_file_name(
-                asset,
-            ));
+            let dest = orchestrator
+                .wizard_state
+                .step2
+                .resolved_archive(asset)
+                .map_or_else(
+                    || archive_dir.join(app_step2_update_download::archive_file_name(asset)),
+                    |archive| archive.path.clone(),
+                );
             push_downloaded_entry_once(
                 &mut orchestrator
                     .wizard_state
@@ -2200,70 +2262,92 @@ fn mark_empty_url_assets_as_cache_hits(
     }
 }
 
-pub(crate) fn verify_downloaded_archives_once(
-    orchestrator: &mut OrchestratorApp,
-    destination: &str,
-) {
-    if !orchestrator.install_screen_state.pipeline_flags.armed() {
-        return;
-    }
-    if !guard_pipeline_working_folders(orchestrator) {
-        return;
-    }
-    if !orchestrator
-        .install_screen_state
-        .pipeline_flags
-        .archives_verified()
-        && !destination.is_empty()
-        && !orchestrator
-            .wizard_state
-            .step2
-            .update_selected_download_running
-        && orchestrator
+fn verify_downloaded_archives_once(orchestrator: &mut OrchestratorApp, destination: &str) {
+    if !orchestrator.install_screen_state.pipeline_flags.armed()
+        || !guard_pipeline_working_folders(orchestrator)
+        || destination.is_empty()
+        || orchestrator
+            .install_screen_state
+            .pipeline_flags
+            .archives_verified()
+        || !orchestrator
             .install_screen_state
             .pipeline_flags
             .download_phase_started()
-        && !orchestrator
+        || orchestrator
             .wizard_state
             .step2
-            .update_selected_downloaded_sources
-            .is_empty()
+            .update_selected_download_running
+        || orchestrator
+            .install_screen_state
+            .manual_downloads
+            .manual_hold_active()
     {
-        orchestrator
-            .install_screen_state
-            .pipeline_flags
-            .set_archives_verified(true);
-        let expected = orchestrator
-            .install_screen_state
-            .expected_archive_meta
-            .clone();
-        let skip_indices = orchestrator.install_screen_state.skip_indices.clone();
-        let pre_skip: Vec<_> = orchestrator
-            .install_screen_state
-            .pre_skip_assets
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !skip_indices.contains(i))
-            .map(|(_, a)| a.clone())
-            .collect();
-        let v = crate::install_runtime::archive_skip::verify_downloaded_archives(
-            &mut orchestrator.wizard_state,
-            &expected,
-            &pre_skip,
-        );
-        tracing::info!(
-            target = "orchestrator",
-            "post-download verify: {} verified, {} hash-mismatched \
-             (deleted + recorded failed, NOT installed), {} unverifiable",
-            v.verified,
-            v.mismatched,
-            v.unverifiable
-        );
+        return;
+    }
+    orchestrator
+        .install_screen_state
+        .pipeline_flags
+        .set_archives_verified(true);
+    let expected: std::collections::BTreeMap<_, _> = orchestrator
+        .install_screen_state
+        .expected_archive_meta
+        .iter()
+        .map(|meta| (meta.name.as_str(), meta.hash.as_str()))
+        .collect();
+    let archive_dir = Path::new(orchestrator.wizard_state.step1.mods_archive_folder.trim());
+    if archive_dir.as_os_str().is_empty() {
+        return;
+    }
+    let step2 = &mut orchestrator.wizard_state.step2;
+    for asset in step2.update_selected_update_assets.clone() {
+        if step2.download_asset_failed(&asset) {
+            continue;
+        }
+        let name = app_step2_update_download::archive_file_name(&asset);
+        let result = if let Some(selected) = step2.resolved_archive(&asset) {
+            if selected.path.is_file() {
+                continue;
+            }
+            Err(format!(
+                "selected archive is no longer available: {}",
+                selected.path.display()
+            ))
+        } else {
+            if step2.tracks_archive_paths() && !asset.asset_url.trim().is_empty() {
+                continue;
+            }
+            let path = archive_dir.join(&name);
+            if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+                continue;
+            }
+            archive_store::hash_file(&path)
+                .map_err(|error| error.to_string())
+                .and_then(|hash| {
+                    if let Some(expected) = expected.get(name.as_str())
+                        && !hash.eq_ignore_ascii_case(expected)
+                    {
+                        return Err(format!(
+                            "archive hash mismatch (expected {expected}, got {hash})"
+                        ));
+                    }
+                    Ok(archive_store::ResolvedArchive { path, hash })
+                })
+        };
+        match result {
+            Ok(archive) => step2.record_resolved_archive(&asset, archive),
+            Err(error) => {
+                step2.record_download_asset_outcome(&asset, false);
+                step2
+                    .update_selected_download_failed_sources
+                    .push(format!("{}: {error}", asset.label));
+            }
+        }
     }
 }
 
 pub(crate) fn ingest_downloaded_archives_once(
-    orchestrator: &mut crate::ui::orchestrator::orchestrator_app::OrchestratorApp,
+    orchestrator: &mut OrchestratorApp,
     destination: &str,
 ) {
     if !orchestrator.install_screen_state.pipeline_flags.armed() {
@@ -2272,59 +2356,52 @@ pub(crate) fn ingest_downloaded_archives_once(
     let game = crate::registry::model::Game::from_legacy_string(
         &orchestrator.wizard_state.step1.game_install,
     );
-    if !guard_pipeline_destination(orchestrator, destination, game) {
-        return;
-    }
-    let flags = orchestrator.install_screen_state.pipeline_flags;
-    let destination_empty = destination.is_empty();
-    let download_running = orchestrator
-        .wizard_state
-        .step2
-        .update_selected_download_running;
-    let downloaded_sources = orchestrator
-        .wizard_state
-        .step2
-        .update_selected_downloaded_sources
-        .len();
-    let should_ingest = !flags.archives_ingested()
-        && !destination_empty
-        && !download_running
-        && flags.download_phase_started()
-        && downloaded_sources > 0
-        && !orchestrator
-            .install_screen_state
-            .manual_downloads
-            .manual_hold_active();
-    if flags.download_phase_started() && !flags.archives_ingested() && !download_running {
-        tracing::info!(
-            target = "orchestrator",
-            destination_empty,
-            download_running,
-            download_phase_started = flags.download_phase_started(),
-            downloaded_sources,
-            should_ingest,
-            "downloaded archive ingest gate"
-        );
-    }
-    if should_ingest {
-        orchestrator
+    if !guard_pipeline_destination(orchestrator, destination, game)
+        || destination.is_empty()
+        || orchestrator
             .install_screen_state
             .pipeline_flags
-            .set_archives_ingested(true);
-        let names: Vec<String> = orchestrator
+            .archives_ingested()
+        || !orchestrator
+            .install_screen_state
+            .pipeline_flags
+            .download_phase_started()
+        || orchestrator
             .wizard_state
             .step2
-            .update_selected_update_assets
-            .iter()
-            .map(crate::app::app_step2_update_download::archive_file_name)
-            .collect();
-        archive_store::ingest_downloaded_archives(&orchestrator.wizard_state, destination, &names);
-        tracing::info!(
-            target = "orchestrator",
-            archive_names = names.len(),
-            "downloaded archive ingest latch set"
-        );
+            .update_selected_download_running
+        || orchestrator
+            .install_screen_state
+            .manual_downloads
+            .manual_hold_active()
+    {
+        return;
     }
+    verify_downloaded_archives_once(orchestrator, destination);
+    let archive_dir = Path::new(orchestrator.wizard_state.step1.mods_archive_folder.trim());
+    if archive_dir.as_os_str().is_empty() {
+        return;
+    }
+    let step2 = &orchestrator.wizard_state.step2;
+    let assets = &step2.update_selected_update_assets;
+    let records = assets.iter().filter_map(|asset| {
+        step2.resolved_archive(asset).map(|archive| {
+            (
+                app_step2_update_download::archive_file_name(asset),
+                archive.clone(),
+            )
+        })
+    });
+    archive_store::record_resolved_archives(
+        archive_dir,
+        destination,
+        archive_store::ambiguous_archive_names(assets),
+        records,
+    );
+    orchestrator
+        .install_screen_state
+        .pipeline_flags
+        .set_archives_ingested(true);
 }
 
 pub(crate) fn build_and_hold_progress(
@@ -2956,6 +3033,28 @@ fn box_frame(palette: ThemePalette) -> egui::Frame {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn existing_file_is_verified_only_by_the_entry_with_its_own_store_name() {
+        let meta = |name: &str| super::ProbeMatch::Meta {
+            store_name: name.to_string(),
+        };
+        let tp2_only = super::ProbeMatch::Tp2 {
+            store_name: "mod__primary__1.2.zip".to_string(),
+        };
+        assert!(super::existing_file_verified(
+            &meta("mod__primary__v1.2.zip"),
+            "mod__primary__v1.2.zip"
+        ));
+        assert!(!super::existing_file_verified(
+            &meta("mod__primary__v1.2.zip"),
+            "mod__primary__1.2.zip"
+        ));
+        assert!(!super::existing_file_verified(
+            &tp2_only,
+            "mod__primary__1.2.zip"
+        ));
+    }
+
     struct WorkingGalleryApp {
         app: OrchestratorApp,
         owner: crate::install_runtime::start_hooks::working_folder_test_support::CallerRoot,
@@ -3317,6 +3416,88 @@ mod tests {
     }
 
     #[test]
+    fn automatic_resolve_restores_imported_gitlab_session_and_retries_when_busy() {
+        use crate::app::app_step2_update_check::{
+            Step2UpdateCheckRequest, start_step2_update_check_with_worker,
+        };
+        use crate::app::github_release_list::synchronize_session;
+
+        let mut app = working_gallery_app("automatic-gitlab-session");
+        app.gitlab_auth.session = std::sync::Arc::new(crate::app::GitLabSession::default());
+        working_gallery_saved_settings(&app);
+        let session = std::sync::Arc::clone(&app.gitlab_auth.session);
+        synchronize_session(&mut app.wizard_state.step2, &session);
+        synchronize_session(&mut app.catalog_screen_state.editor_step2, &session);
+        let catalog = app
+            .catalog_screen_state
+            .editor_step2
+            .repository_session
+            .clone();
+        assert!(app.wizard_state.step2.repository_session.is_some());
+        let inputs = LivePipelineInputs::from(&app);
+        finish_pipeline_arm_after_destination_prep(&mut app, &inputs);
+        assert!(app.install_screen_state.pipeline_flags.armed());
+        assert!(app.wizard_state.step2.repository_session.is_none());
+
+        kick_explicit_resolve_once_with(&mut app, |_| false, |_| panic!("busy dispatch"));
+        assert!(
+            !app.install_screen_state
+                .pipeline_flags
+                .explicit_resolve_started()
+        );
+        assert!(app.step2_update_check_rx.is_none());
+        kick_explicit_resolve_once_with(&mut app, synchronize_install_repository_session, |app| {
+            let request = Step2UpdateCheckRequest {
+                provider: Some(crate::app::mod_downloads::RepositoryProvider::GitLab),
+                exact_gitlab: Vec::new(),
+                gitlab_context: None,
+                game_tab: "BGEE".to_string(),
+                tp_file: "fixture".to_string(),
+                label: "Fixture".to_string(),
+                source_id: "fixture".to_string(),
+                repo: "fixture/mod".to_string(),
+                exact_github: Vec::new(),
+                source_url: "https://gitlab.com/fixture/mod".to_string(),
+                channel: None,
+                tag: None,
+                commit: None,
+                branch: None,
+                release: None,
+                asset: None,
+                pkg: None,
+                requested_version: None,
+            };
+            start_step2_update_check_with_worker(
+                &mut app.wizard_state,
+                &mut app.step2_update_check_rx,
+                vec![request],
+                |requests| {
+                    let context = requests[0].gitlab_context.as_ref().unwrap();
+                    assert!(context.is_current());
+                    assert!(std::sync::Arc::ptr_eq(&context.session, &session));
+                    let (_, receiver) = std::sync::mpsc::channel();
+                    receiver
+                },
+            );
+        });
+        assert!(
+            app.install_screen_state
+                .pipeline_flags
+                .explicit_resolve_started()
+        );
+        assert!(app.step2_update_check_rx.is_some());
+        assert_eq!(
+            app.catalog_screen_state.editor_step2.repository_session,
+            catalog
+        );
+        kick_explicit_resolve_once_with(
+            &mut app,
+            |_| panic!("already started"),
+            |_| panic!("duplicate dispatch"),
+        );
+    }
+
+    #[test]
     fn working_folders_gallery_explicit_resolve_refuses_before_worker_and_flag() {
         let mut app = working_gallery_app("working-gallery-explicit");
         working_gallery_armed(&mut app);
@@ -3568,7 +3749,7 @@ mod tests {
     }
 
     #[test]
-    fn working_folders_gallery_verify_refuses_before_mismatch_deletion() {
+    fn working_folders_gallery_verify_refuses_before_mismatch_inspection() {
         let mut app = working_gallery_app("working-gallery-verify");
         let archive = working_gallery_downloaded(&mut app);
         app.wizard_state.step1.mods_backup_folder =
@@ -3585,6 +3766,70 @@ mod tests {
             [] as [String; 0]
         );
         drop(app);
+    }
+
+    #[test]
+    fn cache_only_install_records_the_resolved_archive_in_place() {
+        use crate::app::app_step2_update_extract::Step2UpdateExtractEvent;
+
+        let mut app = working_gallery_app("cache-only-install-archive");
+        working_gallery_armed(&mut app);
+        app.wizard_state.step1.download_archive = true;
+        let asset = test_asset(
+            "fixture-cache-only-mod",
+            "https://example.invalid/fixture.zip",
+        );
+        let name = app_step2_update_download::archive_file_name(&asset);
+        let archive_dir = PathBuf::from(&app.wizard_state.step1.mods_archive_folder);
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        let logical = archive_dir.join(&name);
+        std::fs::write(&logical, b"verified archive bytes").unwrap();
+        let hash = archive_store::hash_file(&logical).unwrap();
+        let path = archive_dir.join(archive_store::stored_filename(&name, &hash));
+        std::fs::rename(&logical, &path).unwrap();
+        app.wizard_state.step2.update_selected_update_assets = vec![asset.clone()];
+        app.wizard_state.step2.record_resolved_archive(
+            &asset,
+            archive_store::ResolvedArchive {
+                path: path.clone(),
+                hash: hash.clone(),
+            },
+        );
+        app.install_screen_state.skip_indices.insert(0);
+        app.install_screen_state
+            .pipeline_flags
+            .set_archive_skip_completed(true);
+
+        kick_streaming_downloader_once(&mut app);
+
+        if let Some(rx) = app.step2_update_extract_rx.take() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !matches!(
+                rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .expect("cache-only extraction worker should finish"),
+                Step2UpdateExtractEvent::Finished(_)
+            ) {}
+        }
+        assert!(app.step2_update_download_rx.is_none());
+        assert!(
+            app.install_screen_state
+                .pipeline_flags
+                .download_phase_started()
+        );
+        assert!(app.install_screen_state.pipeline_flags.archives_ingested());
+        assert_eq!(
+            archive_store::InstallArchiveLock::load(&app.install_screen_state.destination)
+                .hash_for(&name),
+            Some(hash.as_str())
+        );
+        assert!(
+            archive_dir
+                .join(archive_store::ARCHIVE_INDEX_FILENAME)
+                .is_file()
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"verified archive bytes");
+        assert!(!logical.exists());
+        assert_eq!(std::fs::read_dir(archive_dir).unwrap().count(), 2);
     }
 
     #[test]
@@ -4411,6 +4656,7 @@ mod tests {
         use crate::app::state::Step2UpdateAsset;
         let mut st = WizardState::default();
         let mk = |label: &str, src: &str| Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".into(),
             tp_file: format!("{label}/{label}.TP2"),
             label: label.into(),
@@ -4466,6 +4712,7 @@ mod tests {
     fn from_wizard_state_full_v3_classifies_lifecycle_and_sorts_rows() {
         let mut st = WizardState::default();
         let asset = |label: &str, src: &str| crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: format!("{label}/{label}.TP2"),
             label: label.to_string(),
@@ -4513,6 +4760,7 @@ mod tests {
     fn failed_row_leaves_downloading_the_frame_its_done_lands() {
         let mut st = WizardState::default();
         let asset = |label: &str| crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: format!("{label}/{label}.TP2"),
             label: label.to_string(),
@@ -4550,6 +4798,7 @@ mod tests {
     fn hashing_classification_drives_hashing_status_while_hash_pass_alive() {
         let mut st = WizardState::default();
         let asset = |label: &str| crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: format!("{label}/{label}.TP2"),
             label: label.to_string(),
@@ -4597,6 +4846,7 @@ mod tests {
     fn hashing_classification_off_after_pass_completes_no_more_hashing_rows() {
         let mut st = WizardState::default();
         let asset = |label: &str| crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: format!("{label}/{label}.TP2"),
             label: label.to_string(),
@@ -4635,6 +4885,7 @@ mod tests {
     fn render_outcome_chassis_stay_until_all_staged() {
         let mut st = WizardState::default();
         let asset = crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".into(),
             tp_file: "A/A.TP2".into(),
             label: "A".into(),
@@ -5010,6 +5261,7 @@ mod tests {
 
     fn test_asset(label: &str, url: &str) -> Step2UpdateAsset {
         Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: format!("{label}/setup-{label}.tp2"),
             label: label.to_string(),
@@ -5860,6 +6112,28 @@ mod tests {
         fallback.display_name = String::new();
         let fallback_row = manual_row_from_request(&fallback);
         assert_eq!(fallback_row.label, "Ascension");
+    }
+
+    #[test]
+    fn manual_row_keeps_source_check_error_and_fallback_link() {
+        let mut request = manual_request("Forgotten Armament");
+        request.page_url = "https://gitlab.com/owner/mod".to_string();
+        request.reason =
+            ManualDownloadReason::SourceCheckFailed("HTTP 403: access denied".to_string());
+        let row = manual_row_from_request(&request);
+        assert_eq!(
+            row.from,
+            "gitlab.com\nsource check failed: HTTP 403: access denied"
+        );
+        assert_eq!(row.page_url, request.page_url);
+        assert_eq!(row.status, ManualRowStatus::Waiting);
+        request.page_url.clear();
+        assert_eq!(
+            manual_row_from_request(&request).from,
+            "source check failed: HTTP 403: access denied"
+        );
+        request.reason = ManualDownloadReason::NoSourceEntry;
+        assert_eq!(manual_row_from_request(&request).from, "no source entry");
     }
 
     struct RewriteLogGuard(std::path::PathBuf);

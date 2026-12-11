@@ -238,7 +238,7 @@ fn archive_filename(disposition: &str) -> Option<String> {
 #[cfg(test)]
 pub mod test_support {
     use std::fs;
-    use std::io::{Cursor, Read, Write};
+    use std::io::{self, Cursor, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -286,6 +286,7 @@ pub mod test_support {
         pub(crate) agent: ureq::Agent,
         pub(crate) archive: Vec<u8>,
         requests: Arc<Mutex<Vec<String>>>,
+        errors: Arc<Mutex<Vec<String>>>,
         stop: Arc<AtomicBool>,
         server: Option<JoinHandle<()>>,
     }
@@ -309,8 +310,10 @@ pub mod test_support {
             listener.set_nonblocking(true).unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
             let requests = Arc::new(Mutex::new(Vec::new()));
+            let errors = Arc::new(Mutex::new(Vec::new()));
             let stop = Arc::new(AtomicBool::new(false));
             let server_requests = Arc::clone(&requests);
+            let server_errors = Arc::clone(&errors);
             let server_stop = Arc::clone(&stop);
             let page = html.to_string();
             let name = disposition.map(str::to_string);
@@ -319,34 +322,49 @@ pub mod test_support {
                 while !server_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            answer(stream, &page, name.as_deref(), &body, &server_requests);
+                            if let Err(err) =
+                                answer(stream, &page, name.as_deref(), &body, &server_requests)
+                            {
+                                record_error(&server_errors, "request", &err);
+                            }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
                         }
-                        Err(_) => break,
+                        Err(err) => {
+                            record_error(&server_errors, "accept", &err);
+                            break;
+                        }
                     }
                 }
             });
             let agent = ureq::AgentBuilder::new()
-                .middleware(FixtureTransport { base })
+                .middleware(FixtureTransport {
+                    base,
+                    errors: Arc::clone(&errors),
+                })
                 .build();
             Self {
                 agent,
                 archive: archive.to_vec(),
                 requests,
+                errors,
                 stop,
                 server: Some(server),
             }
         }
 
         pub(crate) fn requests(&self) -> Vec<String> {
+            let errors = self.errors.lock().unwrap();
+            assert!(errors.is_empty(), "Sentrizeal fixture server: {errors:?}");
+            drop(errors);
             self.requests.lock().unwrap().clone()
         }
     }
 
     struct FixtureTransport {
         base: String,
+        errors: Arc<Mutex<Vec<String>>>,
     }
 
     impl ureq::Middleware for FixtureTransport {
@@ -364,7 +382,12 @@ pub mod test_support {
                     mapped = mapped.set(name, value);
                 }
             }
-            mapped.call()
+            mapped.call().inspect_err(|err| {
+                eprintln!(
+                    "Sentrizeal fixture client: {err}; server errors: {:?}",
+                    self.errors.lock().unwrap()
+                );
+            })
         }
     }
 
@@ -377,21 +400,44 @@ pub mod test_support {
         }
     }
 
+    fn record_error(errors: &Mutex<Vec<String>>, phase: &str, err: &io::Error) {
+        let detail = format!("phase={phase} kind={:?} error={err}", err.kind());
+        eprintln!("Sentrizeal fixture server: {detail}");
+        errors.lock().unwrap().push(detail);
+    }
+
     fn answer(
         mut stream: TcpStream,
         html: &str,
         disposition: Option<&str>,
         archive: &[u8],
         requests: &Mutex<Vec<String>>,
-    ) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    ) -> io::Result<()> {
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
         let mut bytes = Vec::new();
         let mut buffer = [0; 1024];
         while !bytes.ends_with(b"\r\n\r\n") && bytes.len() < 8192 {
-            match stream.read(&mut buffer) {
-                Ok(0) | Err(_) => return,
-                Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+            let count = stream.read(&mut buffer).map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("read request after {} bytes: {err}", bytes.len()),
+                )
+            })?;
+            if count == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("incomplete request after {} bytes", bytes.len()),
+                ));
             }
+            bytes.extend_from_slice(&buffer[..count]);
+        }
+        if !bytes.ends_with(b"\r\n\r\n") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request headers exceed fixture limit",
+            ));
         }
         let request = String::from_utf8_lossy(&bytes).into_owned();
         let page = request.starts_with("GET /pst_7.htm ");
@@ -419,8 +465,12 @@ pub mod test_support {
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{name}Connection: close\r\n\r\n",
             body.len()
         );
-        let _ = stream.write_all(header.as_bytes());
-        let _ = stream.write_all(body);
+        stream
+            .write_all(header.as_bytes())
+            .map_err(|err| io::Error::new(err.kind(), format!("write response headers: {err}")))?;
+        stream
+            .write_all(body)
+            .map_err(|err| io::Error::new(err.kind(), format!("write response body: {err}")))
     }
 
     pub(crate) fn resolve_for_test(
@@ -432,6 +482,9 @@ pub mod test_support {
 
     pub(crate) fn request(source: &str) -> Step2UpdateCheckRequest {
         Step2UpdateCheckRequest {
+            provider: None,
+            exact_gitlab: Vec::new(),
+            gitlab_context: None,
             game_tab: "BGEE".to_string(),
             tp_file: "Sentrizeal_AA_Pack.tp2".to_string(),
             label: "Sentrizeal Animation Pack".to_string(),

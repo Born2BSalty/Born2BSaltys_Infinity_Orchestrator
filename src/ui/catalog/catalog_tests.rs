@@ -145,10 +145,10 @@ fn catalog_shared_source_kind_and_prerelease_notices_roundtrip() {
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-struct FixtureRoot(PathBuf);
+pub(super) struct FixtureRoot(PathBuf);
 
 impl FixtureRoot {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "catalog_fixture_{}_{}",
@@ -169,7 +169,7 @@ impl FixtureRoot {
         Ok(guard)
     }
 
-    fn join(&self, name: &str) -> PathBuf {
+    pub(super) fn join(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }
 }
@@ -217,7 +217,7 @@ fn fixture_sources() -> Vec<ModDownloadSource> {
     vec![github_source(), direct, page, mart]
 }
 
-fn write_archive(path: &Path, files: &[(&str, &[u8])]) {
+pub(super) fn write_archive(path: &Path, files: &[(&str, &[u8])]) {
     use std::io::Write;
     let file = std::fs::File::create(path).unwrap();
     let mut zip = zip::ZipWriter::new(file);
@@ -231,6 +231,7 @@ fn write_archive(path: &Path, files: &[(&str, &[u8])]) {
 
 fn fixture_fork() -> crate::app::state::Step2DiscoveredFork {
     crate::app::state::Step2DiscoveredFork {
+        provider: crate::app::mod_downloads::RepositoryProvider::GitHub,
         full_name: "Community/The_Darkest_Day".to_string(),
         html_url: "https://github.com/Community/The_Darkest_Day".to_string(),
         owner_login: "Community".to_string(),
@@ -251,6 +252,28 @@ fn fixture_release() -> crate::app::github_release_list::CachedRelease {
             download_url: "https://example.invalid/fixture-win.zip".to_string(),
         }],
     }
+}
+
+fn seed_catalog_release_result(state: &mut CatalogScreenState) {
+    use crate::app::github_release_list::{
+        ReleaseListFetch, ReleaseListState, ReleaseListStatus, poll_release_list_state,
+    };
+    let list = &mut state.editor_step2.versions_ui.release_list;
+    *list = ReleaseListState::begin(
+        "Fixture/The_Darkest_Day".to_string(),
+        mod_downloads::RepositoryProvider::GitHub,
+        None,
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(ReleaseListStatus::Ready(vec![fixture_release()]))
+        .unwrap();
+    let mut fetch = Some(ReleaseListFetch {
+        key: list.key(),
+        request_id: list.request_id,
+        rx,
+    });
+    poll_release_list_state(list, &mut fetch);
+    assert!(fetch.is_none());
 }
 
 #[test]
@@ -285,7 +308,7 @@ fn fixture_state() -> CatalogScreenState {
     state
 }
 
-fn destination(root: &FixtureRoot) -> CatalogDestination {
+pub(super) fn destination(root: &FixtureRoot) -> CatalogDestination {
     CatalogDestination {
         mods_root: root.join("mods"),
         archives: root.join("archives"),
@@ -534,26 +557,48 @@ fn catalog_forks_seed_shared_editor_and_ignore_stale_repo() {
 
 #[test]
 fn catalog_releases_ignore_stale_repo_and_keep_assets() {
-    use crate::app::github_release_list::ReleaseListStatus;
+    use crate::app::github_release_list::{
+        ReleaseListFetch, ReleaseListState, ReleaseListStatus, poll_release_list_state,
+    };
     let _root = FixtureRoot::new();
     let mut state = fixture_state();
     state.open_editor("tdd");
-    state.editor_step2.versions_ui.release_list.repo = "Fixture/The_Darkest_Day".to_string();
-    assert!(!state.accept_releases("stale/repo", Ok(vec![fixture_release()])));
-    assert_eq!(
-        state.editor_step2.versions_ui.release_list.status,
-        ReleaseListStatus::Idle
+    let list = &mut state.editor_step2.versions_ui.release_list;
+    *list = ReleaseListState::begin(
+        "Fixture/The_Darkest_Day".to_string(),
+        mod_downloads::RepositoryProvider::GitHub,
+        None,
     );
-    assert!(state.accept_releases("Fixture/The_Darkest_Day", Err("disconnected".to_string())));
-    assert!(matches!(
-        state.editor_step2.versions_ui.release_list.status,
-        ReleaseListStatus::Failed(_)
-    ));
-    assert!(state.accept_releases("Fixture/The_Darkest_Day", Ok(vec![fixture_release()])));
-    assert_eq!(
-        state.editor_step2.versions_ui.release_list.status,
-        ReleaseListStatus::Ready(vec![fixture_release()])
-    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut stale_key = list.key();
+    stale_key.repo = "stale/repo".to_string();
+    tx.send(ReleaseListStatus::Ready(vec![fixture_release()]))
+        .unwrap();
+    let mut fetch = Some(ReleaseListFetch {
+        key: stale_key,
+        request_id: list.request_id,
+        rx,
+    });
+    list.status = ReleaseListStatus::Idle;
+    poll_release_list_state(list, &mut fetch);
+    assert_eq!(list.status, ReleaseListStatus::Idle);
+    assert!(fetch.is_none());
+    for status in [
+        ReleaseListStatus::Failed("disconnected".to_string()),
+        ReleaseListStatus::Ready(vec![fixture_release()]),
+    ] {
+        list.status = ReleaseListStatus::Loading;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(status.clone()).unwrap();
+        let mut fetch = Some(ReleaseListFetch {
+            key: list.key(),
+            request_id: list.request_id,
+            rx,
+        });
+        poll_release_list_state(list, &mut fetch);
+        assert_eq!(list.status, status);
+        assert!(fetch.is_none());
+    }
     let form = state.editor_step2.versions_ui.source_form.as_mut().unwrap();
     form.follow = Follow::Release;
     form.release = "v3".to_string();
@@ -592,6 +637,7 @@ fn isolated_app(root: &FixtureRoot) -> crate::ui::orchestrator::orchestrator_app
 
 fn fixture_asset() -> crate::app::state::Step2UpdateAsset {
     crate::app::state::Step2UpdateAsset {
+        resolved_repository: None,
         game_tab: String::new(),
         tp_file: "tdd".to_string(),
         label: "The Darkest Day".to_string(),
@@ -1117,6 +1163,7 @@ struct CatalogScene {
     content_rect: egui::Rect,
     popup_open: bool,
     focused_widget: Option<egui::Id>,
+    pixels_per_point: f32,
     root: FixtureRoot,
 }
 
@@ -1125,6 +1172,10 @@ fn catalog_scene(
     palette: ThemePalette,
     surface: &str,
 ) -> Harness<'static, CatalogScene> {
+    catalog_scene_with_viewport(size, palette, surface, None)
+}
+
+fn catalog_scene_state(palette: ThemePalette, surface: &str) -> CatalogScene {
     let root = FixtureRoot::new();
     let mut app = isolated_app(&root);
     app.theme_palette = palette;
@@ -1153,9 +1204,28 @@ fn catalog_scene(
     ]);
     app.catalog_runtime.mark_loaded();
     seed_catalog_surface(&mut app, surface);
+    CatalogScene {
+        app,
+        urls: Vec::new(),
+        copied_paths: Vec::new(),
+        content_rect: egui::Rect::NOTHING,
+        popup_open: false,
+        focused_widget: None,
+        pixels_per_point: 0.0,
+        root,
+    }
+}
+
+fn catalog_scene_with_viewport(
+    size: egui::Vec2,
+    palette: ThemePalette,
+    surface: &str,
+    native_scale: Option<f32>,
+) -> Harness<'static, CatalogScene> {
     let mut fonts_ready = false;
     Harness::builder()
         .with_size(size)
+        .with_pixels_per_point(native_scale.unwrap_or(1.0))
         .with_step_dt(1.0 / 60.0)
         .with_max_steps(64)
         .build_state(
@@ -1166,22 +1236,29 @@ fn catalog_scene(
                     ctx.request_repaint();
                     return;
                 }
+                scene.pixels_per_point = ctx.pixels_per_point();
                 seed_catalog_scene_releases(scene);
                 ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
                     scene.app.theme_palette,
                 ));
-                egui::SidePanel::left("catalog_test_rail")
-                    .exact_width(crate::ui::shared::redesign_tokens::REDESIGN_NAV_WIDTH_PX)
-                    .show(ctx, |ui| {
-                        crate::ui::orchestrator::left_rail::render(
-                            ui,
-                            scene.app.theme_palette,
-                            &mut scene.app.nav,
-                            false,
-                            &scene.app.path_validation,
-                            None,
-                        );
-                    });
+                let mut rail = egui::SidePanel::left("catalog_test_rail")
+                    .exact_width(crate::ui::shared::redesign_tokens::REDESIGN_NAV_WIDTH_PX);
+                if native_scale.is_some() {
+                    rail = rail
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .frame(egui::Frame::NONE);
+                }
+                rail.show(ctx, |ui| {
+                    crate::ui::orchestrator::left_rail::render(
+                        ui,
+                        scene.app.theme_palette,
+                        &mut scene.app.nav,
+                        false,
+                        &scene.app.path_validation,
+                        None,
+                    );
+                });
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::NONE
@@ -1213,15 +1290,7 @@ fn catalog_scene(
                     }
                 });
             },
-            CatalogScene {
-                app,
-                urls: Vec::new(),
-                copied_paths: Vec::new(),
-                content_rect: egui::Rect::NOTHING,
-                popup_open: false,
-                focused_widget: None,
-                root,
-            },
+            catalog_scene_state(palette, surface),
         )
 }
 
@@ -1248,8 +1317,7 @@ fn seed_catalog_surface(
             .versions_ui
             .release_list
             .repo = "Fixture/The_Darkest_Day".to_string();
-        app.catalog_screen_state
-            .accept_releases("Fixture/The_Darkest_Day", Ok(vec![fixture_release()]));
+        seed_catalog_release_result(&mut app.catalog_screen_state);
     } else if surface == "forks" {
         app.catalog_runtime
             .open_forks(&mut app.catalog_screen_state, "tdd");
@@ -1353,7 +1421,7 @@ fn catalog_navigation_roundtrip_preserves_wizard() {
     {
         let state = &mut harness.state_mut().app.catalog_screen_state;
         state.editor_step2.versions_ui.release_list.repo = "Fixture/The_Darkest_Day".to_string();
-        state.accept_releases("Fixture/The_Darkest_Day", Ok(vec![fixture_release()]));
+        seed_catalog_release_result(state);
     }
     harness.run();
     {
@@ -1718,7 +1786,12 @@ fn catalog_painted_columns_status_dots_and_detail_link_match() {
                 palette,
                 harness.state().content_rect,
             );
-            assert_catalog_search_and_filters(&shapes, width, harness.state().content_rect);
+            assert_catalog_search_and_filters(
+                &harness,
+                &shapes,
+                width,
+                harness.state().content_rect,
+            );
             assert_catalog_count_clips(&harness, width);
             assert_catalog_footer_fits(&harness, false);
             assert!(
@@ -1790,12 +1863,48 @@ fn seed_catalog_scene_releases(scene: &mut CatalogScene) {
         .as_ref()
     {
         let repo = form.repo.clone();
+        if form.kind == crate::app::source_form::SourceKind::GitLab {
+            let context = crate::app::github_release_list::RepositorySession::new(
+                std::sync::Arc::clone(&scene.app.gitlab_auth.session),
+            );
+            scene
+                .app
+                .catalog_screen_state
+                .editor_step2
+                .versions_ui
+                .release_list = crate::app::github_release_list::ReleaseListState {
+                provider: Some(mod_downloads::RepositoryProvider::GitLab),
+                context,
+                request_id: 0,
+                repo,
+                status: crate::app::github_release_list::ReleaseListStatus::RepositoryReady(vec![
+                    crate::app::gitlab_release_list::RepositoryReleaseChoice {
+                        provider: mod_downloads::RepositoryProvider::GitLab,
+                        tag: "v3".to_string(),
+                        title: "Chosen GitLab release".to_string(),
+                        published_at: None,
+                        prerelease: None,
+                        assets: vec![crate::app::gitlab_release_list::RepositoryAssetChoice {
+                            name: "fixture-win.zip".to_string(),
+                            download_url: "https://example.invalid/fixture-win.zip".to_string(),
+                            size: Some(4096),
+                            content_type: None,
+                            source_archive: false,
+                        }],
+                    },
+                ]),
+            };
+            return;
+        }
         scene
             .app
             .catalog_screen_state
             .editor_step2
             .versions_ui
             .release_list = crate::app::github_release_list::ReleaseListState {
+            provider: Some(mod_downloads::RepositoryProvider::GitHub),
+            context: None,
+            request_id: 0,
             repo,
             status: crate::app::github_release_list::ReleaseListStatus::Ready(vec![
                 fixture_release(),
@@ -1920,6 +2029,40 @@ fn catalog_detail_text_and_glyph_share_external_target() {
             "https://github.com/Fixture/The_Darkest_Day"
         );
     }
+}
+
+#[test]
+fn catalog_fork_arrow_opens_the_fork_without_selecting_it() {
+    let _ambient_lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ambient_guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    let mut harness = catalog_scene(egui::vec2(1570.0, 1002.0), ThemePalette::Dark, "forks");
+    let bounds = harness
+        .output()
+        .shapes
+        .iter()
+        .find_map(|shape| text_bounds(&shape.shape, "\u{f08e}"))
+        .unwrap();
+    let repo = harness
+        .state()
+        .app
+        .catalog_screen_state
+        .source("tdd")
+        .unwrap()
+        .github
+        .clone();
+
+    catalog_pointer_click(&mut harness, bounds.center());
+
+    let scene = harness.state();
+    assert_eq!(scene.urls, [fixture_fork().html_url]);
+    let catalog = &scene.app.catalog_screen_state;
+    assert_eq!(catalog.source("tdd").unwrap().github, repo);
+    assert_eq!(
+        catalog.editor_step2.versions_ui.sheet,
+        Some(crate::app::state::VersionsSheet::Forks)
+    );
 }
 
 fn assert_catalog_clipping(
@@ -2190,11 +2333,23 @@ fn catalog_footer_links_clear_selection_and_open_paths() {
     }
 }
 
-fn assert_catalog_search_and_filters(shapes: &[egui::Shape], width: u16, content: egui::Rect) {
-    let placeholder = shapes
+fn assert_catalog_search_and_filters(
+    harness: &Harness<'_, CatalogScene>,
+    shapes: &[egui::Shape],
+    width: u16,
+    content: egui::Rect,
+) {
+    let (placeholder, clip) = harness
+        .output()
+        .shapes
         .iter()
-        .find_map(|shape| text_bounds(shape, "Search mods, source labels or TP2\u{2026}"))
+        .find_map(|clipped| {
+            text_bounds(&clipped.shape, "Search mods, source labels or TP2\u{2026}")
+                .map(|bounds| (bounds, clipped.clip_rect))
+        })
         .unwrap();
+    let visible_placeholder = placeholder.intersect(clip);
+    assert!(visible_placeholder.is_positive());
     let title = shapes
         .iter()
         .find_map(|shape| text_bounds(shape, "Mod catalog"))
@@ -2204,7 +2359,7 @@ fn assert_catalog_search_and_filters(shapes: &[egui::Shape], width: u16, content
         .find_map(|shape| match shape {
             egui::Shape::Rect(rect)
                 if rect.stroke.width > 0.0
-                    && rect.rect.contains(placeholder.center())
+                    && rect.rect.contains(visible_placeholder.center())
                     && rect.rect.height() >= 36.0
                     && rect.rect.height() <= 40.0 =>
             {
@@ -2212,7 +2367,19 @@ fn assert_catalog_search_and_filters(shapes: &[egui::Shape], width: u16, content
             }
             _ => None,
         })
-        .unwrap_or_else(|| panic!("{width}: missing full-height native search border"));
+        .unwrap_or_else(|| {
+            let candidates = shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(rect.rect),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            panic!(
+                "{width}: missing full-height native search border: hint={placeholder:?} clip={clip:?} visible={visible_placeholder:?} candidates={candidates:?}"
+            )
+        });
+    assert!(search.contains_rect(visible_placeholder));
     assert!(
         search.left() >= title.left() && search.right() < content.right(),
         "{width}: search border {search:?} does not align to right page edge"
@@ -2234,6 +2401,14 @@ fn assert_catalog_search_and_filters(shapes: &[egui::Shape], width: u16, content
             _ => None,
         })
         .unwrap_or_else(|| panic!("missing native search magnifier beside {placeholder:?}"));
+    assert!(search.contains_rect(egui::Rect::from_center_size(
+        magnifier.center,
+        egui::Vec2::splat(magnifier.radius * 2.0),
+    )));
+    println!(
+        "SEARCH {width}: hint={placeholder:?} clip={clip:?} visible={visible_placeholder:?} border={search:?} magnifier={:?}",
+        magnifier.center
+    );
     assert!(shapes.iter().any(|shape| {
         match shape {
             egui::Shape::LineSegment { points, stroke } => {
@@ -2248,6 +2423,10 @@ fn assert_catalog_search_and_filters(shapes: &[egui::Shape], width: u16, content
             _ => false,
         }
     }));
+    assert_catalog_filters(shapes, width, content);
+}
+
+fn assert_catalog_filters(shapes: &[egui::Shape], width: u16, content: egui::Rect) {
     for label in [
         "All (1271)",
         "GitHub (1269)",
@@ -2734,7 +2913,9 @@ fn assert_catalog_footer_fits(harness: &Harness<'_, CatalogScene>, running: bool
                 let egui::Shape::Text(text) = shape else {
                     continue;
                 };
-                if !text.galley.text().starts_with(label) {
+                if !text.galley.text().starts_with(label)
+                    || (["Download", "Extract"].contains(&label) && text.galley.text() != label)
+                {
                     continue;
                 }
                 let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
@@ -3168,7 +3349,7 @@ fn catalog_search_grows_with_live_resize_and_preserves_query() {
         harness.set_size(egui::vec2(f32::from(width), 813.0));
         harness.run();
         let query = catalog_painted_text(&harness, "resize query");
-        let search = catalog_painted_card(&harness, "resize query");
+        let search = catalog_toolbar_widget(&harness, "resize query");
         let labels = [
             "All (",
             "GitHub (",
@@ -3176,8 +3357,14 @@ fn catalog_search_grows_with_live_resize_and_preserves_query() {
             "Morpheus Mart (",
             "Direct archives (",
         ];
-        let tabs = labels.map(|label| catalog_painted_text(&harness, label));
+        let tabs = labels.map(|label| catalog_toolbar_widget(&harness, label));
         let content = harness.state().content_rect;
+        let viewport =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(f32::from(width), 813.0));
+        assert!(search.width() >= 140.0);
+        assert!(content.contains_rect(search));
+        assert!(viewport.contains_rect(search));
+        assert!(search.contains_rect(query));
         let filter = catalog_painted_text(&harness, "Filter");
         assert!(filter.right() <= content.right());
         assert!(filter.left() > search.right());
@@ -3203,9 +3390,10 @@ fn catalog_search_grows_with_live_resize_and_preserves_query() {
     let [(normal, tabs), (wide, wide_tabs), (restored, restored_tabs)] = inline.as_slice() else {
         panic!("missing inline resize measurements");
     };
-    assert!((wide.width() - normal.width() - 290.0).abs() < 1.0);
-    assert!((wide.left() - normal.left()).abs() < 1.0);
-    assert_eq!(tabs, wide_tabs);
+    let tab_growth = wide_tabs[4].right() - tabs[4].right();
+    assert!(wide.width() > normal.width());
+    assert!((wide.width() - normal.width() - (290.0 - tab_growth)).abs() < 1.0);
+    assert!((wide.left() - normal.left() - tab_growth).abs() < 1.0);
     assert_eq!(tabs, restored_tabs);
     assert_eq!(normal, restored);
 }
@@ -4827,12 +5015,19 @@ fn catalog_type_capture(harness: &mut Harness<'_, CatalogScene>, name: &str) {
     if let Some(directory) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR") {
         let directory = PathBuf::from(directory);
         assert!(directory.is_absolute());
-        std::fs::create_dir_all(&directory).unwrap();
-        harness
-            .render()
-            .unwrap()
-            .save(directory.join(format!("filter-{name}.png")))
-            .unwrap();
+        let image = harness.render().unwrap();
+        std::fs::create_dir_all(&directory).unwrap_or_else(|error| {
+            panic!(
+                "cannot create screenshot directory {}: {error}",
+                directory.display()
+            )
+        });
+        let path = directory.join(format!("filter-{name}.png"));
+        let mut file = std::fs::File::create(&path)
+            .unwrap_or_else(|error| panic!("cannot create screenshot {}: {error}", path.display()));
+        image
+            .write_to(&mut file, image::ImageFormat::Png)
+            .unwrap_or_else(|error| panic!("cannot encode screenshot {}: {error}", path.display()));
     }
 }
 
@@ -5039,14 +5234,14 @@ fn catalog_full_toolbar_geometry(
     let search = catalog_toolbar_widget(harness, "Search mods, source labels or TP2\u{2026}");
     let filter = catalog_toolbar_widget(harness, caption);
     let content = harness.state().content_rect;
-    let tabs = [
+    let labels = [
         "All (",
         "GitHub (",
         "Weaselmods (",
         "Morpheus Mart (",
         "Direct archives (",
-    ]
-    .map(|label| catalog_painted_text(harness, label));
+    ];
+    let tabs = labels.map(|label| catalog_toolbar_widget(harness, label));
     assert!(content.contains_rect(search));
     assert!(content.contains_rect(filter));
     assert!(
@@ -5058,8 +5253,9 @@ fn catalog_full_toolbar_geometry(
     for pair in tabs.windows(2) {
         assert!(!pair[0].intersects(pair[1]));
     }
-    for tab in tabs {
+    for (tab, label) in tabs.into_iter().zip(labels) {
         assert!(content.contains_rect(tab));
+        assert!(tab.contains_rect(catalog_painted_text(harness, label)));
         if width >= 1280 {
             assert!(
                 (tab.center().y - search.center().y).abs() < 2.0,
@@ -5070,7 +5266,13 @@ fn catalog_full_toolbar_geometry(
             assert!(tab.bottom() < search.top());
         }
     }
-    println!("FULL_TOOLBAR {width} {caption}: search={search:?} filter={filter:?}");
+    let table_header = catalog_type_visible_text(harness, "Mod").unwrap();
+    assert!(table_header.top() > search.bottom());
+    assert!(table_header.top() - search.bottom() < 64.0);
+    println!(
+        "FULL_TOOLBAR {width} {caption}: scale={} content={content:?} tabs={tabs:?} search={search:?} filter={filter:?}",
+        harness.state().pixels_per_point
+    );
     search
 }
 
@@ -5091,6 +5293,7 @@ fn catalog_full_toolbar_states(harness: &mut Harness<'_, CatalogScene>, theme: &
             format!("Filter ({count})")
         };
         let normal = catalog_full_toolbar_geometry(harness, 1280, &caption);
+        let normal_tabs = catalog_toolbar_widget(harness, "Direct archives (");
         catalog_type_capture(harness, &format!("full-1280-closed-{count}-{theme}"));
         let filter = catalog_painted_text(harness, &caption);
         catalog_pointer_click(harness, filter.center());
@@ -5103,7 +5306,10 @@ fn catalog_full_toolbar_states(harness: &mut Harness<'_, CatalogScene>, theme: &
             assert!(harness.state().popup_open);
             let search = catalog_full_toolbar_geometry(harness, width, &caption);
             if width == 1570 {
-                assert!((search.width() - normal.width() - 290.0).abs() < 1.0);
+                let wide_tabs = catalog_toolbar_widget(harness, "Direct archives (");
+                let tab_growth = wide_tabs.right() - normal_tabs.right();
+                assert!(search.width() > normal.width());
+                assert!((search.width() - normal.width() - (290.0 - tab_growth)).abs() < 1.0);
             } else if width == 1280 {
                 assert_eq!(search, normal);
             }
@@ -5168,6 +5374,124 @@ fn catalog_full_default_normal_1280_toolbar_stays_inline() {
         assert_eq!(harness.state().app.catalog_screen_state.query, "baldur");
         let search = catalog_toolbar_widget(&harness, "baldur");
         assert!(search.contains_rect(catalog_painted_text(&harness, "baldur")));
+    }
+}
+
+#[test]
+fn catalog_native_provider_toolbar_stays_inline_at_reference_scales() {
+    let _ambient_lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ambient_guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    for (palette, theme) in [(ThemePalette::Dark, "dark"), (ThemePalette::Light, "light")] {
+        for scale in [1.0, 1.5] {
+            let mut harness = catalog_scene_with_viewport(
+                egui::vec2(1280.0, 813.0),
+                palette,
+                "main",
+                Some(scale),
+            );
+            harness
+                .state_mut()
+                .app
+                .catalog_screen_state
+                .replace_from_texts(mod_downloads::default_mod_downloads_content(), "");
+            let mut original = None;
+            for (step, width) in [1280_u16, 1570, 900, 1280].into_iter().enumerate() {
+                harness.set_size(egui::vec2(f32::from(width), 813.0));
+                harness.run();
+                assert!((harness.state().pixels_per_point - scale).abs() < f32::EPSILON);
+                let search = catalog_full_toolbar_geometry(&harness, width, "Filter");
+                if step == 0 {
+                    original = Some(search);
+                } else if step == 3 {
+                    assert_eq!(Some(search), original);
+                }
+                catalog_type_capture(
+                    &mut harness,
+                    &format!("native-{width}-{theme}-{scale}-{step}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn catalog_toolbar_keyboard_search_preserves_gitlab_sources_and_selection() {
+    let _ambient_lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ambient_guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    for palette in [ThemePalette::Dark, ThemePalette::Light] {
+        for width in [1280_u16, 900] {
+            let mut harness = catalog_scene_with_viewport(
+                egui::vec2(f32::from(width), 813.0),
+                palette,
+                "main",
+                Some(1.5),
+            );
+            let mut sources = catalog_type_sources();
+            let mut gitlab = github_source();
+            gitlab.tp2 = "gitlab-fixture".to_owned();
+            gitlab.name = "GitLab fixture".to_owned();
+            gitlab.github = None;
+            gitlab.exact_github.clear();
+            gitlab.gitlab = Some("Fixture/Subgroup/Mod".to_owned());
+            gitlab.url = "https://gitlab.com/Fixture/Subgroup/Mod".to_owned();
+            sources.push(gitlab);
+            harness
+                .state_mut()
+                .app
+                .catalog_screen_state
+                .replace_sources(sources, None);
+            harness.run();
+            let selected = harness
+                .state()
+                .app
+                .catalog_screen_state
+                .selected_tp2
+                .clone();
+            let search =
+                catalog_toolbar_widget(&harness, "Search mods, source labels or TP2\u{2026}");
+            catalog_pointer_click(&mut harness, search.center());
+            harness
+                .input_mut()
+                .events
+                .push(egui::Event::Text("gitlab fixture".to_owned()));
+            harness.run();
+            assert_eq!(
+                harness.state().app.catalog_screen_state.query,
+                "gitlab fixture"
+            );
+            assert!(catalog_type_visible_text(&harness, "GitLab (1)").is_none());
+            let state = &harness.state().app.catalog_screen_state;
+            assert_eq!(state.kind, CatalogKind::All);
+            assert_eq!(state.visible_rows().len(), 1);
+            assert_eq!(state.rows[state.visible_rows()[0]].tp2, "gitlab-fixture");
+            let github = catalog_painted_text(&harness, "GitHub (");
+            catalog_pointer_click(&mut harness, github.center());
+            let state = &harness.state().app.catalog_screen_state;
+            assert_eq!(state.kind, CatalogKind::GitHub);
+            assert_eq!(state.visible_rows(), [] as [usize; 0]);
+            assert_eq!(state.selected_tp2, selected);
+            let all = catalog_painted_text(&harness, "All (");
+            catalog_pointer_click(&mut harness, all.center());
+            let state = &harness.state().app.catalog_screen_state;
+            assert_eq!(state.kind, CatalogKind::All);
+            assert_eq!(state.visible_rows().len(), 1);
+            assert_eq!(state.rows[state.visible_rows()[0]].tp2, "gitlab-fixture");
+            assert_eq!(state.selected_tp2, selected);
+            let search = catalog_toolbar_widget(&harness, "gitlab fixture");
+            catalog_pointer_click(&mut harness, search.center());
+            harness.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            harness.press_key(egui::Key::Backspace);
+            harness.run();
+            let state = &harness.state().app.catalog_screen_state;
+            assert_eq!(state.query, "");
+            assert_eq!(state.visible_rows().len(), 5);
+            assert_eq!(state.selected_tp2, selected);
+            assert_eq!(state.focused_tp2.as_deref(), Some("tdd"));
+        }
     }
 }
 
@@ -5310,8 +5634,8 @@ fn source_categories_sheet_scroll<T>(harness: &mut Harness<'_, T>, size: egui::V
             modifiers: egui::Modifiers::NONE,
         },
     ]);
-    harness.run();
     harness.run_steps(12);
+    harness.run();
 }
 
 fn source_categories_sheet_click<T>(harness: &mut Harness<'_, T>, text: &str) {
@@ -5687,6 +6011,44 @@ fn source_categories_editor_all_configured_choices_scroll_and_footer() {
 }
 
 #[test]
+fn source_categories_editor_crowded_chips_remain_readable() {
+    let _lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    for (theme, palette) in [("dark", ThemePalette::Dark), ("light", ThemePalette::Light)] {
+        for (width, size) in [
+            ("normal", egui::vec2(1570.0, 1002.0)),
+            ("narrow", egui::vec2(1100.0, 760.0)),
+        ] {
+            let mut harness = source_tag_versions_scene(size, palette);
+            let categories = [
+                "Tweaks", "Rules", "BG1", "BG2", "BGEE", "SoD", "BG2EE", "EET", "Tutu", "BGT",
+                "IWD", "IWDEE",
+            ];
+            let versions = &mut harness.state_mut().app.wizard_state.step2.versions_ui;
+            versions.source_form.as_mut().unwrap().kept.categories =
+                categories.iter().map(|value| (*value).to_owned()).collect();
+            harness.run();
+            source_categories_sheet_scroll(&mut harness, size, -3000.0);
+            for category in categories {
+                let text = format!("{category}  ×");
+                let bounds = catalog_painted_text(&harness, &text);
+                assert!(harness.output().shapes.iter().any(|shape| {
+                    text_bounds(&shape.shape, &text).is_some()
+                        && shape.clip_rect.contains_rect(bounds)
+                }));
+                assert!(
+                    bounds.width() >= 20.0 && bounds.height() < 24.0,
+                    "{category}: {bounds:?}"
+                );
+            }
+            source_categories_sheet_capture(&mut harness, &format!("crowded-wrap-{theme}-{width}"));
+        }
+    }
+}
+
+#[test]
 fn source_tag_editor_empty_input_and_selected_first() {
     let _lock = mod_downloads::AMBIENT_TEST_LOCK
         .lock()
@@ -5768,6 +6130,7 @@ fn source_tag_versions_scene(
             content_rect: egui::Rect::NOTHING,
             popup_open: false,
             focused_widget: None,
+            pixels_per_point: 1.0,
         },
     )
 }
@@ -6029,8 +6392,9 @@ fn catalog_backdrop_scene(
         ));
         if surface == "versions-forks" {
             app.wizard_state.step2.mod_download_forks = vec![fixture_fork()];
-            app.wizard_state.step2.mod_download_forks_popup_tp2 = "tdd".to_owned();
-            app.wizard_state.step2.mod_download_forks_popup_label = "The Darkest Day".to_owned();
+            app.wizard_state.step2.mod_download_forks_popup_target.tp2 = "tdd".to_owned();
+            app.wizard_state.step2.mod_download_forks_popup_target.label =
+                "The Darkest Day".to_owned();
         }
     } else {
         seed_catalog_surface(&mut app, surface);
@@ -6069,6 +6433,7 @@ fn catalog_backdrop_scene(
                 content_rect: egui::Rect::NOTHING,
                 popup_open: false,
                 focused_widget: None,
+                pixels_per_point: 1.0,
             },
         )
 }
@@ -6781,5 +7146,430 @@ fn working_folders_catalog_destination_rejects_all_equal_and_nested_pairs() {
     destination.validate().unwrap();
     for path in siblings {
         assert!(!path.exists());
+    }
+}
+
+#[test]
+fn gitlab_catalog_actual_request_preserves_every_selector_and_provider() {
+    let mut source = github_source();
+    source.github = None;
+    source.exact_github.clear();
+    source.gitlab = Some("Group/Sub/Mod".to_string());
+    source.exact_gitlab = vec!["Other/Sub/Mod".to_string()];
+    source.url = "https://gitlab.com/Group/Sub/Mod".to_string();
+    source.name = "Chosen GitLab name".to_string();
+    source.channel = Some("release".to_string());
+    source.commit = Some("commit-value".to_string());
+    source.tag = Some("Case/Tag".to_string());
+    source.branch = Some("Feature/Case".to_string());
+    source.release = Some("v2".to_string());
+    source.asset = Some("named.zip".to_string());
+    let request = super::catalog_runtime::resolver_request(&source);
+    assert_eq!(
+        request.provider,
+        Some(mod_downloads::RepositoryProvider::GitLab)
+    );
+    assert_eq!(request.repo, "Group/Sub/Mod");
+    assert_eq!(request.label, source.name);
+    assert_eq!(request.tp_file, source.tp2);
+    assert_eq!(request.source_id, source.source_id);
+    assert_eq!(request.exact_gitlab, source.exact_gitlab);
+    assert_eq!(request.exact_github, Vec::<String>::new());
+    assert_eq!(request.commit, source.commit);
+    assert_eq!(request.tag, source.tag);
+    assert_eq!(request.branch, source.branch);
+    assert_eq!(request.release, source.release);
+    assert_eq!(request.asset, source.asset);
+    assert_eq!(request.channel, source.channel);
+    assert_eq!(request.source_url, source.url);
+}
+
+#[test]
+fn gitlab_catalog_actual_global_save_preserves_name_and_complete_form() {
+    let root = FixtureRoot::new();
+    let mut source = github_source();
+    source.github = None;
+    source.exact_github.clear();
+    source.gitlab = Some("Group/Sub/Mod".to_string());
+    source.exact_gitlab = vec!["Other/Sub/Mod".to_string()];
+    source.tp2 = "gitlab-gl4-save".to_string();
+    source.name = "Chosen GitLab name".to_string();
+    source.url = "https://gitlab.com/Group/Sub/Mod".to_string();
+    source.release = Some("v2".to_string());
+    source.asset = Some("named.zip".to_string());
+    let form = source_form::from_source(
+        &source,
+        SourceFormIdentity::default(),
+        ModSourceEditDestination::GlobalDefault,
+        "catalog:gitlab",
+    );
+    let mut wizard = crate::app::state::WizardState::default();
+    crate::app::app_step2_router::save_global_source_form(&mut wizard, &form).unwrap();
+    let saved = std::fs::read_to_string(mod_downloads::mod_downloads_user_path()).unwrap();
+    let loaded = mod_downloads::load_mod_download_sources_from_texts("", &saved, "");
+    assert!(loaded.error.is_none(), "{:?}", loaded.error);
+    let retained = loaded
+        .sources
+        .iter()
+        .find(|value| value.tp2 == "gitlab-gl4-save")
+        .unwrap();
+    assert_eq!(
+        loaded.mod_name("gitlab-gl4-save").as_deref(),
+        Some("Chosen GitLab name")
+    );
+    assert_eq!(retained.gitlab, source.gitlab);
+    assert_eq!(retained.exact_gitlab, source.exact_gitlab);
+    assert_eq!(retained.release, source.release);
+    assert_eq!(retained.asset, source.asset);
+    assert_eq!(retained.aliases, source.aliases);
+    assert_eq!(retained.config_files, source.config_files);
+    assert_eq!(retained.subdir_require, source.subdir_require);
+    assert!(root.join("config").exists());
+}
+
+#[test]
+fn gitlab_gl6_catalog_production_page_and_editor_scenes() {
+    let _ambient_lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ambient_guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    for (theme, palette) in [("dark", ThemePalette::Dark), ("light", ThemePalette::Light)] {
+        for (width, size) in [
+            ("normal", egui::vec2(1570.0, 1002.0)),
+            ("narrow", egui::vec2(1100.0, 760.0)),
+        ] {
+            for editor in [false, true] {
+                let mut harness = catalog_scene(size, palette, "main");
+                let scene = harness.state_mut();
+                scene.app.wizard_state.github_auth_login.clear();
+                let mut source = github_source();
+                source.github = None;
+                source.gitlab = Some("Group/Sub/The_Darkest_Day".to_string());
+                source.url = "https://gitlab.com/Group/Sub/The_Darkest_Day".to_string();
+                source.exact_github.clear();
+                source.release = Some("v3".to_string());
+                source.asset = Some("fixture-win.zip".to_string());
+                scene
+                    .app
+                    .catalog_screen_state
+                    .replace_from_texts(&source_text(&[source]), "");
+                scene.app.catalog_screen_state.focus("tdd");
+                if editor {
+                    scene.app.catalog_screen_state.open_editor("tdd");
+                }
+                harness.run_steps(4);
+                assert_visible_text(
+                    &harness,
+                    if editor {
+                        "Save to My default"
+                    } else {
+                        "Mod catalog"
+                    },
+                    size,
+                );
+                assert_eq!(
+                    harness
+                        .state()
+                        .app
+                        .catalog_screen_state
+                        .source("tdd")
+                        .unwrap()
+                        .gitlab
+                        .as_deref(),
+                    Some("Group/Sub/The_Darkest_Day")
+                );
+                if let Some(directory) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR") {
+                    let path = PathBuf::from(directory);
+                    std::fs::create_dir_all(&path).unwrap();
+                    harness
+                        .render()
+                        .unwrap()
+                        .save(path.join(format!(
+                            "gitlab-catalog-{}-{theme}-{width}.png",
+                            if editor { "editor" } else { "main" }
+                        )))
+                        .unwrap();
+                }
+            }
+        }
+    }
+}
+
+fn catalog_filtered_height_seed(harness: &mut Harness<'_, CatalogScene>) {
+    let mut source = fixture_sources()[3].clone();
+    source.tp2 = "forgottenarmament".to_owned();
+    source.name = "Forgotten Armament".to_owned();
+    source.source_id = "primary".to_owned();
+    source.source_label = "Primary".to_owned();
+    let mut sources = vec![source.clone()];
+    for index in 0..12 {
+        let mut mart = source.clone();
+        mart.tp2 = format!("mart{index}");
+        mart.name = if index < 3 {
+            format!("Quest {index}")
+        } else {
+            format!("Store {index}")
+        };
+        sources.push(mart);
+    }
+    let state = &mut harness.state_mut().app.catalog_screen_state;
+    state.replace_from_texts(&source_text(&sources), "");
+    state.focus("forgottenarmament");
+    state.choose_source("forgottenarmament", "primary");
+    state.selected_tp2 = BTreeSet::from(["forgottenarmament".to_owned(), "mart0".to_owned()]);
+    state.kind = CatalogKind::MorpheusMart;
+    state.query = "arm".to_owned();
+    assert_eq!(state.visible_rows().len(), 1);
+    state.open_editor("forgottenarmament");
+    let form = state.editor_step2.versions_ui.source_form.as_mut().unwrap();
+    form.kind = SourceKind::GitLab;
+    form.repo = "morpheus562/Forgotten-Armament".to_owned();
+    form.follow = Follow::Release;
+    form.asset = AssetPick::SourceZip;
+    let edited = source_form::source_form_save_text(form);
+    state.editor_step2.versions_ui.sheet = None;
+    state.editor_step2.versions_ui.source_form = None;
+    state.replace_from_texts(&source_text(&sources), &edited);
+    assert!(state.error.is_none(), "{:?}", state.error);
+    assert_eq!(state.visible_rows(), [] as [usize; 0]);
+    harness.run();
+}
+
+fn catalog_filtered_height_identity(harness: &Harness<'_, CatalogScene>) {
+    let state = &harness.state().app.catalog_screen_state;
+    assert_eq!(state.focused_tp2.as_deref(), Some("forgottenarmament"));
+    assert_eq!(state.kind, CatalogKind::MorpheusMart);
+    assert_eq!(
+        state.selected_tp2,
+        BTreeSet::from(["forgottenarmament".to_owned(), "mart0".to_owned()])
+    );
+    let source = state.source("forgottenarmament").unwrap();
+    assert_eq!(source.source_id, "primary");
+    assert_eq!(
+        source.gitlab.as_deref(),
+        Some("morpheus562/Forgotten-Armament")
+    );
+    assert_eq!(
+        source.url,
+        "https://gitlab.com/morpheus562/Forgotten-Armament"
+    );
+    assert!(source.github.is_none());
+}
+
+fn catalog_filtered_height_visible(harness: &Harness<'_, CatalogScene>, label: &str) {
+    let mut found = false;
+    for clipped in &harness.output().shapes {
+        if let Some(bounds) = text_bounds(&clipped.shape, label) {
+            assert!(
+                clipped.clip_rect.contains_rect(bounds),
+                "{label}: {bounds:?} clipped by {:?}",
+                clipped.clip_rect
+            );
+            found = true;
+        }
+    }
+    assert!(found, "missing visible details text {label}");
+}
+
+fn catalog_filtered_height_cards(
+    harness: &Harness<'_, CatalogScene>,
+) -> (egui::Rect, egui::Rect, egui::Rect) {
+    let table = catalog_painted_card(harness, "Mod");
+    let details = catalog_painted_card(harness, "Source provided by: Your saved source");
+    let footer = catalog_painted_text(harness, "2 mods selected");
+    assert!(
+        (table.top() - details.top()).abs() <= 1.0,
+        "{table:?} {details:?}"
+    );
+    assert!(
+        (table.bottom() - details.bottom()).abs() <= 1.0,
+        "{table:?} {details:?}"
+    );
+    assert!(
+        details.height() > (footer.top() - table.top()) * 0.85,
+        "collapsed body: {details:?} {footer:?}"
+    );
+    assert!(details.bottom() < footer.top());
+    assert_catalog_footer_fits(harness, false);
+    (table, details, footer)
+}
+
+#[test]
+fn catalog_filtered_height_retains_edited_gitlab_across_result_counts() {
+    let _lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    let _names = crate::app::mod_display_name::NamesShownForTest::new(true);
+    for (theme, palette) in [("dark", ThemePalette::Dark), ("light", ThemePalette::Light)] {
+        for scale in [1.0, 1.5] {
+            for size in [egui::vec2(1570.0, 1002.0), egui::vec2(1280.0, 760.0)] {
+                let mut harness = catalog_scene_with_viewport(size, palette, "main", Some(scale));
+                catalog_filtered_height_seed(&mut harness);
+                let expected = catalog_filtered_height_cards(&harness);
+                for (name, query, count) in [
+                    ("ordinary", "", 12),
+                    ("zero", "arm", 0),
+                    ("one", "Quest 0", 1),
+                    ("few", "Quest", 3),
+                    ("restored", "", 12),
+                ] {
+                    harness.state_mut().app.catalog_screen_state.query = query.to_owned();
+                    harness.run();
+                    assert_eq!(
+                        harness
+                            .state()
+                            .app
+                            .catalog_screen_state
+                            .visible_rows()
+                            .len(),
+                        count
+                    );
+                    catalog_filtered_height_identity(&harness);
+                    assert_eq!(catalog_filtered_height_cards(&harness), expected);
+                    assert_visible_text(&harness, "Forgotten Armament", size);
+                    let caption = catalog_painted_text(&harness, "GitLab ·");
+                    assert!(expected.1.contains_rect(caption));
+                    assert!(harness.output().shapes.iter().any(|clipped| {
+                        let mut shapes = Vec::new();
+                        catalog_shapes(&clipped.shape, &mut shapes);
+                        clipped.clip_rect.contains_rect(caption)
+                            && shapes.iter().any(|shape| {
+                                matches!(shape, egui::Shape::Text(text)
+                                    if text.galley.text().starts_with("GitLab ·")
+                                        && egui::Rect::from_min_size(text.pos, text.galley.size()) == caption)
+                            })
+                    }));
+                    if size.x > 1280.0 {
+                        assert!(expected.1.contains_rect(catalog_painted_text(
+                            &harness,
+                            "GitLab · morpheus562/Forgotten-Armament"
+                        )));
+                    } else if name == "ordinary" {
+                        catalog_hover_text(
+                            &mut harness,
+                            caption.center(),
+                            "GitLab · morpheus562/Forgotten-Armament\nVersion: Newest release",
+                        );
+                        harness
+                            .input_mut()
+                            .events
+                            .push(egui::Event::PointerMoved(egui::pos2(230.0, 30.0)));
+                        harness.run();
+                    }
+                    assert_visible_text(&harness, "Edit source…", size);
+                    catalog_filtered_height_visible(&harness, "Edit source…");
+                    if count == 0 {
+                        assert_visible_text(
+                            &harness,
+                            "No matching mods. Clear the search or filters, or choose All.",
+                            size,
+                        );
+                    }
+                    if scale > 1.0 && name != "restored" && (size.x > 1280.0 || name == "zero") {
+                        catalog_capture_compact(
+                            &mut harness,
+                            &format!("filtered-height-{theme}-{}-{name}", size.x),
+                        );
+                    }
+                    println!(
+                        "FILTERED_HEIGHT {theme} {size:?} scale={scale} rows={count}: {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn catalog_filtered_height_zero_rows_scroll_resize_and_placeholders() {
+    let _lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    let _names = crate::app::mod_display_name::NamesShownForTest::new(true);
+    for (theme, palette) in [("dark", ThemePalette::Dark), ("light", ThemePalette::Light)] {
+        let size = egui::vec2(1280.0, 760.0);
+        let mut harness = catalog_scene_with_viewport(size, palette, "main", Some(1.5));
+        catalog_filtered_height_seed(&mut harness);
+        let expected = catalog_filtered_height_cards(&harness);
+        harness.state_mut().app.catalog_runtime.outcomes.insert(
+            "forgottenarmament".to_owned(),
+            CatalogItemOutcome::Failed("Tall filtered fixture line\n".repeat(80)),
+        );
+        harness.run();
+        let before = catalog_painted_text(&harness, "Download this mod");
+        catalog_picker_wheel(&mut harness, expected.1.center(), -240.0);
+        let after = catalog_painted_text(&harness, "Download this mod");
+        assert!(after.top() < before.top() - 20.0, "{before:?} -> {after:?}");
+        assert_eq!(catalog_painted_card(&harness, "Mod"), expected.0);
+        assert_eq!(
+            catalog_painted_text(&harness, "2 mods selected"),
+            expected.2
+        );
+        let mut clipped_outcome = false;
+        for clipped in &harness.output().shapes {
+            let mut shapes = Vec::new();
+            catalog_shapes(&clipped.shape, &mut shapes);
+            for shape in shapes {
+                if let egui::Shape::Text(text) = shape
+                    && text.galley.text().contains("Tall filtered fixture line")
+                {
+                    assert!(clipped.clip_rect.bottom() <= expected.1.bottom());
+                    assert!(clipped.clip_rect.top() >= expected.1.top());
+                    clipped_outcome = true;
+                }
+            }
+        }
+        assert!(clipped_outcome);
+        catalog_capture_compact(
+            &mut harness,
+            &format!("filtered-height-{theme}-1280-scrolled"),
+        );
+        harness.state_mut().app.catalog_runtime.outcomes.clear();
+        catalog_picker_wheel(&mut harness, expected.1.center(), 2000.0);
+        assert_visible_text(&harness, "Download this mod", size);
+        catalog_filtered_height_visible(&harness, "Download this mod");
+        harness.state_mut().app.catalog_screen_state.query.clear();
+        harness.run();
+        assert_eq!(catalog_filtered_height_cards(&harness), expected);
+        harness.state_mut().app.catalog_screen_state.query = "arm".to_owned();
+        harness.set_size(egui::vec2(900.0, 760.0));
+        harness.run();
+        let table = catalog_painted_card(&harness, "Mod");
+        catalog_picker_wheel(&mut harness, table.center(), -500.0);
+        assert_visible_text(&harness, "Forgotten Armament", egui::vec2(900.0, 760.0));
+        assert_visible_text(&harness, "Download this mod", egui::vec2(900.0, 760.0));
+        catalog_filtered_height_visible(&harness, "Download this mod");
+        assert_catalog_footer_fits(&harness, false);
+        catalog_filtered_height_identity(&harness);
+        catalog_capture_compact(
+            &mut harness,
+            &format!("filtered-height-{theme}-900-zero-scrolled"),
+        );
+        harness.set_size(size);
+        harness.run();
+        assert_eq!(catalog_filtered_height_cards(&harness), expected);
+        assert_eq!(harness.state().app.catalog_screen_state.query, "arm");
+        catalog_filtered_height_identity(&harness);
+        harness.state_mut().app.catalog_screen_state.focused_tp2 = None;
+        harness.run();
+        let placeholder =
+            catalog_painted_card(&harness, "Select a mod to see its download sources.");
+        assert!((placeholder.height() - expected.1.height()).abs() <= 1.0);
+        assert_visible_text(&harness, "Select a mod to see its download sources.", size);
+        harness
+            .state_mut()
+            .app
+            .catalog_screen_state
+            .replace_sources(Vec::new(), None);
+        harness.run();
+        assert_eq!(catalog_painted_card(&harness, "Mod"), expected.0);
+        assert_visible_text(
+            &harness,
+            "No configured download sources are available.",
+            size,
+        );
+        assert_visible_text(&harness, "Select a mod to see its download sources.", size);
     }
 }

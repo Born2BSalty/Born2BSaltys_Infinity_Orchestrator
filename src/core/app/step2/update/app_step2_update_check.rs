@@ -5,8 +5,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use chrono::Local;
 
 use crate::app::app_step2_update_policy::{
-    mark_update_available, mod_has_current_version, mod_is_scanned, source_ref_is_update,
-    source_ref_matches, version_is_update,
+    mark_update_available, mod_has_current_version, mod_is_scanned,
+    source_ref_is_update_with_repository, source_ref_matches_with_repository, version_is_update,
 };
 use crate::app::app_step2_update_source_refs::{
     InstalledRefLookup, RemoteFileFacts, same_remote_file,
@@ -20,6 +20,9 @@ use crate::app::state::{
 
 #[derive(Debug, Clone)]
 pub(crate) struct Step2UpdateCheckRequest {
+    pub(crate) provider: Option<mod_downloads::RepositoryProvider>,
+    pub(crate) exact_gitlab: Vec<String>,
+    pub(crate) gitlab_context: Option<super::github_release_list::RepositorySession>,
     pub(crate) game_tab: String,
     pub(crate) tp_file: String,
     pub(crate) label: String,
@@ -65,9 +68,43 @@ pub(crate) fn start_step2_update_check(
     >,
     requests: Vec<Step2UpdateCheckRequest>,
 ) {
+    start_step2_update_check_with_worker(
+        state,
+        step2_update_check_rx,
+        requests,
+        super::app_step2_update_check_worker::spawn_update_check_worker,
+    );
+}
+
+pub(crate) fn start_step2_update_check_with_worker(
+    state: &mut WizardState,
+    step2_update_check_rx: &mut Option<
+        Receiver<super::app_step2_update_check_worker::Step2UpdateCheckEvent>,
+    >,
+    mut requests: Vec<Step2UpdateCheckRequest>,
+    spawn: impl FnOnce(
+        Vec<Step2UpdateCheckRequest>,
+    ) -> Receiver<super::app_step2_update_check_worker::Step2UpdateCheckEvent>,
+) {
+    for request in &mut requests {
+        if request.provider == Some(mod_downloads::RepositoryProvider::GitLab) {
+            request
+                .gitlab_context
+                .clone_from(&state.step2.repository_session);
+        }
+    }
+    state.step2.update_run.update_check_gitlab_context = requests
+        .iter()
+        .find(|request| request.provider == Some(mod_downloads::RepositoryProvider::GitLab))
+        .and_then(|request| request.gitlab_context.clone());
     state.step2.update_selected_check_requests = requests
         .iter()
         .map(|request| Step2UpdateRetryRequest {
+            provider: request.provider,
+            exact_github: request.exact_github.clone(),
+            exact_gitlab: request.exact_gitlab.clone(),
+            release: request.release.clone(),
+            requested_version: request.requested_version.clone(),
             game_tab: request.game_tab.clone(),
             tp_file: request.tp_file.clone(),
             label: request.label.clone(),
@@ -87,8 +124,7 @@ pub(crate) fn start_step2_update_check(
         state.step2.update_selected_check_running = false;
         return;
     }
-    *step2_update_check_rx =
-        Some(super::app_step2_update_check_worker::spawn_update_check_worker(requests));
+    *step2_update_check_rx = Some(spawn(requests));
     state.step2.update_selected_check_running = true;
 }
 pub(crate) fn poll_step2_update_check(
@@ -97,6 +133,21 @@ pub(crate) fn poll_step2_update_check(
         Receiver<super::app_step2_update_check_worker::Step2UpdateCheckEvent>,
     >,
 ) {
+    if state
+        .step2
+        .update_run
+        .update_check_gitlab_context
+        .as_ref()
+        .is_some_and(super::github_release_list::RepositorySession::has_changed)
+    {
+        *step2_update_check_rx = None;
+        state.step2.update_run.update_check_gitlab_context = None;
+        state.step2.update_selected_check_running = false;
+        state.step2.update_selected_merge_latest_fallback = false;
+        state.step2.update_selected_check_requests.clear();
+        state.step2.scan_status = "GitLab account changed; run the check again".to_string();
+        return;
+    }
     let Some(event) = next_update_check_event(state, step2_update_check_rx) else {
         return;
     };
@@ -199,6 +250,7 @@ fn clear_previous_update_check_results(
         clear_targeted_update_check_results(state, outcomes);
     } else {
         state.step2.update_selected_update_assets.clear();
+        state.step2.clear_manual_archives();
         state.step2.update_selected_in_sync_assets.clear();
         state.step2.update_selected_update_sources.clear();
         state.step2.update_selected_missing_sources.clear();
@@ -282,7 +334,15 @@ fn apply_successful_update_check_outcome(
             && log_missing_downloads_enabled(state);
     let uses_source_snapshot = matches!(outcome.package_kind, Step2PackageKind::SourceSnapshot);
     let source_ref = outcome.source_ref.as_deref().unwrap_or(tag);
-    if source_ref_matches(lookup, &outcome.tp_file, &outcome.source_id, source_ref) {
+    let repository =
+        super::app_step2_update_source_refs::canonical_resolved_repository(&outcome.source_url);
+    if source_ref_matches_with_repository(
+        lookup,
+        &outcome.tp_file,
+        &outcome.source_id,
+        source_ref,
+        repository.as_deref(),
+    ) {
         if reproduce_exact_gate(state) {
             push_update_asset_if_available(state, outcome, tag, source_ref, uses_source_snapshot);
             state
@@ -309,8 +369,13 @@ fn apply_successful_update_check_outcome(
         );
         return;
     }
-    let allow_source_ref_update =
-        source_ref_is_update(lookup, &outcome.tp_file, &outcome.source_id, source_ref);
+    let allow_source_ref_update = source_ref_is_update_with_repository(
+        lookup,
+        &outcome.tp_file,
+        &outcome.source_id,
+        source_ref,
+        repository.as_deref(),
+    );
     let allow_snapshot_install = uses_source_snapshot
         && !has_current_version
         && state.step1.have_weidu_logs
@@ -425,6 +490,9 @@ fn push_update_asset_if_available(
             asset_name: asset_name.clone(),
             asset_url: asset_url.clone(),
             installed_source_ref: uses_source_snapshot.then(|| source_ref.to_string()),
+            resolved_repository: super::app_step2_update_source_refs::canonical_resolved_repository(
+                &outcome.source_url,
+            ),
         });
 }
 
@@ -453,6 +521,9 @@ fn keep_in_sync_asset(
         asset_name: asset_name.clone(),
         asset_url: asset_url.clone(),
         installed_source_ref: uses_source_snapshot.then(|| source_ref.to_string()),
+        resolved_repository: super::app_step2_update_source_refs::canonical_resolved_repository(
+            &outcome.source_url,
+        ),
     });
 }
 
@@ -489,7 +560,15 @@ pub(super) fn check_latest_release_for_worker(
     agent: &ureq::Agent,
     request: Step2UpdateCheckRequest,
 ) -> Step2UpdateCheckOutcome {
-    if !request.repo.trim().is_empty() {
+    if request.provider == Some(mod_downloads::RepositoryProvider::GitLab) {
+        let api = super::app_step2_update_gitlab_http::UreqGitLabTransport::default();
+        let oauth = super::app_step1_gitlab_oauth::UreqGitLabOAuthTransport::default();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let clock = super::app_step2_update_gitlab_http::SystemGitLabClock { cancel: &cancel };
+        check_gitlab_for_worker(request, super::public_client_id(), &oauth, &api, &clock)
+    } else if request.provider == Some(mod_downloads::RepositoryProvider::GitHub)
+        && !request.repo.trim().is_empty()
+    {
         super::app_step2_update_github::check_github_download_page(agent, &request)
     } else if mod_downloads::source_is_weaselmods_page_url(&request.source_url) {
         super::app_step2_update_weaselmods::check_weaselmods_download_page(agent, &request)
@@ -504,6 +583,39 @@ pub(super) fn check_latest_release_for_worker(
     } else {
         failed_outcome(request, "source is not auto-resolvable")
     }
+}
+
+pub(super) fn check_gitlab_for_worker<T, A, C>(
+    request: Step2UpdateCheckRequest,
+    client_id: Option<&str>,
+    oauth: &T,
+    api: &A,
+    clock: &C,
+) -> Step2UpdateCheckOutcome
+where
+    T: super::app_step1_gitlab_oauth::GitLabOAuthTransport,
+    A: super::app_step2_update_gitlab_http::GitLabTransport,
+    C: super::app_step2_update_gitlab_http::GitLabClock,
+{
+    if request.provider != Some(mod_downloads::RepositoryProvider::GitLab) {
+        return failed_outcome(request, "The request is not a GitLab source");
+    }
+    let result = request
+        .gitlab_context
+        .as_ref()
+        .ok_or_else(|| "GitLab session is unavailable".to_string())
+        .and_then(|context| {
+            context.with_client(client_id, oauth, api, clock, |client| {
+                Ok(super::app_step2_update_gitlab::check_gitlab_download_page(
+                    client,
+                    &super::app_step2_update_gitlab::GitLabResolutionRequest {
+                        request: &request,
+                        exact_gitlab: &request.exact_gitlab,
+                    },
+                ))
+            })
+        });
+    result.unwrap_or_else(|error| failed_outcome(request, &error))
 }
 
 pub(super) fn failed_outcome(
@@ -1311,6 +1423,9 @@ mod tests {
     #[test]
     fn failed_check_outcome_carries_source_url() {
         let request = Step2UpdateCheckRequest {
+            provider: None,
+            exact_gitlab: Vec::new(),
+            gitlab_context: None,
             game_tab: "BGEE".to_string(),
             tp_file: "ascension/setup-ascension.tp2".to_string(),
             label: "Ascension".to_string(),
@@ -1334,6 +1449,9 @@ mod tests {
 
     fn questpack_request(source_url: &str) -> Step2UpdateCheckRequest {
         Step2UpdateCheckRequest {
+            provider: None,
+            exact_gitlab: Vec::new(),
+            gitlab_context: None,
             game_tab: "BGEE".to_string(),
             tp_file: "d0questpack/setup-d0questpack.tp2".to_string(),
             label: "d0questpack".to_string(),
@@ -1592,5 +1710,152 @@ mod tests {
         );
         assert_eq!(targeted.step2.update_selected_remote_file_facts.len(), 0);
         assert_eq!(targeted.step2.update_selected_unverified_sources.len(), 0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn alternative_outcome() -> Step2UpdateCheckOutcome {
+    use crate::app::app_step2_update_gitlab_http::gitlab_backend::{Clock, Fixture};
+    use crate::app::github_release_list::gitlab_gl4_tests::{NoOAuth, context, request, session};
+
+    let session = session();
+    let api = Fixture::default();
+    api.reply("/projects/Group%2FSub%2FMod", 404, b"", &[]);
+    api.json(
+        "/projects/Other%2FSub%2FMod",
+        &serde_json::json!({"path_with_namespace":"Other/Sub/Mod","default_branch":"main"}),
+    );
+    api.json("/projects/Other%2FSub%2FMod/releases?order_by=released_at&sort=desc&per_page=100&page=1", &serde_json::json!([{"tag_name":"v1.2","released_at":"1970-01-01T00:01:00Z","assets":{"links":[{"name":"mod.zip","url":"https://files.example.invalid/opaque.zip"}]}}]));
+    let mut request = request();
+    request.tp_file = "gl5mod".to_string();
+    request.commit = None;
+    request.requested_version = Some("1.2".to_string());
+    request.asset = Some("mod.zip".to_string());
+    request.gitlab_context = Some(context(&session));
+    let outcome = check_gitlab_for_worker(request, None, &NoOAuth, &api, &Clock::default());
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(outcome.source_url, "https://gitlab.com/Other/Sub/Mod");
+    assert_eq!(
+        outcome.asset_url.as_deref(),
+        Some("https://files.example.invalid/opaque.zip")
+    );
+    api.finish();
+    outcome
+}
+
+#[cfg(test)]
+pub(crate) fn version_asset(outcome: &Step2UpdateCheckOutcome) -> Step2UpdateAsset {
+    let mut state = WizardState::default();
+    let tag = outcome.tag.as_deref().unwrap();
+    push_update_asset_if_available(
+        &mut state,
+        outcome,
+        tag,
+        outcome.source_ref.as_deref().unwrap_or(tag),
+        matches!(outcome.package_kind, Step2PackageKind::SourceSnapshot),
+    );
+    assert_eq!(state.step2.update_selected_update_assets.len(), 1);
+    state.step2.update_selected_update_assets.remove(0)
+}
+
+#[cfg(test)]
+mod gitlab_gl5_tests {
+    use super::*;
+    use crate::app::github_release_list::gitlab_gl4_tests::{context, request, session};
+
+    #[test]
+    fn gitlab_actual_exact_alternative_and_versions_asset_retain_repository_and_source_id() {
+        let outcome = alternative_outcome();
+        let asset = version_asset(&outcome);
+        assert_eq!(asset.source_id, "kept-id");
+        assert_eq!(
+            asset.resolved_repository.as_deref(),
+            Some("https://gitlab.com/Other/Sub/Mod")
+        );
+        assert_eq!(asset.tag, "v1.2");
+        let mut state = WizardState::default();
+        keep_in_sync_asset(&mut state, &outcome, "v1.2", "v1.2", false);
+        assert_eq!(
+            state.step2.update_selected_in_sync_assets[0].resolved_repository,
+            asset.resolved_repository
+        );
+    }
+
+    #[test]
+    fn gitlab_actual_retry_capture_retains_exact_selectors_and_alternatives() {
+        let mut input = request();
+        input.release = Some("v1/Case".to_string());
+        input.requested_version = Some("1.2".to_string());
+        input.exact_github = vec!["Legacy/Other".to_string()];
+        let mut state = WizardState::default();
+        state.step2.repository_session = Some(context(&session()));
+        let expected = input.clone();
+        let mut rx = None;
+        start_step2_update_check_with_worker(&mut state, &mut rx, vec![input], |requests| {
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].release, expected.release);
+            assert_eq!(requests[0].requested_version, expected.requested_version);
+            assert_eq!(requests[0].exact_gitlab, expected.exact_gitlab);
+            std::sync::mpsc::channel().1
+        });
+        let retry = &state.step2.update_selected_check_requests[0];
+        assert_eq!(retry.release, expected.release);
+        assert_eq!(retry.requested_version, expected.requested_version);
+        assert_eq!(retry.exact_gitlab, expected.exact_gitlab);
+        assert_eq!(retry.exact_github, expected.exact_github);
+        assert_eq!(retry.provider, expected.provider);
+        assert_eq!(retry.source_id, expected.source_id);
+    }
+}
+
+#[cfg(test)]
+mod gitlab_gl6_tests {
+    use super::*;
+
+    #[test]
+    fn gitlab_gl6_actual_versions_finished_queue_consumes_once_and_fences_old_account() {
+        use super::super::app_step2_update_download::gitlab_gl5_tests::Root;
+        struct Config(Root);
+        impl Drop for Config {
+            fn drop(&mut self) {
+                crate::platform_defaults::clear_config_dir_override_if(&self.0.0);
+            }
+        }
+        let root = Config(Root::new());
+        crate::platform_defaults::set_config_dir_override(Some(root.0.0.clone()));
+        for stale in [false, true] {
+            let session = super::super::github_release_list::gitlab_gl4_tests::session();
+            let context = super::super::github_release_list::RepositorySession::new(
+                std::sync::Arc::clone(&session),
+            )
+            .unwrap();
+            let outcome = super::alternative_outcome();
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(
+                super::super::app_step2_update_check_worker::Step2UpdateCheckEvent::Finished(vec![
+                    outcome,
+                ]),
+            )
+            .unwrap();
+            let mut receiver = Some(rx);
+            let mut state = WizardState::default();
+            state.step2.update_selected_check_running = true;
+            state.step2.update_run.update_check_gitlab_context = Some(context);
+            if stale {
+                session.begin(false).unwrap();
+            }
+            poll_step2_update_check(&mut state, &mut receiver);
+            assert!(receiver.is_none());
+            assert!(!state.step2.update_selected_check_running);
+            if stale {
+                assert!(state.step2.scan_status.contains("account changed"));
+                assert!(state.step2.update_selected_last_checked_at.is_none());
+            } else {
+                assert!(state.step2.update_selected_last_checked_at.is_some());
+            }
+            let status = state.step2.scan_status.clone();
+            poll_step2_update_check(&mut state, &mut receiver);
+            assert_eq!(state.step2.scan_status, status);
+        }
     }
 }
