@@ -215,11 +215,38 @@ fn job_source_ref(
     source: Option<&mod_downloads::ModDownloadSource>,
     manual_verified: Option<bool>,
 ) -> Option<String> {
-    if manual_verified == Some(false) {
-        Some(String::new())
-    } else {
-        extract_source_ref(asset, source)
+    match manual_verified {
+        Some(true) => Some(
+            source
+                .and_then(|source| shared_pin_for_asset(asset, source))
+                .unwrap_or_default(),
+        ),
+        Some(false) => Some(String::new()),
+        None => extract_source_ref(asset, source),
     }
+}
+
+fn shared_pin_for_asset(
+    asset: &Step2UpdateAsset,
+    source: &mod_downloads::ModDownloadSource,
+) -> Option<String> {
+    let segment = app_step2_update_download::safe_archive_segment;
+    if !segment(&source.source_id).eq_ignore_ascii_case(&asset.source_id) {
+        return None;
+    }
+    let named = [source.tag.as_deref(), source.release.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|pinned| !pinned.is_empty() && segment(pinned) == asset.tag)
+        .map(str::to_string);
+    named.or_else(|| {
+        let commit = source.commit.as_deref()?.trim();
+        let short = commit.chars().take(7).collect::<String>();
+        let snapshot = segment(&format!("commit-{short}")) == asset.tag;
+        let branch_head = commit.len() >= 40 && asset.tag.ends_with(&format!("-{commit}"));
+        (!commit.is_empty() && (snapshot || branch_head)).then(|| format!("commit@{commit}"))
+    })
 }
 
 fn extract_source_ref(
@@ -889,14 +916,83 @@ mod tests {
     }
 
     #[test]
-    fn verified_manual_archive_keeps_its_installed_ref() {
+    fn verified_manual_archive_without_a_shared_pin_clears_the_installed_ref() {
         let _lock = AMBIENT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let jobs = selected_source_manual_jobs("manual_verified_ref", true);
 
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].installed_source_ref.as_deref(), Some("manual"));
+        assert_eq!(jobs[0].installed_source_ref.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn verified_manual_archive_records_only_the_version_the_shared_list_pins() {
+        let pinned = |tag: Option<&str>, release: Option<&str>, commit: Option<&str>| {
+            mod_downloads::ModDownloadSource {
+                source_id: "primary".to_string(),
+                github: Some("owner/repo".to_string()),
+                tag: tag.map(str::to_string),
+                release: release.map(str::to_string),
+                commit: commit.map(str::to_string),
+                ..Default::default()
+            }
+        };
+        let sha = "a".repeat(40);
+        let branch_tag = format!("main-{sha}");
+        let cases = [
+            ("v1.2", pinned(Some("v1.2"), None, None), "v1.2".to_string()),
+            (
+                "v1-Case",
+                pinned(None, Some("v1/Case"), None),
+                "v1/Case".to_string(),
+            ),
+            (
+                "commit-aaaaaaa",
+                pinned(None, None, Some(&sha)),
+                format!("commit@{sha}"),
+            ),
+            (
+                branch_tag.as_str(),
+                pinned(None, None, Some(&sha)),
+                format!("commit@{sha}"),
+            ),
+            (
+                "main-aaaaaaa",
+                pinned(None, None, Some("aaaaaaa")),
+                String::new(),
+            ),
+            ("v1.2", pinned(Some("v1.3"), None, None), String::new()),
+            ("v1.2", pinned(None, None, None), String::new()),
+            (
+                "v1.2",
+                mod_downloads::ModDownloadSource {
+                    source_id: "other".to_string(),
+                    ..pinned(Some("v1.2"), None, None)
+                },
+                String::new(),
+            ),
+            (
+                "v1.2",
+                mod_downloads::ModDownloadSource {
+                    source_id: "Primary".to_string(),
+                    ..pinned(Some("v1.2"), None, None)
+                },
+                "v1.2".to_string(),
+            ),
+        ];
+        for (tag, source, expected) in cases {
+            let asset = asset("mod.tp2", "Mod", tag);
+            assert_eq!(
+                job_source_ref(&asset, Some(&source), Some(true)),
+                Some(expected),
+                "{tag} against {source:?}"
+            );
+        }
+        assert_eq!(
+            job_source_ref(&asset("mod.tp2", "Mod", "v1.2"), None, Some(true)),
+            Some(String::new())
+        );
     }
 
     #[test]

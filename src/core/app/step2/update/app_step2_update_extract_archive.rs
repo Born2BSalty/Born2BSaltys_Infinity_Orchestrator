@@ -661,8 +661,12 @@ fn rename_or_copy(
         return Ok(());
     };
     let copied = copy_dir_all(src, dst, staging, ops);
-    *disk_changed = copied.is_ok() || fs::symlink_metadata(dst).is_ok();
+    *disk_changed = copied.is_ok() || !confirmed_absent(&fs::symlink_metadata(dst));
     copied.map_err(|error| format!("{error}; initial rename: {rename_error}"))
+}
+
+fn confirmed_absent(probe: &std::io::Result<fs::Metadata>) -> bool {
+    matches!(probe, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn require_absent_target(path: &Path) -> Result<(), String> {

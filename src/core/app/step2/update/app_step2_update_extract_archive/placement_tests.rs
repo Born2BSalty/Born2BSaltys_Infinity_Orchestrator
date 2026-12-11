@@ -247,6 +247,17 @@ fn failed_rename_copies_directly_into_final_mod_folder() {
 }
 
 #[test]
+fn only_a_confirmed_missing_destination_counts_as_untouched() {
+    use std::io::{Error, ErrorKind};
+    assert!(confirmed_absent(&Err(Error::from(ErrorKind::NotFound))));
+    for kind in [ErrorKind::PermissionDenied, ErrorKind::Other] {
+        assert!(!confirmed_absent(&Err(Error::from(kind))), "{kind:?}");
+    }
+    let present = std::fs::symlink_metadata(std::env::temp_dir());
+    assert!(!confirmed_absent(&present));
+}
+
+#[test]
 fn failed_rename_and_copy_keep_staging_only_once_the_destination_exists() {
     for operation in [
         PlacementOperation::CopyDirectory,
