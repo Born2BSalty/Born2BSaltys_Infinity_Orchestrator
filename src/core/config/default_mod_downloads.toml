@@ -720,9 +720,9 @@ config_files = []
   pkg_linux = "lin,rar,7z,zip"
   pkg_macos = "mac,rar,7z,zip"
 
-#/////////////////////////////////////////////////////////////////////////////////////////#
-#//                                      GitLab                                         //#
-#/////////////////////////////////////////////////////////////////////////////////////////#
+#////////////////////////////////////////////////#
+#//                Morpheus562                 //#
+#////////////////////////////////////////////////#
 
 [[mods]]
 categories = ["Tweaks"]
@@ -840,6 +840,76 @@ config_files = []
   channel = ""
   asset = ""
   subdir_require = ""
+  pkg_windows = "wzp,rar,7z,zip"
+  pkg_linux = "lin,rar,7z,zip"
+  pkg_macos = "mac,rar,7z,zip"
+
+[[mods]]
+categories = ["AI", "BGEE", "BG2EE", "EET", "IWDEE"]
+name = "Enhanced Powergaming Scripts"
+tp2 = "enhanced-powergaming-scripts"
+aliases = []
+config_files = []
+
+  [[mods.sources]]
+  id = "primary"
+  label = "Morpheus-Mart"
+  type = "gitlab"
+  url = "https://gitlab.com/morpheus562/Enhanced-Powergaming-Scripts"
+  repo = "https://gitlab.com/morpheus562"
+  commit = ""
+  tag = ""
+  branch = ""
+  channel = ""
+  asset = ""
+  pkg_windows = "wzp,rar,7z,zip"
+  pkg_linux = "lin,rar,7z,zip"
+  pkg_macos = "mac,rar,7z,zip"
+
+[[mods]]
+categories = ["Kits"]
+name = "morpheus562's Kitpack"
+tp2 = "morpheus562-s-kitpack"
+aliases = []
+config_files = []
+
+  [[mods.sources]]
+  id = "primary"
+  label = "Morpheus-Mart"
+  type = "gitlab"
+  url = "https://gitlab.com/morpheus562/Morpheus562-s-Kitpack"
+  repo = "https://gitlab.com/morpheus562"
+  commit = ""
+  tag = ""
+  branch = ""
+  channel = ""
+  asset = ""
+  pkg_windows = "wzp,rar,7z,zip"
+  pkg_linux = "lin,rar,7z,zip"
+  pkg_macos = "mac,rar,7z,zip"
+
+#/////////////////////////////////////////////////////////////////////////////////////////#
+#//                                      GitLab                                         //#
+#/////////////////////////////////////////////////////////////////////////////////////////#
+
+[[mods]]
+categories = ["Rules"]
+name = "Pathfinder Hit Dice"
+tp2 = "PathfinderHitDice"
+aliases = []
+config_files = []
+
+  [[mods.sources]]
+  id = "primary"
+  label = "Source"
+  type = "url"
+  url = "https://gitlab.com/InfinityEngineGames/BaldursGate/RulesandTweaks/PathfinderHitDice"
+  repo = ""
+  commit = ""
+  tag = ""
+  branch = ""
+  channel = ""
+  asset = ""
   pkg_windows = "wzp,rar,7z,zip"
   pkg_linux = "lin,rar,7z,zip"
   pkg_macos = "mac,rar,7z,zip"
@@ -28278,28 +28348,6 @@ config_files = []
   pkg_macos = "mac,rar,7z,zip"
 
 [[mods]]
-categories = ["Kits"]
-name = "morpheus562's Kitpack"
-tp2 = "morpheus562-s-kitpack"
-aliases = []
-config_files = []
-
-  [[mods.sources]]
-  id = "primary"
-  label = "Morpheus-Mart"
-  type = "page"
-  url = "https://www.morpheus-mart.com/morpheus562s-kitpack"
-  repo = ""
-  commit = ""
-  tag = ""
-  branch = ""
-  channel = ""
-  asset = ""
-  pkg_windows = "wzp,rar,7z,zip"
-  pkg_linux = "lin,rar,7z,zip"
-  pkg_macos = "mac,rar,7z,zip"
-
-[[mods]]
 categories = ["AI", "BGEE", "BG2EE", "EET", "IWDEE"]
 name = "Enhanced Powergaming Scripts"
 tp2 = "enhanced-powergaming-scripts"
@@ -29211,28 +29259,6 @@ config_files = []
   label = "Source"
   type = "url"
   url = "https://akadis.baldursgateworld.fr/Jan/JansQuestEn.html"
-  repo = ""
-  commit = ""
-  tag = ""
-  branch = ""
-  channel = ""
-  asset = ""
-  pkg_windows = "wzp,rar,7z,zip"
-  pkg_linux = "lin,rar,7z,zip"
-  pkg_macos = "mac,rar,7z,zip"
-
-[[mods]]
-categories = ["Rules"]
-name = "Pathfinder Hit Dice"
-tp2 = "PathfinderHitDice"
-aliases = []
-config_files = []
-
-  [[mods.sources]]
-  id = "primary"
-  label = "Source"
-  type = "url"
-  url = "https://gitlab.com/InfinityEngineGames/BaldursGate/RulesandTweaks/PathfinderHitDice"
   repo = ""
   commit = ""
   tag = ""

@@ -357,7 +357,7 @@ mod tests {
         let mut names = Vec::with_capacity(archive.len());
         for index in 0..archive.len() {
             let entry = archive.by_index(index).expect("entry");
-            names.push(entry.name().to_string());
+            names.push(entry.name().expect("entry name").into_owned());
         }
         names.sort();
         names

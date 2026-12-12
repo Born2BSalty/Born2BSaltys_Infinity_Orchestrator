@@ -40,7 +40,7 @@ fn zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut map = BTreeMap::new();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|err| err.to_string())?;
-        let name = entry.name().to_string();
+        let name = entry.name().map_err(|err| err.to_string())?.into_owned();
         let mut data = Vec::new();
         entry
             .read_to_end(&mut data)
@@ -234,7 +234,7 @@ mod tests {
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    struct TempRoot(PathBuf);
+    struct TempRoot(PathBuf, bool);
 
     impl TempRoot {
         fn new() -> Self {
@@ -243,8 +243,10 @@ mod tests {
                 "bio_gallery_folder_test_{}_{counter}",
                 std::process::id()
             ));
-            std::fs::create_dir_all(&path).expect("create temp root");
-            Self(path)
+            let mut root = Self(path, false);
+            std::fs::create_dir(&root.0).expect("create temp root");
+            root.1 = true;
+            root
         }
 
         fn entry_dir(&self, id: &str) -> PathBuf {
@@ -256,8 +258,33 @@ mod tests {
 
     impl Drop for TempRoot {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if self.1 {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
+    }
+
+    #[test]
+    fn temp_root_cleans_up_on_return_and_unwind() {
+        let normal_path = {
+            let root = TempRoot::new();
+            assert!(root.entry_dir("entry").is_dir());
+            root.0.clone()
+        };
+        assert!(!normal_path.try_exists().unwrap());
+
+        let root = TempRoot::new();
+        assert!(root.entry_dir("entry").is_dir());
+        let unwind_path = root.0.clone();
+        let result = std::panic::catch_unwind(move || {
+            let _root = root;
+            std::panic::resume_unwind(Box::new("gallery fixture unwind"));
+        });
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"gallery fixture unwind")
+        );
+        assert!(!unwind_path.try_exists().unwrap());
     }
 
     fn write_valid_entry(root: &TempRoot, id: &str) -> String {
@@ -416,7 +443,7 @@ mod tests {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index).expect("entry");
-            let name = entry.name().to_string();
+            let name = entry.name().expect("entry name").into_owned();
             let mut data = Vec::new();
             entry.read_to_end(&mut data).expect("read entry");
             if name == "reference/README.txt" {
