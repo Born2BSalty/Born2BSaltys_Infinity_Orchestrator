@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
+use crate::ui::orchestrator::widgets::kebab::show_anchored_popup;
+
 use crate::app::mod_downloads;
 use crate::app::state::VersionsSheet;
 use crate::app::step2_action::Step2Action;
@@ -52,7 +54,7 @@ pub(crate) fn render(ui: &mut egui::Ui, app: &mut OrchestratorApp, ctx: &egui::C
     let destination = destination(app);
     app.catalog_runtime
         .ensure_loaded(&mut app.catalog_screen_state, &destination);
-    app.catalog_runtime.poll(&mut app.catalog_screen_state);
+    app.poll_catalog();
     egui::Frame::default().show(ui, |ui| {
         ui.set_width(ui.available_width());
         render_header(ui, app, palette);
@@ -301,11 +303,11 @@ fn render_category_filter(
     palette: ThemePalette,
     response: &egui::Response,
 ) {
-    let popup_id = egui::Id::new("catalog_category_filter_popup");
+    let popup_id = egui::Id::unique("catalog_category_filter_popup");
     if response.clicked() {
-        ui.memory_mut(|memory| memory.toggle_popup(popup_id));
+        egui::Popup::toggle_id(ui.ctx(), popup_id);
     }
-    let screen = ui.ctx().screen_rect().shrink(4.0);
+    let screen = ui.ctx().content_rect().shrink(4.0);
     let geometry = (response.rect, screen);
     let previous = ui.ctx().data_mut(|data| {
         let previous = data.get_temp::<(egui::Rect, egui::Rect)>(popup_id.with("geometry"));
@@ -313,7 +315,7 @@ fn render_category_filter(
         previous
     });
     if previous.is_some_and(|previous| previous != geometry)
-        && ui.memory(|memory| memory.is_popup_open(popup_id))
+        && egui::Popup::is_id_open(ui.ctx(), popup_id)
     {
         ui.ctx()
             .request_discard("Catalog filter popup anchor changed");
@@ -321,61 +323,50 @@ fn render_category_filter(
     let margin = egui::Frame::popup(ui.style()).total_margin().sum();
     let below = (screen.bottom() - response.rect.bottom()).max(0.0);
     let above = (response.rect.top() - screen.top()).max(0.0);
-    let side = if below >= 400.0 || below >= above {
-        egui::AboveOrBelow::Below
+    let (align, available_height) = if below >= 400.0 || below >= above {
+        (egui::RectAlign::BOTTOM_START, below)
     } else {
-        egui::AboveOrBelow::Above
+        (egui::RectAlign::TOP_START, above)
     };
-    let height = (match side {
-        egui::AboveOrBelow::Below => below,
-        egui::AboveOrBelow::Above => above,
-    } - margin.y)
-        .clamp(0.0, 400.0);
+    let height = (available_height - margin.y).clamp(0.0, 400.0);
     let width = (screen.width() - margin.x).clamp(0.0, 280.0);
-    egui::popup::popup_above_or_below_widget(
-        ui,
-        popup_id,
-        response,
-        side,
-        egui::popup::PopupCloseBehavior::CloseOnClickOutside,
-        |ui| {
-            ui.set_width(width);
-            let clear_height = redesign_btn_height(ui, false);
-            let list_height = (height - clear_height - ui.spacing().item_spacing.y).max(0.0);
-            egui::ScrollArea::vertical()
-                .id_salt("catalog_category_filter_rows")
-                .max_height(list_height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for (key, label) in &state.category_options {
-                        let mut selected = state.selected_types.contains(key);
-                        if ui
-                            .checkbox(&mut selected, text(label, 14.0, palette))
-                            .changed()
-                        {
-                            if selected {
-                                state.selected_types.insert(key.clone());
-                            } else {
-                                state.selected_types.remove(key);
-                            }
+    show_anchored_popup(ui, popup_id, response, align, |ui| {
+        ui.set_width(width);
+        let clear_height = redesign_btn_height(ui, false);
+        let list_height = (height - clear_height - ui.spacing().item_spacing.y).max(0.0);
+        egui::ScrollArea::vertical()
+            .id_salt("catalog_category_filter_rows")
+            .max_height(list_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (key, label) in &state.category_options {
+                    let mut selected = state.selected_types.contains(key);
+                    if ui
+                        .checkbox(&mut selected, text(label, 14.0, palette))
+                        .changed()
+                    {
+                        if selected {
+                            state.selected_types.insert(key.clone());
+                        } else {
+                            state.selected_types.remove(key);
                         }
                     }
-                });
-            if redesign_btn(
-                ui,
-                palette,
-                "Clear filters",
-                BtnOpts {
-                    block: true,
-                    ..Default::default()
-                },
-            )
-            .clicked()
-            {
-                state.selected_types.clear();
-            }
-        },
-    );
+                }
+            });
+        if redesign_btn(
+            ui,
+            palette,
+            "Clear filters",
+            BtnOpts {
+                block: true,
+                ..Default::default()
+            },
+        )
+        .clicked()
+        {
+            state.selected_types.clear();
+        }
+    });
 }
 
 fn render_search(ui: &mut egui::Ui, query: &mut String, palette: ThemePalette) {
@@ -393,8 +384,7 @@ fn render_search(ui: &mut egui::Ui, query: &mut String, palette: ThemePalette) {
     );
     table_cell(ui, input_rect, "catalog_search").add(
         egui::TextEdit::singleline(query)
-            .frame(false)
-            .margin(egui::Margin::ZERO)
+            .frame(egui::Frame::NONE)
             .desired_width(input_rect.width())
             .hint_text("Search mods, source labels or TP2\u{2026}")
             .font(egui::FontId::new(
@@ -486,6 +476,7 @@ fn render_table(
                 });
             if table_cell(ui, checkbox, "select_visible")
                 .checkbox(&mut all, "")
+                .accessible_name("Select visible results")
                 .on_hover_text("Select visible results")
                 .changed()
             {
@@ -551,13 +542,14 @@ fn render_row(
         };
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(columns.width, 52.0), egui::Sense::hover());
-        let row_response = ui.interact(rect, ui.id().with("focus_row"), egui::Sense::click());
+        let row_response = ui.interact(rect, ui.scope_id().with("focus_row"), egui::Sense::click());
         ui.painter().rect_filled(rect, 0, fill);
         let [checkbox, name, kind, status, open] =
             columns.cells(rect.shrink2(egui::vec2(0.0, 6.0)));
         let mut selected = app.catalog_screen_state.selected_tp2.contains(&row.tp2);
         if table_cell(ui, checkbox, "select")
             .checkbox(&mut selected, "")
+            .accessible_name(format!("Select {}", row.display_label()))
             .changed()
         {
             app.catalog_screen_state.toggle(&row.tp2);
@@ -891,20 +883,12 @@ fn render_download_detail(
     {
         start_download(app, &BTreeSet::from([key.to_string()]), destination.clone());
     }
-    if let Some(outcome) = app.catalog_runtime.outcomes.get(key) {
-        let message = match outcome {
-            CatalogItemOutcome::Completed(path) => format!("Extracted to {path}"),
-            CatalogItemOutcome::Failed(error) => error.clone(),
-            CatalogItemOutcome::Canceled => "Canceled".to_string(),
-        };
-        ui.label(text(message, 12.0, palette).color(
-            if matches!(outcome, CatalogItemOutcome::Failed(_)) {
-                redesign_error(palette)
-            } else {
-                redesign_text_muted(palette)
-            },
-        ));
-    }
+    let message = match app.catalog_runtime.outcomes.get(key) {
+        Some(CatalogItemOutcome::Completed(path)) => format!("Extracted to {path}"),
+        Some(CatalogItemOutcome::Canceled) => "Canceled".to_string(),
+        Some(CatalogItemOutcome::Failed(_)) | None => return,
+    };
+    ui.label(text(message, 12.0, palette).color(redesign_text_muted(palette)));
 }
 
 fn start_download(
@@ -1164,14 +1148,14 @@ fn render_destination_line(
         response.context_menu(|ui| {
             if ui.button("Copy path").clicked() {
                 ui.ctx().copy_text(path.display().to_string());
-                ui.close_menu();
+                ui.close();
             }
         });
     }
 }
 
 fn source_editor_rect(ctx: &egui::Context) -> egui::Rect {
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let width = drawer::drawer_width(screen.width(), DrawerWidth::Wide);
     egui::Rect::from_min_max(
         egui::pos2(
@@ -1183,7 +1167,7 @@ fn source_editor_rect(ctx: &egui::Context) -> egui::Rect {
 }
 
 fn sheet_backdrop_rect(ctx: &egui::Context) -> egui::Rect {
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     egui::Rect::from_min_max(
         egui::pos2(screen.left(), screen.top() + REDESIGN_TITLEBAR_HEIGHT_PX),
         screen.max,

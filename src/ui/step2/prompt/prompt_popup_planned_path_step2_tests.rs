@@ -35,9 +35,10 @@ fn planned_preview_popup_renders_live_component_and_mod_text_without_mutation() 
         state.step2.prompt_popup_text = raw.to_string();
         let mut harness = Harness::builder()
             .with_size(egui::vec2(1280.0, 820.0))
-            .build_state(
-                |ctx, state| {
-                    egui::CentralPanel::default().show(ctx, |ui| render_prompt_popup(ui, state));
+            .build_ui_state(
+                |root_ui, state| {
+                    egui::CentralPanel::default()
+                        .show(root_ui, |ui| render_prompt_popup(ui, state));
                 },
                 state,
             );

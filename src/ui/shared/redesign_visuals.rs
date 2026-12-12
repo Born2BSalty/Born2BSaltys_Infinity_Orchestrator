@@ -43,7 +43,6 @@ pub fn build_for(palette: ThemePalette) -> egui::Visuals {
     v.popup_shadow = redesign_overlay_shadow(palette);
     v.faint_bg_color = redesign_rail_bg(palette);
     v.extreme_bg_color = redesign_input_bg(palette);
-    v.code_bg_color = redesign_input_bg(palette);
     v.selection.bg_fill = redesign_selection_highlight(palette);
     v.selection.stroke = egui::Stroke::new(REDESIGN_BORDER_WIDTH_PX, redesign_accent(palette));
     v.hyperlink_color = redesign_accent(palette);

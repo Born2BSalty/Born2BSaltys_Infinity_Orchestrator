@@ -73,8 +73,9 @@ fn fixture_harness(size: egui::Vec2) -> Harness<'static, WizardState> {
     Harness::builder()
         .with_size(size)
         .with_max_steps(12)
-        .build_state(
-            move |ctx, state| {
+        .build_ui_state(
+            move |root_ui, state| {
+                let ctx = &root_ui.ctx().clone();
                 if !fonts_installed {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     fonts_installed = true;
@@ -82,7 +83,8 @@ fn fixture_harness(size: egui::Vec2) -> Harness<'static, WizardState> {
                     return;
                 }
                 ctx.set_visuals(redesign_visuals::build_for(ThemePalette::Dark));
-                egui::CentralPanel::default().show(ctx, |ui| {
+                root_ui.set_style(ctx.global_style());
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     ui.heading("Step 3 — Reorder and Resolve");
                     let mut jump = false;
                     crate::ui::step3::list_step3::render(
@@ -94,7 +96,7 @@ fn fixture_harness(size: egui::Vec2) -> Harness<'static, WizardState> {
                 });
                 if render(ctx, state, ThemePalette::Dark) {
                     ctx.data_mut(|data| {
-                        let id = egui::Id::new("fixture_save_notifications");
+                        let id = egui::Id::unique("fixture_save_notifications");
                         let count = data.get_temp::<usize>(id).unwrap_or(0);
                         data.insert_temp(id, count + 1);
                     });
@@ -152,7 +154,7 @@ fn wide_overlay_is_right_anchored_and_footer_remains_reachable() {
         let mut harness = fixture_harness(size);
         let rect = harness.ctx.memory(|memory| {
             memory
-                .area_rect(egui::Id::new(("drawer", "step3_installer_answers")))
+                .area_rect(egui::Id::unique(("drawer", "step3_installer_answers")))
                 .unwrap()
         });
         assert!(
@@ -225,7 +227,7 @@ fn successful_save_emits_one_workspace_dirty_notification() {
     click_label(&mut harness, "Save answers");
     let notifications = harness
         .ctx
-        .data(|data| data.get_temp::<usize>(egui::Id::new("fixture_save_notifications")));
+        .data(|data| data.get_temp::<usize>(egui::Id::unique("fixture_save_notifications")));
     assert_eq!(notifications, Some(1));
     assert_eq!(harness.state().step3.installer_answers, None);
     assert_eq!(harness.state().step3.installer_answers_workspace, None);
@@ -238,7 +240,7 @@ fn successful_save_emits_one_workspace_dirty_notification() {
     assert_eq!(
         harness
             .ctx
-            .data(|data| data.get_temp::<usize>(egui::Id::new("fixture_save_notifications"))),
+            .data(|data| data.get_temp::<usize>(egui::Id::unique("fixture_save_notifications"))),
         Some(1)
     );
 }
@@ -342,7 +344,7 @@ fn removing_every_answer_and_saving_closes_drawer_and_clears_saved_marker() {
     assert_eq!(
         harness
             .ctx
-            .data(|data| data.get_temp::<usize>(egui::Id::new("fixture_save_notifications"))),
+            .data(|data| data.get_temp::<usize>(egui::Id::unique("fixture_save_notifications"))),
         Some(1)
     );
     if let Some(directory) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR") {
@@ -538,7 +540,7 @@ fn language_tabs_render_and_switch_through_real_clicks() {
     assert_eq!(
         harness
             .ctx
-            .data(|data| data.get_temp::<usize>(egui::Id::new("fixture_save_notifications"))),
+            .data(|data| data.get_temp::<usize>(egui::Id::unique("fixture_save_notifications"))),
         Some(1)
     );
 }
@@ -569,8 +571,9 @@ fn language_tabs_drawer_palette_snapshots() {
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(width, 820.0))
                 .with_max_steps(12)
-                .build_state(
-                    move |ctx, state| {
+                .build_ui_state(
+                    move |root_ui, state| {
+                        let ctx = &root_ui.ctx().clone();
                         if !fonts_installed {
                             crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                             fonts_installed = true;
@@ -578,7 +581,8 @@ fn language_tabs_drawer_palette_snapshots() {
                             return;
                         }
                         ctx.set_visuals(redesign_visuals::build_for(palette));
-                        egui::CentralPanel::default().show(ctx, |ui| {
+                        root_ui.set_style(ctx.global_style());
+                        egui::CentralPanel::default().show(root_ui, |ui| {
                             ui.heading("Step 3 — Reorder and Resolve");
                             let mut jump = false;
                             crate::ui::step3::list_step3::render(
@@ -633,8 +637,9 @@ fn planned_preview_answers_render_both_branches_live_without_changing_drafts() {
         let mut fonts_installed = false;
         let mut harness = Harness::builder()
             .with_size(egui::vec2(width, 900.0))
-            .build_state(
-                move |ctx, state: &mut WizardState| {
+            .build_ui_state(
+                move |root_ui, state: &mut WizardState| {
+                    let ctx = &root_ui.ctx().clone();
                     if !fonts_installed {
                         crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                         fonts_installed = true;
@@ -642,7 +647,7 @@ fn planned_preview_answers_render_both_branches_live_without_changing_drafts() {
                         return;
                     }
                     let path = crate::ui::prompt_planned_path::planned_eet_bgee_path(&state.step1);
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::CentralPanel::default().show(root_ui, |ui| {
                         super::render_body(
                             ui,
                             state.step3.installer_answers.as_mut().unwrap(),

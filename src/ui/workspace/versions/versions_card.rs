@@ -192,7 +192,7 @@ fn render_note_slot(
     }
     ui.interact(
         slot_rect,
-        ui.id().with(("versions_card_note", &card.tp2)),
+        ui.scope_id().with(("versions_card_note", &card.tp2)),
         egui::Sense::hover(),
     )
     .on_hover_text(format!("{text}\n\u{2014} {who}"));
@@ -419,7 +419,7 @@ fn render_selector(
     rect: egui::Rect,
     card: &VersionCard,
 ) -> egui::Response {
-    let id = ui.id().with((card.tp2.as_str(), "versions_selector"));
+    let id = ui.scope_id().with((card.tp2.as_str(), "versions_selector"));
     let response = ui.interact(rect, id, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let border_color = if response.hovered() {
@@ -505,7 +505,7 @@ fn icon_button_at(
     paint: impl FnOnce(&egui::Painter, egui::Pos2, egui::Color32),
     active_color: Option<egui::Color32>,
 ) -> egui::Response {
-    let id = ui.id().with((tp2, salt));
+    let id = ui.scope_id().with((tp2, salt));
     let response = ui.interact(rect, id, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -666,8 +666,8 @@ mod tests {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
+            std::fs::create_dir(&root)?;
             let guard = Self(root);
-            std::fs::create_dir_all(&guard.0)?;
             crate::platform_defaults::set_config_dir_override(Some(guard.0.clone()));
             setup(&guard.0)?;
             Ok(guard)
@@ -717,15 +717,16 @@ mod tests {
         let mut fonts_ready = false;
         let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::vec2(1000.0, 300.0))
-            .build_state(
-                move |ctx, height: &mut f32| {
+            .build_ui_state(
+                move |root_ui, height: &mut f32| {
+                    let ctx = &root_ui.ctx().clone();
                     if !fonts_ready {
                         crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                         fonts_ready = true;
                         ctx.request_repaint();
                         return;
                     }
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::CentralPanel::default().show(root_ui, |ui| {
                         *height = render(ui, ThemePalette::Dark, &card, 430.0, false, false)
                             .rect
                             .height();

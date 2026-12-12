@@ -42,7 +42,7 @@ pub fn render(
     );
     ui.add_space(4.0);
 
-    let box_h = ui.fonts(|f| {
+    let box_h = ui.fonts_mut(|f| {
         f.row_height(&egui::FontId::new(
             14.0,
             egui::FontFamily::Name("poppins_light".into()),
@@ -73,7 +73,7 @@ pub fn render(
                     )
                     .text_color(redesign_text_primary(palette))
                     .background_color(redesign_input_bg(palette))
-                    .vertical_align(egui::Align::Center)
+                    .align(egui::Align2::LEFT_CENTER)
                     .margin(FORM_INPUT_MARGIN),
                 margin: FORM_INPUT_MARGIN,
                 size: egui::vec2(edit_width, box_h),

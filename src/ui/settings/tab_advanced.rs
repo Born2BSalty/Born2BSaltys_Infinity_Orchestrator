@@ -245,7 +245,7 @@ fn paint_input(
         .text_color(redesign_text_primary(palette))
         .background_color(redesign_input_bg(palette))
         .margin(egui::Margin::symmetric(6, 4))
-        .horizontal_align(egui::Align::RIGHT)
+        .align(egui::Align2::RIGHT_CENTER)
         .hint_text(
             egui::RichText::new(placeholder)
                 .size(12.0)

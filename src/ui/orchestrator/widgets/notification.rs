@@ -95,11 +95,11 @@ struct ViewAllRequest {
 }
 
 pub(crate) fn toasts_id() -> egui::Id {
-    egui::Id::new("bio_toasts")
+    egui::Id::unique("bio_toasts")
 }
 
 fn view_all_request_id() -> egui::Id {
-    egui::Id::new("notification_view_all_request")
+    egui::Id::unique("notification_view_all_request")
 }
 
 struct TextPreview {
@@ -149,7 +149,7 @@ fn preview_galley(
     );
     job.wrap.overflow_character = Some('\u{2026}');
     job.wrap.max_rows = max_rows;
-    ui.fonts(|f| f.layout_job(job))
+    ui.fonts_mut(|f| f.layout_job(job))
 }
 
 fn lines_hidden(preview: &TextPreview, galley: &egui::Galley) -> usize {
@@ -265,11 +265,15 @@ impl NotificationManager {
         &self.history
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, palette: ThemePalette) {
+    pub fn show(&mut self, root_ui: &mut egui::Ui, palette: ThemePalette) {
+        let ctx = &root_ui.ctx().clone();
         self.close_replaced(ctx);
         if std::mem::take(&mut self.recovery_replaced) {
             ctx.data_mut(|d| {
-                for toast in d.get_temp_mut_or_default::<Vec<Toast>>(toasts_id()) {
+                for toast in &mut d
+                    .get_temp_mut_or_default::<(Vec<Toast>, bool)>(toasts_id())
+                    .0
+                {
                     if toast.kind == ToastKind::Custom(KIND_SELECTION_RECOVERY) {
                         toast.close();
                     }
@@ -317,7 +321,7 @@ impl NotificationManager {
             toasts.add(Toast::new().kind(kind).text(text).options(options));
         }
 
-        toasts.show(ctx);
+        toasts.show(root_ui);
 
         let id = view_all_request_id();
         let request = ctx.data_mut(|d| {
@@ -339,7 +343,10 @@ impl NotificationManager {
         }
         let closing = std::mem::take(&mut self.closing);
         ctx.data_mut(|d| {
-            for toast in d.get_temp_mut_or_default::<Vec<Toast>>(toasts_id()) {
+            for toast in &mut d
+                .get_temp_mut_or_default::<(Vec<Toast>, bool)>(toasts_id())
+                .0
+            {
                 if closing.iter().any(|text| toast.text.text() == text) {
                     toast.close();
                 }
@@ -363,7 +370,7 @@ impl NotificationManager {
         }
 
         let popup_w = 340.0_f32;
-        let popup_id = egui::Id::new("notification_history_popup");
+        let popup_id = egui::Id::unique("notification_history_popup");
         let response = egui::Area::new(popup_id)
             .order(egui::Order::Foreground)
             .anchor(
@@ -413,7 +420,10 @@ impl NotificationManager {
         self.pending
             .retain(|(kind, _, _)| *kind != ToastKind::Custom(KIND_SELECTION_RECOVERY));
         ctx.data_mut(|d| {
-            for toast in d.get_temp_mut_or_default::<Vec<Toast>>(toasts_id()) {
+            for toast in &mut d
+                .get_temp_mut_or_default::<(Vec<Toast>, bool)>(toasts_id())
+                .0
+            {
                 if toast.kind == ToastKind::Custom(KIND_SELECTION_RECOVERY) {
                     toast.close();
                 }
@@ -426,7 +436,7 @@ impl NotificationManager {
             .view_all
             .as_ref()
             .is_some_and(|request| request.recovery.is_some())
-            && !ctx.memory(egui::Memory::any_popup_open)
+            && !egui::Popup::is_any_open(ctx)
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.close_selection_recovery_drawer(ctx);
@@ -456,9 +466,9 @@ impl NotificationManager {
 
         let mut open = true;
         let mut close_clicked = false;
-        let max_h = (ctx.screen_rect().height() * 0.6).max(120.0);
+        let max_h = (ctx.content_rect().height() * 0.6).max(120.0);
         egui::Window::new(redesign_window_title(palette, title))
-            .id(egui::Id::new("notification_view_all_window"))
+            .id(egui::Id::unique("notification_view_all_window"))
             .collapsible(false)
             .resizable(true)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -527,15 +537,15 @@ fn render_recovery_drawer(
     notice: &SelectionRecoveryNotice,
     text: &str,
 ) -> bool {
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let panel = egui::Rect::from_min_max(
         screen.min + egui::vec2(0.0, REDESIGN_TITLEBAR_HEIGHT_PX),
         screen.max,
     );
     let width = super::drawer::drawer_width(screen.width(), super::drawer::DrawerWidth::Content)
         .min(screen.width());
-    let popup_open = ctx.memory(egui::Memory::any_popup_open);
-    let scrim_id = egui::Id::new("selection_recovery_scrim");
+    let popup_open = egui::Popup::is_any_open(ctx);
+    let scrim_id = egui::Id::unique("selection_recovery_scrim");
     let scrim_layer = egui::LayerId::new(egui::Order::Foreground, scrim_id);
     ctx.move_to_top(scrim_layer);
     let scrim_clicked = egui::Area::new(scrim_id)
@@ -548,7 +558,7 @@ fn render_recovery_drawer(
             response.clicked()
         })
         .inner;
-    let drawer_id = egui::Id::new("selection_recovery_drawer");
+    let drawer_id = egui::Id::unique("selection_recovery_drawer");
     ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, drawer_id));
     let mut close = false;
     egui::Area::new(drawer_id)
@@ -1218,8 +1228,9 @@ mod tests {
     }
 
     fn shown_toasts(ctx: &egui::Context) -> Vec<String> {
-        ctx.data_mut(|d| d.get_temp::<Vec<Toast>>(toasts_id()))
+        ctx.data_mut(|d| d.get_temp::<(Vec<Toast>, bool)>(toasts_id()))
             .unwrap_or_default()
+            .0
             .iter()
             .map(|toast| toast.text.text().to_string())
             .collect()
@@ -1227,9 +1238,10 @@ mod tests {
 
     fn show_a_frame(ctx: &egui::Context, mgr: &mut NotificationManager) {
         crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            mgr.show(ctx, ThemePalette::Dark);
-        });
+        ctx.run_ui(egui::RawInput::default(), |root_ui| {
+            mgr.show(root_ui, ThemePalette::Dark);
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]

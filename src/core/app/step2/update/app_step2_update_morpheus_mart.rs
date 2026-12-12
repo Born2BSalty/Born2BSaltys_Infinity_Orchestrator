@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Born2BSalty
 
-use std::sync::Arc;
+use std::io::{self, Read, Write};
+use std::time::Duration;
+
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, TcpConnector, Transport,
+    TransportAdapter,
+};
 
 use super::app_step2_update_check::{
     Step2PackageKind, Step2UpdateCheckOutcome, Step2UpdateCheckRequest,
@@ -16,7 +23,7 @@ pub(super) fn check_morpheus_mart_download_page(
         Ok(response) => response,
         Err(err) => return failed_morpheus_mart_outcome(request, &err),
     };
-    let html = match response.into_string() {
+    let html = match crate::app::http_response_text(response.into_body()) {
         Ok(value) => value,
         Err(err) => return failed_morpheus_mart_outcome(request, &err.to_string()),
     };
@@ -55,25 +62,121 @@ fn version_override(requested: Option<&str>, current: &str) -> Option<String> {
     Some(req.to_string())
 }
 
-fn fetch_morpheus_mart_page(agent: &ureq::Agent, url: &str) -> Result<ureq::Response, String> {
-    match agent.get(url).set("User-Agent", "BIO-update-check").call() {
+fn fetch_morpheus_mart_page(
+    agent: &ureq::Agent,
+    url: &str,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let uri = crate::app::http_uri(url).map_err(|err| err.to_string())?;
+    match agent
+        .get(uri.clone())
+        .header("User-Agent", "BIO-update-check")
+        .call()
+    {
         Ok(response) => Ok(response),
         Err(err) if url.starts_with("https://") && err.to_string().contains("UnknownIssuer") => {
             let mut builder = native_tls::TlsConnector::builder();
             builder.danger_accept_invalid_certs(true);
             let connector = builder.build().map_err(|err| err.to_string())?;
-            let insecure_agent = ureq::AgentBuilder::new()
-                .tls_connector(Arc::new(connector))
-                .timeout_connect(std::time::Duration::from_secs(10))
-                .timeout_read(std::time::Duration::from_secs(20))
+            let config = crate::app::http_agent_config()
+                .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_per_read(Some(Duration::from_secs(20)))
                 .build();
-            insecure_agent
-                .get(url)
-                .set("User-Agent", "BIO-update-check")
+            let fallback = ureq::Agent::with_parts(
+                config,
+                TcpConnector::default().chain(MorpheusTlsConnector(connector)),
+                DefaultResolver::default(),
+            );
+            fallback
+                .get(uri)
+                .header("User-Agent", "BIO-update-check")
                 .call()
                 .map_err(|err| err.to_string())
         }
         Err(err) => Err(err.to_string()),
+    }
+}
+
+struct MorpheusTlsConnector(native_tls::TlsConnector);
+
+impl std::fmt::Debug for MorpheusTlsConnector {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MorpheusTlsConnector")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<In: Transport> Connector<In> for MorpheusTlsConnector {
+    type Out = Box<dyn Transport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails<'_>,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let transport = chained.ok_or(ureq::Error::ConnectionFailed)?;
+        if !details.needs_tls() || transport.is_tls() {
+            return Ok(Some(transport.boxed()));
+        }
+        let domain = details.uri.host().ok_or(ureq::Error::HostNotFound)?;
+        let domain = domain.trim_start_matches('[').trim_end_matches(']');
+        let mut adapter = TransportAdapter::new(transport.boxed(), details.current_time.clone());
+        adapter.set_timeout(details.timeout);
+        let stream = self
+            .0
+            .connect(domain, adapter)
+            .map_err(|error| match error {
+                native_tls::HandshakeError::Failure(error) => io::Error::other(error),
+                native_tls::HandshakeError::WouldBlock(_) => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "native TLS handshake was interrupted",
+                ),
+            })?;
+        let buffers = LazyBuffers::new(
+            details.config.input_buffer_size(),
+            details.config.output_buffer_size(),
+        );
+        Ok(Some(MorpheusTlsTransport { stream, buffers }.boxed()))
+    }
+}
+
+struct MorpheusTlsTransport {
+    stream: native_tls::TlsStream<TransportAdapter>,
+    buffers: LazyBuffers,
+}
+
+impl std::fmt::Debug for MorpheusTlsTransport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MorpheusTlsTransport")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Transport for MorpheusTlsTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.stream.get_mut().set_timeout(timeout);
+        self.stream.write_all(&self.buffers.output()[..amount])?;
+        Ok(())
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.stream.get_mut().set_timeout(timeout);
+        let amount = self.stream.read(self.buffers.input_append_buf())?;
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.stream.get_mut().get_mut().is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        true
     }
 }
 

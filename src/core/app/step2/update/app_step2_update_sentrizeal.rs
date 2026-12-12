@@ -11,13 +11,13 @@ use crate::parser::weidu_version::normalize_version_text;
 pub(crate) const PAGE_URL: &str = "https://www.sentrizeal.com/pst_7.htm";
 const PAGE_LIMIT: u64 = 256 * 1024;
 
-fn authorized_url(value: &str) -> Option<ureq::RequestUrl> {
+fn authorized_url(value: &str) -> Option<url::Url> {
     let value = value.trim();
     if value.chars().any(|ch| ch.is_control() || ch == '\\') {
         return None;
     }
-    let parsed = ureq::get(value).request_url().ok()?;
-    let url = parsed.as_url();
+    let parsed = url::Url::parse(value).ok()?;
+    let url = &parsed;
     (matches!(url.scheme(), "http" | "https")
         && matches!(
             url.host_str(),
@@ -41,13 +41,16 @@ pub(crate) fn download_referer(value: &str) -> Option<&'static str> {
         .map(|_| PAGE_URL)
 }
 
-pub(super) fn download_request(agent: &ureq::Agent, url: &str) -> ureq::Request {
-    let request = agent.get(url);
-    if let Some(page) = download_referer(url) {
-        request.set("Referer", page)
+pub(super) fn download_request(
+    agent: &ureq::Agent,
+    url: &str,
+) -> Result<ureq::RequestBuilder<ureq::typestate::WithoutBody>, ureq::Error> {
+    let request = crate::app::http_archive_request(url, |uri| agent.get(uri))?;
+    Ok(if let Some(page) = download_referer(url) {
+        request.header("Referer", page)
     } else {
         request
-    }
+    })
 }
 
 pub(super) fn archive_prefix(reader: &mut dyn Read) -> Result<[u8; 4], String> {
@@ -94,11 +97,12 @@ fn resolve(
     }
     let response = agent
         .get(PAGE_URL)
-        .set("User-Agent", "BIO-update-check")
+        .header("User-Agent", "BIO-update-check")
         .call()
         .map_err(|err| err.to_string())?;
     let mut html = String::new();
     response
+        .into_body()
         .into_reader()
         .take(PAGE_LIMIT + 1)
         .read_to_string(&mut html)
@@ -108,15 +112,18 @@ fn resolve(
     }
     let (version, download_url) = page_archive(&html)?;
     let response = download_request(agent, &download_url)
-        .set("User-Agent", "BIO-update-check")
-        .set("Range", "bytes=0-3")
+        .map_err(|err| err.to_string())?
+        .header("User-Agent", "BIO-update-check")
+        .header("Range", "bytes=0-3")
+        .config()
+        .accept_encoding("")
+        .build()
         .call()
         .map_err(|err| err.to_string())?;
-    let asset_name = response
-        .header("Content-Disposition")
+    let asset_name = crate::app::http_header(response.headers(), "Content-Disposition")
         .and_then(archive_filename)
         .ok_or_else(|| "Sentrizeal download has no safe ZIP filename".to_string())?;
-    archive_prefix(&mut response.into_reader())?;
+    archive_prefix(&mut response.into_body().into_reader())?;
     let version_pin_overridden = request
         .requested_version
         .as_ref()
@@ -170,9 +177,7 @@ fn page_archive(html: &str) -> Result<(String, String), String> {
         })
         .ok_or_else(|| "Sentrizeal page has no valid version".to_string())?;
     let lower = html.to_ascii_lowercase();
-    let page = ureq::get(PAGE_URL)
-        .request_url()
-        .map_err(|err| err.to_string())?;
+    let page = url::Url::parse(PAGE_URL).map_err(|err| err.to_string())?;
     for (start, _) in lower.match_indices("<a ") {
         let Some(end) = html[start..].find('>') else {
             continue;
@@ -180,7 +185,7 @@ fn page_archive(html: &str) -> Result<(String, String), String> {
         let Some(href) = anchor_href(&html[start..start + end]) else {
             continue;
         };
-        let Ok(url) = page.as_url().join(href) else {
+        let Ok(url) = page.join(href) else {
             continue;
         };
         if download_referer(url.as_str()).is_some() {
@@ -338,12 +343,13 @@ pub mod test_support {
                     }
                 }
             });
-            let agent = ureq::AgentBuilder::new()
+            let agent = crate::app::http_agent_config()
                 .middleware(FixtureTransport {
                     base,
                     errors: Arc::clone(&errors),
                 })
-                .build();
+                .build()
+                .new_agent();
             Self {
                 agent,
                 archive: archive.to_vec(),
@@ -367,19 +373,21 @@ pub mod test_support {
         errors: Arc<Mutex<Vec<String>>>,
     }
 
-    impl ureq::Middleware for FixtureTransport {
+    impl ureq::middleware::Middleware for FixtureTransport {
         fn handle(
             &self,
-            request: ureq::Request,
-            _: ureq::MiddlewareNext<'_>,
-        ) -> Result<ureq::Response, ureq::Error> {
-            let parsed = request.request_url().unwrap();
-            assert!(super::is_source_url(request.url()));
-            let mut mapped = ureq::get(&format!("{}{}", self.base, parsed.path()))
-                .timeout(Duration::from_secs(3));
+            request: ureq::http::Request<ureq::SendBody<'_>>,
+            _: ureq::middleware::MiddlewareNext<'_>,
+        ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+            assert!(super::is_source_url(&request.uri().to_string()));
+            let agent = crate::app::http_agent_config()
+                .timeout_global(Some(Duration::from_secs(3)))
+                .build()
+                .new_agent();
+            let mut mapped = agent.get(format!("{}{}", self.base, request.uri().path()));
             for name in ["Referer", "Range", "User-Agent"] {
-                if let Some(value) = request.header(name) {
-                    mapped = mapped.set(name, value);
+                if let Some(value) = request.headers().get(name) {
+                    mapped = mapped.header(name, value.clone());
                 }
             }
             mapped.call().inspect_err(|err| {
@@ -441,11 +449,7 @@ pub mod test_support {
         }
         let request = String::from_utf8_lossy(&bytes).into_owned();
         let page = request.starts_with("GET /pst_7.htm ");
-        let authorized = request.lines().any(|line| {
-            line.split_once(':').is_some_and(|(key, value)| {
-                key.eq_ignore_ascii_case("Referer") && value.trim() == PAGE_URL
-            })
-        });
+        let authorized = captured_header(&request, "Referer") == Some(PAGE_URL);
         requests.lock().unwrap().push(request);
         let body = if page {
             html.as_bytes()
@@ -471,6 +475,17 @@ pub mod test_support {
         stream
             .write_all(body)
             .map_err(|err| io::Error::new(err.kind(), format!("write response body: {err}")))
+    }
+
+    pub(crate) fn captured_header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        request
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| {
+                let (field, value) = line.split_once(':')?;
+                field.eq_ignore_ascii_case(name).then(|| value.trim())
+            })
     }
 
     pub(crate) fn resolve_for_test(
@@ -506,7 +521,7 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{DISPOSITION, DOWNLOAD_URL, Fixture, HTML, request};
+    use super::test_support::{DISPOSITION, DOWNLOAD_URL, Fixture, HTML, captured_header, request};
     use super::*;
     use crate::app::app_step2_update_check::check_latest_release_for_worker;
     use crate::app::mod_downloads::{ModDownloadSource, source_is_auto_resolvable};
@@ -572,9 +587,15 @@ mod tests {
             assert!(!is_source_url(value), "{value}");
             assert_eq!(download_referer(value), None, "{value}");
         }
-        let agent = ureq::AgentBuilder::new().build();
+        let agent = crate::app::http_agent_config().build().new_agent();
         assert_eq!(
-            download_request(&agent, "https://example.test/mod.zip").header("Referer"),
+            crate::app::http_header(
+                download_request(&agent, "https://example.test/mod.zip")
+                    .unwrap()
+                    .headers_ref()
+                    .unwrap(),
+                "Referer"
+            ),
             None
         );
     }
@@ -636,7 +657,10 @@ mod tests {
         for source in [PAGE_URL, DOWNLOAD_URL] {
             let fixture = Fixture::pack();
             let response = fixture.agent.get(DOWNLOAD_URL).call().unwrap();
-            assert_eq!(response.header("Content-Length"), Some("0"));
+            assert_eq!(
+                crate::app::http_header(response.headers(), "Content-Length"),
+                Some("0")
+            );
             let mut pinned = request(source);
             pinned.requested_version = Some("1.5".to_string());
             let outcome = check_latest_release_for_worker(&fixture.agent, pinned);
@@ -654,8 +678,8 @@ mod tests {
             ));
             let requests = fixture.requests();
             assert!(requests[1].starts_with("GET /pst_7.htm "));
-            assert!(requests[2].contains(&format!("Referer: {PAGE_URL}\r\n")));
-            assert!(requests[2].contains("Range: bytes=0-3\r\n"));
+            assert_eq!(captured_header(&requests[2], "Referer"), Some(PAGE_URL));
+            assert_eq!(captured_header(&requests[2], "Range"), Some("bytes=0-3"));
             let mut matching = request(source);
             matching.requested_version = Some("v1.6".to_string());
             let outcome = check_latest_release_for_worker(&fixture.agent, matching);

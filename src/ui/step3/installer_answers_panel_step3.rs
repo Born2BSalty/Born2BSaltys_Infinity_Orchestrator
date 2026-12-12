@@ -113,7 +113,7 @@ fn render_body(
     if editor.targets.len() > 1 {
         let active = &editor.targets[editor.active];
         let active_title = format!("{} · {}", active.game_tab, active.title);
-        egui::ComboBox::from_id_salt("installer_answers_component")
+        let response = egui::ComboBox::from_id_salt("installer_answers_component")
             .selected_text(format!(
                 "{} / {} — {}",
                 editor.active + 1,
@@ -134,7 +134,11 @@ fn render_body(
                         editor.status = None;
                     }
                 }
-            });
+            })
+            .response;
+        response.ctx.accesskit_node_builder(response.id, |node| {
+            node.set_label("Component");
+        });
         ui.add_space(16.0);
     }
     let target = &mut editor.targets[editor.active];

@@ -125,7 +125,7 @@ fn cached_metadata(ctx: &egui::Context) -> Arc<ModDownloadsLoad> {
     let user_stamp = file_stamp(&user_path);
     let modlist_stamp = modlist_path.as_deref().map_or((0, 0), file_stamp);
     let key = (user_path, modlist_path, user_stamp, modlist_stamp);
-    let id = egui::Id::new("step2_category_metadata");
+    let id = egui::Id::unique("step2_category_metadata");
     if let Some(cache) = ctx.data(|data| data.get_temp::<MetadataCache>(id))
         && cache.key == key
     {
@@ -169,7 +169,7 @@ pub(super) fn render_header(ui: &mut egui::Ui, step2: &mut Step2State, palette: 
             };
             let response = ui.add_sized(egui::vec2(24.0, 20.0), egui::Button::new("").small());
             response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
             });
             let painter = ui.painter();
             let center = response.rect.center();
@@ -235,12 +235,7 @@ fn category_row(
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            selected,
-            label,
-        )
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
     if ui.is_rect_visible(rect) {
         if selected {

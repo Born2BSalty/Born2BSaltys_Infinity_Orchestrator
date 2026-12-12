@@ -94,8 +94,8 @@ impl GitLabReleaseLink {
         if supported_package_name(&self.name) {
             return Some(self.name.clone());
         }
-        let parsed = ureq::get(self.download_url()).request_url().ok()?;
-        let filename = parsed.as_url().path_segments()?.next_back()?;
+        let parsed = url::Url::parse(self.download_url()).ok()?;
+        let filename = parsed.path_segments()?.next_back()?;
         supported_package_name(filename).then(|| filename.to_string())
     }
 }

@@ -214,17 +214,18 @@ mod tests {
                     .map(|value| (value.to_lowercase(), (*value).to_owned()))
                     .collect();
                 let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0));
-                let output = ctx.run(
+                let mut output = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(screen),
                         ..Default::default()
                     },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| {
+                    |root_ui| {
+                        egui::CentralPanel::default().show(root_ui, |ui| {
                             let _ = render_cloud(ui, ThemePalette::Dark, &mut form, &available);
                         });
                     },
                 );
+                output.textures_delta.clear();
                 let texts: Vec<_> = output
                     .shapes
                     .iter()

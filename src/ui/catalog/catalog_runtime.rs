@@ -15,6 +15,7 @@ use crate::app::github_release_list::{self, ReleaseListFetch, ReleaseListState};
 use crate::app::mod_downloads;
 use crate::app::state::{Step2DiscoveredFork, Step2UpdateAsset, VersionsSheet, WizardState};
 use crate::install_runtime::archive_store::ResolvedArchive;
+use crate::ui::orchestrator::widgets::notification::NotificationManager;
 use crate::ui::workspace::versions::versions_sheets;
 
 use super::state_catalog::{
@@ -210,6 +211,7 @@ impl CatalogRuntime {
         state: &mut CatalogScreenState,
         run_id: u64,
         event: CatalogTransferEvent,
+        notifications: &mut NotificationManager,
     ) -> bool {
         if run_id != self.run_id || !self.running {
             return false;
@@ -217,6 +219,9 @@ impl CatalogRuntime {
         match event {
             CatalogTransferEvent::Progress(status) => state.status = status,
             CatalogTransferEvent::Item { tp2, outcome } => {
+                if let CatalogItemOutcome::Failed(error) = &outcome {
+                    notifications.error(error.as_str());
+                }
                 self.outcomes
                     .insert(mod_downloads::normalize_mod_download_tp2(&tp2), outcome);
             }
@@ -247,7 +252,11 @@ impl CatalogRuntime {
         true
     }
 
-    pub(crate) fn poll(&mut self, state: &mut CatalogScreenState) {
+    pub(crate) fn poll(
+        &mut self,
+        state: &mut CatalogScreenState,
+        notifications: &mut NotificationManager,
+    ) {
         if let Some(rx) = &self.scan_rx {
             match rx.try_recv() {
                 Ok((generation, root, result)) => {
@@ -280,7 +289,7 @@ impl CatalogRuntime {
             }
         }
         for (run_id, event) in events {
-            self.accept_transfer(state, run_id, event);
+            self.accept_transfer(state, run_id, event, notifications);
         }
         if disconnected && self.running {
             let keys = self.snapshot.as_ref().map_or_else(Default::default, |s| {
@@ -300,10 +309,16 @@ impl CatalogRuntime {
                                 "The download worker stopped".to_string(),
                             ),
                         },
+                        notifications,
                     );
                 }
             }
-            self.accept_transfer(state, self.run_id, CatalogTransferEvent::Finished);
+            self.accept_transfer(
+                state,
+                self.run_id,
+                CatalogTransferEvent::Finished,
+                notifications,
+            );
         }
         if !self.running {
             self.transfer_rx = None;
@@ -879,7 +894,7 @@ mod sentrizeal_tests {
     use crate::app::app_step2_update_download::test_download_assets;
     use crate::app::app_step2_update_sentrizeal::PAGE_URL;
     use crate::app::app_step2_update_sentrizeal::test_support::{
-        Fixture, TestRoot, resolve_for_test,
+        Fixture, TestRoot, captured_header, resolve_for_test,
     };
 
     #[test]
@@ -903,8 +918,8 @@ mod sentrizeal_tests {
         );
         let requests = fixture.requests();
         assert_eq!(requests.len(), 3);
-        assert!(requests[2].contains("Referer: https://www.sentrizeal.com/pst_7.htm\r\n"));
-        assert!(!requests[2].contains("Range:"));
+        assert_eq!(captured_header(&requests[2], "Referer"), Some(PAGE_URL));
+        assert_eq!(captured_header(&requests[2], "Range"), None);
     }
 }
 
@@ -997,13 +1012,15 @@ mod gitlab_gl6_tests {
             ..Default::default()
         };
         let mut state = CatalogScreenState::default();
+        let mut notifications = NotificationManager::default();
         assert!(!runtime.accept_transfer(
             &mut state,
             7,
             CatalogTransferEvent::Item {
                 tp2: "gl5mod".to_string(),
-                outcome: CatalogItemOutcome::Completed("old".to_string())
-            }
+                outcome: CatalogItemOutcome::Failed("old".to_string())
+            },
+            &mut notifications,
         ));
         assert!(runtime.outcomes.is_empty());
         assert!(runtime.accept_transfer(
@@ -1012,19 +1029,31 @@ mod gitlab_gl6_tests {
             CatalogTransferEvent::Item {
                 tp2: "gl5mod".to_string(),
                 outcome: CatalogItemOutcome::Failed("current".to_string())
-            }
+            },
+            &mut notifications,
         ));
         assert_eq!(
             runtime.outcomes.get("gl5mod"),
             Some(&CatalogItemOutcome::Failed("current".to_string()))
         );
-        assert!(runtime.accept_transfer(&mut state, 8, CatalogTransferEvent::Finished));
+        assert!(runtime.accept_transfer(
+            &mut state,
+            8,
+            CatalogTransferEvent::Finished,
+            &mut notifications,
+        ));
         assert!(!runtime.running);
         assert!(!runtime.accept_transfer(
             &mut state,
             8,
-            CatalogTransferEvent::Progress("late".to_string())
+            CatalogTransferEvent::Item {
+                tp2: "gl5mod".to_string(),
+                outcome: CatalogItemOutcome::Failed("late".to_string()),
+            },
+            &mut notifications,
         ));
+        assert_eq!(notifications.history().len(), 1);
+        assert_eq!(notifications.history()[0].text, "current");
     }
 }
 

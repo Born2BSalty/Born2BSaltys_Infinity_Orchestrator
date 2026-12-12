@@ -40,7 +40,7 @@ fn zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut map = BTreeMap::new();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|err| err.to_string())?;
-        let name = entry.name().to_string();
+        let name = entry.name().map_err(|err| err.to_string())?.into_owned();
         let mut data = Vec::new();
         entry
             .read_to_end(&mut data)
@@ -243,7 +243,7 @@ mod tests {
                 "bio_gallery_folder_test_{}_{counter}",
                 std::process::id()
             ));
-            std::fs::create_dir_all(&path).expect("create temp root");
+            std::fs::create_dir(&path).expect("create temp root");
             Self(path)
         }
 
@@ -416,7 +416,7 @@ mod tests {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index).expect("entry");
-            let name = entry.name().to_string();
+            let name = entry.name().expect("entry name").into_owned();
             let mut data = Vec::new();
             entry.read_to_end(&mut data).expect("read entry");
             if name == "reference/README.txt" {

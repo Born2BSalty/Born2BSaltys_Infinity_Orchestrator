@@ -372,16 +372,17 @@ mod tests {
         let mut state = WizardState::default();
         state.step1.game_install = game.to_string();
         state.step5.install_running = running;
-        egui::Context::default()
-            .run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    crate::ui::step5::content_dev_header_step5::render_dev_header(
-                        ui,
-                        &state,
-                        Some(term),
-                    );
-                });
-            })
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                crate::ui::step5::content_dev_header_step5::render_dev_header(
+                    ui,
+                    &state,
+                    Some(term),
+                );
+            });
+        });
+        output.textures_delta.clear();
+        output
             .shapes
             .into_iter()
             .find_map(|clipped| match clipped.shape {

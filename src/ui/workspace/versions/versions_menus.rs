@@ -3,6 +3,8 @@
 
 use eframe::egui;
 
+use crate::ui::orchestrator::widgets::kebab::show_anchored_popup;
+
 use crate::app::mod_downloads;
 use crate::app::mod_source_history;
 use crate::app::state::VersionsSheet;
@@ -105,7 +107,7 @@ pub(crate) fn render_catalog_selector(
         let response = catalog_source_button(ui, palette, tp2, selected_text);
         let picked = catalog_source_popup(ui, palette, tp2, sources, selected, tiers, &response);
         let popup_id = response.id.with("popup");
-        if truncated && response.hovered() && !ui.memory(|memory| memory.is_popup_open(popup_id)) {
+        if truncated && response.hovered() && !egui::Popup::is_id_open(ui.ctx(), popup_id) {
             egui::Area::new(response.id.with("catalog_source_caption"))
                 .order(egui::Order::Tooltip)
                 .fixed_pos(response.rect.left_bottom() + egui::vec2(0.0, 4.0))
@@ -137,7 +139,7 @@ fn catalog_source_popup(
 ) -> Option<String> {
     let mut picked = None;
     let popup_id = response.id.with("popup");
-    let context_id = egui::Id::new("catalog_source_popup_context");
+    let context_id = egui::Id::unique("catalog_source_popup_context");
     let frame = ui.ctx().cumulative_pass_nr();
     let previous = ui.ctx().data_mut(|data| {
         let previous = data.get_temp::<(egui::Id, u64)>(context_id);
@@ -146,52 +148,45 @@ fn catalog_source_popup(
     });
     if let Some((previous, previous_frame)) = previous
         && (previous != popup_id || previous_frame.saturating_add(1) < frame)
-        && ui.memory(|memory| memory.is_popup_open(previous))
+        && egui::Popup::is_id_open(ui.ctx(), previous)
     {
-        ui.memory_mut(egui::Memory::close_popup);
+        egui::Popup::close_id(ui.ctx(), previous);
     }
     if response.clicked() {
         ui.input_mut(|input| {
             input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
             input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
         });
-        ui.memory_mut(|memory| memory.toggle_popup(popup_id));
-        if ui.memory(|memory| memory.is_popup_open(popup_id)) {
+        egui::Popup::toggle_id(ui.ctx(), popup_id);
+        if egui::Popup::is_id_open(ui.ctx(), popup_id) {
             ui.memory_mut(|memory| memory.request_focus(catalog_source_row_id(selected)));
         }
-    } else if ui.memory(|memory| memory.is_popup_open(popup_id)) {
+    } else if egui::Popup::is_id_open(ui.ctx(), popup_id) {
         picked = catalog_source_keyboard(ui, sources, selected);
         if picked.is_some() {
-            ui.memory_mut(egui::Memory::close_popup);
+            egui::Popup::close_id(ui.ctx(), popup_id);
             response.request_focus();
         }
     }
-    let (side, height, width) = catalog_source_popup_geometry(ui, popup_id, response, sources);
-    egui::popup::popup_above_or_below_widget(
-        ui,
-        popup_id,
-        response,
-        side,
-        egui::popup::PopupCloseBehavior::CloseOnClickOutside,
-        |ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            egui::ScrollArea::vertical()
-                .id_salt(("catalog_source_rows", tp2))
-                .max_height(height)
-                .min_scrolled_height(height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for source in sources {
-                        if catalog_source_row(ui, palette, source, selected, tiers) {
-                            picked = Some(source.source_id.clone());
-                            ui.memory_mut(egui::Memory::close_popup);
-                            response.request_focus();
-                        }
+    let (align, height, width) = catalog_source_popup_geometry(ui, popup_id, response, sources);
+    show_anchored_popup(ui, popup_id, response, align, |ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical()
+            .id_salt(("catalog_source_rows", tp2))
+            .max_height(height)
+            .min_scrolled_height(height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for source in sources {
+                    if catalog_source_row(ui, palette, source, selected, tiers) {
+                        picked = Some(source.source_id.clone());
+                        egui::Popup::close_id(ui.ctx(), popup_id);
+                        response.request_focus();
                     }
-                });
-        },
-    );
+                }
+            });
+    });
     picked
 }
 
@@ -200,8 +195,8 @@ fn catalog_source_popup_geometry(
     popup_id: egui::Id,
     response: &egui::Response,
     sources: &[mod_downloads::ModDownloadSource],
-) -> (egui::AboveOrBelow, f32, f32) {
-    let screen = ui.ctx().screen_rect().shrink(4.0);
+) -> (egui::RectAlign, f32, f32) {
+    let screen = ui.ctx().content_rect().shrink(4.0);
     let row_height = ui
         .painter()
         .layout_no_wrap(
@@ -223,7 +218,7 @@ fn catalog_source_popup_geometry(
         previous
     });
     if previous_geometry.is_some_and(|previous| previous != geometry)
-        && ui.memory(|memory| memory.is_popup_open(popup_id))
+        && egui::Popup::is_id_open(ui.ctx(), popup_id)
     {
         ui.ctx()
             .request_discard("Catalog source popup anchor changed");
@@ -231,18 +226,14 @@ fn catalog_source_popup_geometry(
     let frame_margin = egui::Frame::popup(ui.style()).total_margin().sum();
     let below = (screen.bottom() - response.rect.bottom()).max(0.0);
     let above = (response.rect.top() - screen.top()).max(0.0);
-    let side = if below >= desired_height + frame_margin.y || below >= above {
-        egui::AboveOrBelow::Below
+    let (align, available_height) = if below >= desired_height + frame_margin.y || below >= above {
+        (egui::RectAlign::BOTTOM_START, below)
     } else {
-        egui::AboveOrBelow::Above
+        (egui::RectAlign::TOP_START, above)
     };
-    let height = (match side {
-        egui::AboveOrBelow::Below => below,
-        egui::AboveOrBelow::Above => above,
-    } - frame_margin.y)
-        .clamp(0.0, desired_height);
+    let height = (available_height - frame_margin.y).clamp(0.0, desired_height);
     let width = (response.rect.width().min(screen.width()) - frame_margin.x).max(0.0);
-    (side, height, width)
+    (align, height, width)
 }
 
 fn catalog_source_button(
@@ -262,7 +253,7 @@ fn catalog_source_button(
     let (_, rect) = ui.allocate_space(size);
     let response = ui.interact(
         rect,
-        egui::Id::new(("catalog_source", tp2)),
+        egui::Id::unique(("catalog_source", tp2)),
         egui::Sense::click(),
     );
     let visuals = ui.style().interact(&response);
@@ -300,7 +291,7 @@ fn catalog_source_button(
 }
 
 fn catalog_source_row_id(source: &mod_downloads::ModDownloadSource) -> egui::Id {
-    egui::Id::new(("catalog_source_choice", &source.tp2, &source.source_id))
+    egui::Id::unique(("catalog_source_choice", &source.tp2, &source.source_id))
 }
 
 fn catalog_source_keyboard(
@@ -484,7 +475,7 @@ pub(crate) struct SourcesMenuEnv<'a> {
 }
 
 fn sources_menu_id() -> egui::Id {
-    egui::Id::new("versions_sources_menu")
+    egui::Id::unique("versions_sources_menu")
 }
 
 fn sources_menu_pos(
@@ -665,7 +656,7 @@ fn render_row_who(
         let names = option.who_hover.clone();
         ui.interact(
             who_rect,
-            ui.id().with(("versions_who_hover", index)),
+            ui.scope_id().with(("versions_who_hover", index)),
             egui::Sense::hover(),
         )
         .on_hover_ui(|ui| {
@@ -699,7 +690,7 @@ fn render_row_note(
     let who = who.clone();
     ui.interact(
         note_rect,
-        ui.id().with(("versions_note_hover", index)),
+        ui.scope_id().with(("versions_note_hover", index)),
         egui::Sense::hover(),
     )
     .on_hover_ui(|ui| {
@@ -940,7 +931,7 @@ pub(crate) fn render_kebab_menu(
         anchor_rect.right() - KEBAB_MENU_W,
         anchor_rect.bottom() + 4.0,
     );
-    let response = egui::Area::new(egui::Id::new("versions_kebab_menu"))
+    let response = egui::Area::new(egui::Id::unique("versions_kebab_menu"))
         .order(egui::Order::Tooltip)
         .fixed_pos(pos)
         .show(ctx, |ui| {

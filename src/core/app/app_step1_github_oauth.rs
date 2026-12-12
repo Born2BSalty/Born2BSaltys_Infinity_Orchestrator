@@ -87,10 +87,11 @@ pub(crate) fn load_github_login_from_stored_token() -> Result<Option<String>, St
         }
         return Ok(None);
     };
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(20))
-        .build();
+    let agent = crate::app::http_agent_config()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(Duration::from_secs(20)))
+        .build()
+        .new_agent();
     fetch_github_login_for_token(&agent, &token).map(Some)
 }
 
@@ -148,16 +149,18 @@ pub(crate) fn poll_github_oauth_flow(
 }
 
 fn request_device_code() -> Result<GitHubDeviceCodeResponse, String> {
-    let response = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(20))
+    let response = crate::app::http_agent_config()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(Duration::from_secs(20)))
         .build()
+        .new_agent()
         .post(GITHUB_DEVICE_CODE_URL)
-        .set("User-Agent", "BIO-github-auth")
-        .set("Accept", "application/json")
-        .send_form(&[("client_id", GITHUB_OAUTH_CLIENT_ID)])
+        .header("User-Agent", "BIO-github-auth")
+        .header("Accept", "application/json")
+        .send_form([("client_id", GITHUB_OAUTH_CLIENT_ID)])
         .map_err(|err| err.to_string())?;
-    let text = response.into_string().map_err(|err| err.to_string())?;
+    let text =
+        crate::app::http_response_text(response.into_body()).map_err(|err| err.to_string())?;
     serde_json::from_str::<GitHubDeviceCodeResponse>(&text).map_err(|err| err.to_string())
 }
 
@@ -168,10 +171,11 @@ fn poll_for_access_token(
     expires_in_secs: u64,
 ) {
     let started = Instant::now();
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(20))
-        .build();
+    let agent = crate::app::http_agent_config()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(Duration::from_secs(20)))
+        .build()
+        .new_agent();
     let mut interval = interval_secs.max(1);
     loop {
         if started.elapsed() >= Duration::from_secs(expires_in_secs) {
@@ -207,15 +211,16 @@ fn poll_access_token_once(
 ) -> Result<GitHubAccessTokenPollOutcome, String> {
     let response = agent
         .post(GITHUB_ACCESS_TOKEN_URL)
-        .set("User-Agent", "BIO-github-auth")
-        .set("Accept", "application/json")
-        .send_form(&[
+        .header("User-Agent", "BIO-github-auth")
+        .header("Accept", "application/json")
+        .send_form([
             ("client_id", GITHUB_OAUTH_CLIENT_ID),
             ("device_code", device_code),
             ("grant_type", GITHUB_DEVICE_GRANT_TYPE),
         ])
         .map_err(|err| err.to_string())?;
-    let text = response.into_string().map_err(|err| err.to_string())?;
+    let text =
+        crate::app::http_response_text(response.into_body()).map_err(|err| err.to_string())?;
     let parsed =
         serde_json::from_str::<GitHubAccessTokenResponse>(&text).map_err(|err| err.to_string())?;
     if let Some(token) = parsed.access_token {
@@ -245,12 +250,13 @@ fn poll_access_token_once(
 fn fetch_github_login_for_token(agent: &ureq::Agent, token: &str) -> Result<String, String> {
     let response = agent
         .get("https://api.github.com/user")
-        .set("User-Agent", "BIO-github-auth")
-        .set("Accept", "application/vnd.github+json")
-        .set("Authorization", &format!("Bearer {token}"))
+        .header("User-Agent", "BIO-github-auth")
+        .header("Accept", "application/vnd.github+json")
+        .header("Authorization", format!("Bearer {token}"))
         .call()
         .map_err(|err| err.to_string())?;
-    let text = response.into_string().map_err(|err| err.to_string())?;
+    let text =
+        crate::app::http_response_text(response.into_body()).map_err(|err| err.to_string())?;
     let viewer =
         serde_json::from_str::<GitHubViewerResponse>(&text).map_err(|err| err.to_string())?;
     let login = viewer.login.trim();

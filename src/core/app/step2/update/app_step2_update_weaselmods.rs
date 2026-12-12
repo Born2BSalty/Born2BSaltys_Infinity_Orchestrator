@@ -11,15 +11,16 @@ pub(super) fn check_weaselmods_download_page(
     agent: &ureq::Agent,
     request: &Step2UpdateCheckRequest,
 ) -> Step2UpdateCheckOutcome {
-    let response = match agent
-        .get(request.source_url.trim())
-        .set("User-Agent", "BIO-update-check")
-        .call()
-    {
+    let response = match crate::app::http_uri(request.source_url.trim()).and_then(|uri| {
+        agent
+            .get(uri)
+            .header("User-Agent", "BIO-update-check")
+            .call()
+    }) {
         Ok(response) => response,
         Err(err) => return failed_weaselmods_outcome(request, &err.to_string()),
     };
-    let html = match response.into_string() {
+    let html = match crate::app::http_response_text(response.into_body()) {
         Ok(value) => value,
         Err(err) => return failed_weaselmods_outcome(request, &err.to_string()),
     };

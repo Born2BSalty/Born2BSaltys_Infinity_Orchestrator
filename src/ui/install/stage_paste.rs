@@ -105,14 +105,13 @@ fn import_code_box(ui: &mut egui::Ui, palette: ThemePalette, code: &mut String) 
                                 12.0,
                                 egui::FontFamily::Name("firacode_nerd".into()),
                             ))
-                            .frame(false)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2)))
                             .hint_text(
                                 egui::RichText::new(CODE_PLACEHOLDER)
                                     .family(egui::FontFamily::Name("firacode_nerd".into()))
                                     .color(redesign_text_faint(palette)),
                             )
-                            .text_color(redesign_text_primary(palette))
-                            .background_color(redesign_input_bg(palette)),
+                            .text_color(redesign_text_primary(palette)),
                     );
                 });
         });

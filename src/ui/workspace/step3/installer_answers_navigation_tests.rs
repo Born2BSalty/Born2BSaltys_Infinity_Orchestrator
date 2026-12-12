@@ -96,15 +96,16 @@ fn scene_harness() -> Harness<'static, Scene> {
     Harness::builder()
         .with_size(egui::vec2(1280.0, 820.0))
         .with_max_steps(12)
-        .build_state(
-            move |ctx, scene| {
+        .build_ui_state(
+            move |root_ui, scene| {
+                let ctx = &root_ui.ctx().clone();
                 if !fonts_ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     fonts_ready = true;
                     ctx.request_repaint();
                     return;
                 }
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     ui.heading("Step 3 — Reorder and Resolve");
                     ui.allocate_ui(egui::vec2(ui.available_width(), 350.0), |ui| {
                         let mut jump = false;
@@ -338,15 +339,16 @@ fn workspace_harness()
     Harness::builder()
         .with_size(egui::vec2(1280.0, 820.0))
         .with_max_steps(12)
-        .build_state(
-            move |ctx, app| {
+        .build_ui_state(
+            move |root_ui, app| {
+                let ctx = &root_ui.ctx().clone();
                 if !fonts_ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     fonts_ready = true;
                     ctx.request_repaint();
                     return;
                 }
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     crate::ui::workspace::step3::workspace_step3::render(ui, app);
                 });
             },

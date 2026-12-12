@@ -72,15 +72,16 @@ fn harness_for(
     Harness::builder()
         .with_size(egui::vec2(1280.0, 820.0))
         .with_max_steps(12)
-        .build_state(
-            move |ctx, app| {
+        .build_ui_state(
+            move |root_ui, app| {
+                let ctx = &root_ui.ctx().clone();
                 if !fonts_ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     fonts_ready = true;
                     ctx.request_repaint();
                     return;
                 }
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     crate::ui::workspace::step3::workspace_step3::render(ui, app);
                 });
             },

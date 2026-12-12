@@ -136,7 +136,7 @@ fn render_weidu_group(
     if !component_range_has_visible_row(ctx, mod_state, mod_name_match, &group) {
         return Some(group_end);
     }
-    let header_id = egui::Id::new((
+    let header_id = egui::Id::unique((
         group.id_prefix,
         ctx.collapse_epoch,
         ctx.tp_file,
@@ -227,7 +227,7 @@ fn render_component_group(
     if !component_range_has_visible_row(ctx, mod_state, mod_name_match, &group) {
         return;
     }
-    let header_id = egui::Id::new((
+    let header_id = egui::Id::unique((
         group.id_prefix,
         ctx.collapse_epoch,
         ctx.tp_file,
@@ -723,8 +723,8 @@ mod tests {
         let mut next_selection_order = 1usize;
         let mut jump_requested = false;
 
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        ctx.run_ui(egui::RawInput::default(), |root_ui| {
+            egui::CentralPanel::default().show(root_ui, |ui| {
                 let mut rows_ctx = ComponentRowsContext {
                     filter: "",
                     active_tab: "BGEE",
@@ -740,9 +740,10 @@ mod tests {
                 };
                 let _ = render_component_rows(ui, &mut rows_ctx, &mut mod_state);
             });
-        });
+        })
+        .drop_without_applying_deltas();
 
-        let weidu_id = egui::Id::new((
+        let weidu_id = egui::Id::unique((
             "step2_weidu_group",
             collapse_epoch,
             tp_file,
@@ -754,7 +755,7 @@ mod tests {
             "WeiDU-group collapsing header was not stored — render_weidu_group did not run its body",
         );
 
-        let nested_id = egui::Id::new((
+        let nested_id = egui::Id::unique((
             "step2_collapsible_group",
             collapse_epoch,
             tp_file,

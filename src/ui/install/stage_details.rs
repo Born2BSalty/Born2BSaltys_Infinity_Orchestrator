@@ -797,11 +797,12 @@ mod tests {
         let ctx = egui::Context::default();
         crate::ui::shared::redesign_fonts::install_redesign_fonts(&ctx);
         let mut fork_info_open = false;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        ctx.run_ui(egui::RawInput::default(), |root_ui| {
+            egui::CentralPanel::default().show(root_ui, |ui| {
                 header_row(ui, ThemePalette::Dark, header, &mut fork_info_open);
             });
-        });
+        })
+        .drop_without_applying_deltas();
         ctx.memory(|m| m.data.get_temp::<egui::TextureHandle>(cache_id).is_some())
     }
 
@@ -836,7 +837,7 @@ mod tests {
         let png = cover_png(460, 215);
         let entry = entry_with_cover(Some(png.clone()));
         let preview = eet_preview("0.1.0-test");
-        let cache_id = egui::Id::new(("gallery_cover", entry.id.as_str(), png.len()));
+        let cache_id = egui::Id::unique(("gallery_cover", entry.id.as_str(), png.len()));
 
         let header = DetailsHeader::from_gallery_entry(&entry, &preview);
         assert!(

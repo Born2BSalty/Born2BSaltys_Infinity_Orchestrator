@@ -56,7 +56,7 @@ fn cached_source_tiers(ctx: &egui::Context) -> Arc<mod_downloads::SourceTiers> {
     let modlist_stamp = modlist_path.as_deref().map_or((0, 0), file_stamp);
     let user_stamp = file_stamp(&mod_downloads::mod_downloads_user_path());
     let key: TiersCacheKey = (modlist_path.clone(), modlist_stamp, user_stamp);
-    let id = egui::Id::new("versions_drawer_source_tiers_cache");
+    let id = egui::Id::unique("versions_drawer_source_tiers_cache");
     if let Some(cache) = ctx.data(|d| d.get_temp::<TiersCache>(id))
         && cache.key == key
     {
@@ -649,7 +649,7 @@ fn render_latest_fallback_confirm_inline(
 }
 
 fn drawer_rect(ctx: &egui::Context) -> egui::Rect {
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let w = drawer::drawer_width(screen.width(), DrawerWidth::Wide);
     egui::Rect::from_min_max(
         egui::pos2(

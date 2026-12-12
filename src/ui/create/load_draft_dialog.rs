@@ -30,7 +30,7 @@ pub fn render(
     let mut outcome = LoadDraftOutcome::Pending;
     let frame = dialog_frame(palette);
     egui::Window::new("Resume in-progress build")
-        .id(egui::Id::new("create_load_draft_dialog"))
+        .id(egui::Id::unique("create_load_draft_dialog"))
         .title_bar(false)
         .resizable(false)
         .collapsible(false)

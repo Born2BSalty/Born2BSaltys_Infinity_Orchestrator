@@ -45,14 +45,14 @@ pub fn render(
 
     let trigger = trigger_button(ui, palette, trigger_height);
     if trigger.clicked() {
-        ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+        egui::Popup::toggle_id(ui.ctx(), popup_id);
     }
 
     popup_below_widget_right_aligned(
         ui,
         popup_id,
         &trigger,
-        egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
             ui.set_max_width(DROPDOWN_MIN_WIDTH_PX);
 
@@ -70,7 +70,7 @@ pub fn render(
                 for item in items.iter_mut() {
                     if menu_item(ui, palette, item.label, item.danger) {
                         (item.on_click)();
-                        ui.memory_mut(egui::Memory::close_popup);
+                        egui::Popup::close_id(ui.ctx(), popup_id);
                     }
                 }
             });
@@ -80,14 +80,38 @@ pub fn render(
     trigger
 }
 
+pub(crate) fn show_anchored_popup(
+    parent_ui: &egui::Ui,
+    popup_id: egui::Id,
+    response: &egui::Response,
+    align: egui::RectAlign,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let frame = egui::Frame::popup(parent_ui.style());
+    let inner_width = (response.rect.width() - frame.total_margin().sum().x).max(0.0);
+    egui::Popup::from_response(response)
+        .id(popup_id)
+        .open_memory(None)
+        .align(align)
+        .align_alternatives(&[])
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .frame(frame)
+        .width(inner_width)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(inner_width);
+            add_contents(ui);
+        });
+}
+
 fn popup_below_widget_right_aligned<R>(
     parent_ui: &egui::Ui,
     popup_id: egui::Id,
     widget_response: &egui::Response,
-    close_behavior: egui::popup::PopupCloseBehavior,
+    close_behavior: egui::PopupCloseBehavior,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
-    if !parent_ui.memory(|mem| mem.is_popup_open(popup_id)) {
+    if !egui::Popup::is_id_open(parent_ui.ctx(), popup_id) {
         return None;
     }
 
@@ -100,6 +124,7 @@ fn popup_below_widget_right_aligned<R>(
     }
 
     let frame = egui::Frame::popup(parent_ui.style());
+    egui::Popup::open_id(parent_ui.ctx(), popup_id);
     let response = egui::Area::new(popup_id)
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
@@ -107,14 +132,14 @@ fn popup_below_widget_right_aligned<R>(
         .show(parent_ui.ctx(), |ui| frame.show(ui, add_contents).inner);
 
     let should_close = match close_behavior {
-        egui::popup::PopupCloseBehavior::CloseOnClick => widget_response.clicked_elsewhere(),
-        egui::popup::PopupCloseBehavior::CloseOnClickOutside => {
+        egui::PopupCloseBehavior::CloseOnClick => widget_response.clicked_elsewhere(),
+        egui::PopupCloseBehavior::CloseOnClickOutside => {
             widget_response.clicked_elsewhere() && response.response.clicked_elsewhere()
         }
-        egui::popup::PopupCloseBehavior::IgnoreClicks => false,
+        egui::PopupCloseBehavior::IgnoreClicks => false,
     };
     if parent_ui.input(|i| i.key_pressed(egui::Key::Escape)) || should_close {
-        parent_ui.memory_mut(egui::Memory::close_popup);
+        egui::Popup::close_id(parent_ui.ctx(), popup_id);
     }
     Some(response.inner)
 }

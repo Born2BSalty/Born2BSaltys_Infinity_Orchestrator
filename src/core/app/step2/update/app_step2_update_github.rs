@@ -711,17 +711,19 @@ fn fetch_github_raw_text(
     branch: &str,
     path: &str,
 ) -> Result<String, String> {
+    let uri = crate::app::http_uri(&format!(
+        "https://raw.githubusercontent.com/{}/{}/{}",
+        repo.trim(),
+        branch.trim(),
+        path
+    ))
+    .map_err(|err| err.to_string())?;
     let response = agent
-        .get(&format!(
-            "https://raw.githubusercontent.com/{}/{}/{}",
-            repo.trim(),
-            branch.trim(),
-            path
-        ))
-        .set("User-Agent", "BIO-update-check")
+        .get(uri)
+        .header("User-Agent", "BIO-update-check")
         .call()
         .map_err(|err| err.to_string())?;
-    let mut reader = response.into_reader();
+    let mut reader = response.into_body().into_reader();
     let mut bytes = Vec::new();
     reader
         .read_to_end(&mut bytes)

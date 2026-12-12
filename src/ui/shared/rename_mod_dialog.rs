@@ -47,7 +47,7 @@ pub(crate) fn render(
     state: &mut RenameModState,
 ) -> RenameOutcome {
     let mut outcome = RenameOutcome::Pending;
-    let dialog_id = egui::Id::new("orchestrator_rename_mod_dialog");
+    let dialog_id = egui::Id::unique("orchestrator_rename_mod_dialog");
 
     let frame = egui::Frame::default()
         .fill(redesign_shell_bg(palette))

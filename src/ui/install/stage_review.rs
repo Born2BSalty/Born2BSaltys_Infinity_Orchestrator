@@ -547,8 +547,9 @@ mod combination_warning_snapshots {
                 let mut harness = Harness::builder()
                     .with_size(egui::vec2(width, 760.0))
                     .with_max_steps(12)
-                    .build_state(
-                        move |ctx, fonts_ready| {
+                    .build_ui_state(
+                        move |root_ui, fonts_ready| {
+                            let ctx = &root_ui.ctx().clone();
                             if !*fonts_ready {
                                 crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                                 *fonts_ready = true;
@@ -558,7 +559,8 @@ mod combination_warning_snapshots {
                             ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
                                 palette,
                             ));
-                            egui::CentralPanel::default().show(ctx, |ui| {
+                            root_ui.set_style(ctx.global_style());
+                            egui::CentralPanel::default().show(root_ui, |ui| {
                                 let issue = AnswerLanguageIssue {
                                     language: "polish".to_string(),
                                     components: 3,
@@ -766,7 +768,7 @@ fn name_input(ui: &mut egui::Ui, palette: ThemePalette, value: &mut String) {
         top: 8,
         bottom: 8,
     };
-    let box_h = ui.fonts(|f| {
+    let box_h = ui.fonts_mut(|f| {
         f.row_height(&egui::FontId::new(
             14.0,
             egui::FontFamily::Name("poppins_light".into()),
@@ -791,7 +793,7 @@ fn name_input(ui: &mut egui::Ui, palette: ThemePalette, value: &mut String) {
                 )
                 .text_color(redesign_text_primary(palette))
                 .background_color(redesign_input_bg(palette))
-                .vertical_align(egui::Align::Center)
+                .align(egui::Align2::LEFT_CENTER)
                 .margin(margin),
             margin,
             size: egui::vec2(width, box_h),

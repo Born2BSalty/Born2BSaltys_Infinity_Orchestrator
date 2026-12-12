@@ -262,14 +262,14 @@ mod tests {
             ],
             ..Default::default()
         };
-        let _ = ctx.run(press, |_| {});
+        ctx.run_pass(press, |_| {}).drop_without_applying_deltas();
         let release = egui::RawInput {
             events: vec![pointer_button(false)],
             ..Default::default()
         };
         let mut finalized = false;
-        let _ = ctx.run(release, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        ctx.run_ui(release, |root_ui| {
+            egui::CentralPanel::default().show(root_ui, |ui| {
                 let mut drag_from = None;
                 let mut drag_over = None;
                 let mut drag_indices = Vec::new();
@@ -294,7 +294,8 @@ mod tests {
                 finalize_on_release(ui, &mut finalize_ctx);
                 finalized = true;
             });
-        });
+        })
+        .drop_without_applying_deltas();
         assert!(finalized);
     }
 
@@ -418,10 +419,10 @@ mod tests {
             ],
             ..Default::default()
         };
-        let _ = ctx.run(press, |_| {});
+        ctx.run_pass(press, |_| {}).drop_without_applying_deltas();
         let mut ran = false;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        ctx.run_ui(egui::RawInput::default(), |root_ui| {
+            egui::CentralPanel::default().show(root_ui, |ui| {
                 assert!(ui.input(|i| i.pointer.primary_down()));
                 let mut last_insert_at = None;
                 let grab_pos_in_block = 0usize;
@@ -439,7 +440,8 @@ mod tests {
                 apply_live_reorder(ui, &mut reorder_ctx);
                 ran = true;
             });
-        });
+        })
+        .drop_without_applying_deltas();
         assert!(ran);
     }
 

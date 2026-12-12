@@ -44,12 +44,14 @@ pub(crate) struct UreqGitLabTransport {
 impl Default for UreqGitLabTransport {
     fn default() -> Self {
         Self {
-            agent: ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout_connect(Duration::from_secs(10))
-                .timeout_read(Duration::from_secs(20))
-                .timeout(Duration::from_secs(30))
-                .build(),
+            agent: crate::app::http_agent_config()
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_per_read(Some(Duration::from_secs(20)))
+                .timeout_global(Some(Duration::from_secs(30)))
+                .build()
+                .new_agent(),
         }
     }
 }
@@ -61,23 +63,24 @@ impl GitLabTransport for UreqGitLabTransport {
         }
         let mut outgoing = self
             .agent
-            .get(request.url)
-            .set("User-Agent", "BIO-update-check")
-            .set("Accept", "application/json");
+            .get(
+                crate::app::http_uri(request.url)
+                    .map_err(|_| "GitLab transport failed".to_string())?,
+            )
+            .header("User-Agent", "BIO-update-check")
+            .header("Accept", "application/json");
         if let Some(token) = request.bearer {
             validate_token(token)?;
-            outgoing = outgoing.set("Authorization", &format!("Bearer {token}"));
+            outgoing = outgoing.header("Authorization", format!("Bearer {token}"));
         }
-        let response = match outgoing.call() {
-            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(_)) => return Err("GitLab transport failed".to_string()),
-        };
-        let status = response.status();
+        let response = outgoing
+            .call()
+            .map_err(|_| "GitLab transport failed".to_string())?;
+        let status = response.status().as_u16();
         let headers = std::iter::once("X-Next-Page")
             .chain(RATE_LIMIT_HEADERS)
             .filter_map(|name| {
-                response
-                    .header(name)
+                crate::app::http_header(response.headers(), name)
                     .map(|value| (name.to_string(), value.to_string()))
             })
             .collect();
@@ -90,6 +93,7 @@ impl GitLabTransport for UreqGitLabTransport {
             });
         }
         response
+            .into_body()
             .into_reader()
             .take(MAX_BODY_BYTES + 1)
             .read_to_end(&mut body)
@@ -348,10 +352,9 @@ pub(crate) fn gitlab_bearer_allowed(url: &str) -> bool {
     {
         return false;
     }
-    let Ok(parsed) = ureq::get(url).request_url() else {
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    let parsed = parsed.as_url();
     if parsed.scheme() != "https"
         || parsed.host_str() != Some("gitlab.com")
         || parsed.port().is_some()
@@ -404,10 +407,9 @@ pub(crate) fn gitlab_download_bearer_allowed(url: &str) -> bool {
     if !gitlab_bearer_allowed(url) {
         return false;
     }
-    let Ok(parsed) = ureq::get(url).request_url() else {
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    let parsed = parsed.as_url();
     let parts = parsed
         .path()
         .trim_start_matches("/api/v4/")
@@ -435,10 +437,9 @@ pub(crate) fn safe_download_url(url: &str) -> bool {
     {
         return false;
     }
-    let Ok(parsed) = ureq::get(url).request_url() else {
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    let parsed = parsed.as_url();
     parsed.scheme() == "https"
         && parsed.host_str().is_some()
         && parsed.username().is_empty()

@@ -88,7 +88,7 @@ pub(crate) fn render(
 }
 
 fn menu_id(card_key: &str, which: &str) -> egui::Id {
-    egui::Id::new((
+    egui::Id::unique((
         "versions_form_menu",
         card_key.to_string(),
         which.to_string(),
@@ -140,13 +140,14 @@ fn field_label_font() -> egui::FontId {
     egui::FontId::new(12.0, egui::FontFamily::Name("poppins_light".into()))
 }
 
-fn field_label(ui: &mut egui::Ui, palette: ThemePalette, text: &str) {
-    ui.label(
+fn field_label(ui: &mut egui::Ui, palette: ThemePalette, text: &str) -> egui::Id {
+    let label = ui.label(
         egui::RichText::new(text)
             .font(field_label_font())
             .color(redesign_text_muted(palette)),
     );
     ui.add_space(FIELD_LABEL_GAP);
+    label.id
 }
 
 fn field_label_row_height(ui: &egui::Ui, palette: ThemePalette, text: &str) -> f32 {
@@ -321,7 +322,7 @@ pub(super) fn text_field(
                 .background_color(redesign_input_bg(palette))
                 .margin(FIELD_MARGIN)
                 .font(font)
-                .vertical_align(egui::Align::Center),
+                .align(egui::Align2::LEFT_CENTER),
             margin: FIELD_MARGIN,
             size: egui::vec2(width, FIELD_H),
             border: None,
@@ -351,8 +352,11 @@ fn labeled_text_field_inline(
 ) {
     ui.vertical(|ui| {
         ui.set_width(width);
-        field_label(ui, palette, label);
-        text_field(ui, palette, value, placeholder, true, width);
+        let label_id = field_label(ui, palette, label);
+        let field = text_field(ui, palette, value, placeholder, true, width);
+        if placeholder.is_empty() {
+            field.labelled_by(label_id);
+        }
     });
 }
 
@@ -1253,7 +1257,7 @@ fn config_file_remove_button(ui: &mut egui::Ui, palette: ThemePalette) -> egui::
     let response = ui
         .interact(
             rect,
-            ui.id().with("config_file_remove"),
+            ui.scope_id().with("config_file_remove"),
             egui::Sense::click(),
         )
         .on_hover_text("Remove");
@@ -1349,7 +1353,7 @@ mod gitlab_gl4_tests {
                 category_options: &[],
             };
             let mut outcome = FormOutcome::default();
-            let output = ctx.run(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -1357,12 +1361,14 @@ mod gitlab_gl4_tests {
                     )),
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |root_ui| {
+                    let ctx = &root_ui.ctx().clone();
+                    egui::CentralPanel::default().show(root_ui, |ui| {
                         outcome = render(ctx, ui, palette, &mut form, &env);
                     });
                 },
             );
+            output.textures_delta.clear();
             assert_eq!(
                 outcome.request_release_list.as_deref(),
                 Some("Group/Sub/Mod")
@@ -1442,6 +1448,22 @@ mod gitlab_gl6_tests {
         harness.run_steps(4);
     }
 
+    fn capture_release_asset_scene(harness: &mut Harness<'_, Scene>, theme: &str, width: &str) {
+        if let Some(directory) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR") {
+            let path = std::path::PathBuf::from(directory);
+            std::fs::create_dir_all(&path).unwrap();
+            let image = harness.render().unwrap();
+            std::fs::create_dir_all(&path).unwrap();
+            let destination = path.join(format!("gitlab-versions-{theme}-{width}.png"));
+            eprintln!(
+                "GL6 snapshot parent exists={} destination={}",
+                path.is_dir(),
+                destination.display()
+            );
+            image.save(&destination).unwrap();
+        }
+    }
+
     #[test]
     fn gitlab_gl6_versions_actual_release_asset_menus_and_scenes() {
         for (theme, palette) in [("dark", ThemePalette::Dark), ("light", ThemePalette::Light)] {
@@ -1484,8 +1506,9 @@ mod gitlab_gl6_tests {
                     ..Default::default()
                 };
                 let mut fonts = false;
-                let mut harness = Harness::builder().with_size(size).build_state(
-                    move |ctx, scene: &mut Scene| {
+                let mut harness = Harness::builder().with_size(size).build_ui_state(
+                    move |root_ui, scene: &mut Scene| {
+                        let ctx = &root_ui.ctx().clone();
                         if !fonts {
                             crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                             fonts = true;
@@ -1493,10 +1516,11 @@ mod gitlab_gl6_tests {
                             return;
                         }
                         ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(palette));
+                        root_ui.set_style(ctx.global_style());
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE.fill(redesign_shell_bg(palette)))
-                            .show(ctx, |_| {});
-                        egui::Area::new(egui::Id::new("gl6-versions-sheet"))
+                            .show(root_ui, |_| {});
+                        egui::Area::new(egui::Id::unique("gl6-versions-sheet"))
                             .order(egui::Order::Tooltip)
                             .fixed_pos(egui::Pos2::ZERO)
                             .show(ctx, |ui| {
@@ -1529,19 +1553,7 @@ mod gitlab_gl6_tests {
                 }
                 assert!(!labels.contains("Allow pre-releases"));
                 assert!(!labels.contains("Connect GitHub"));
-                if let Some(directory) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR") {
-                    let path = std::path::PathBuf::from(directory);
-                    std::fs::create_dir_all(&path).unwrap();
-                    let image = harness.render().unwrap();
-                    std::fs::create_dir_all(&path).unwrap();
-                    let destination = path.join(format!("gitlab-versions-{theme}-{width}.png"));
-                    eprintln!(
-                        "GL6 snapshot parent exists={} destination={}",
-                        path.is_dir(),
-                        destination.display()
-                    );
-                    image.save(&destination).unwrap();
-                }
+                capture_release_asset_scene(&mut harness, theme, width);
             }
         }
     }

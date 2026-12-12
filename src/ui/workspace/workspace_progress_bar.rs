@@ -166,13 +166,13 @@ fn render_segments(ui: &mut egui::Ui, palette: ThemePalette, segments: &[Progres
     let kicker_font =
         egui::FontId::new(KICKER_SIZE, egui::FontFamily::Name("poppins_medium".into()));
     let check_font = egui::FontId::new(CHECK_SIZE, egui::FontFamily::Name("firacode_nerd".into()));
-    let label_h = ui.fonts(|f| {
+    let label_h = ui.fonts_mut(|f| {
         f.row_height(&egui::FontId::new(
             14.0,
             egui::FontFamily::Name("poppins_bold".into()),
         ))
     });
-    let kicker_h = ui.fonts(|f| f.row_height(&kicker_font));
+    let kicker_h = ui.fonts_mut(|f| f.row_height(&kicker_font));
 
     let measured =
         segments.map(|segment| measure_segment(ui.painter(), segment, &kicker_font, &check_font));

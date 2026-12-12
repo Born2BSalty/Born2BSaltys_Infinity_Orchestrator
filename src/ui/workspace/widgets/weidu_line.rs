@@ -155,6 +155,7 @@ fn append(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::epaint::text::ByteRangeExt;
 
     fn assert_f32_eq(actual: f32, expected: f32) {
         assert!(
@@ -219,7 +220,7 @@ mod tests {
         );
         let mut produced: Vec<(String, egui::Color32)> = Vec::new();
         for s in &job.sections {
-            let txt = job.text[s.byte_range.clone()].to_string();
+            let txt = s.byte_range.slice(&job.text).to_string();
             produced.push((txt, s.format.color));
         }
         assert_eq!(produced.len(), 3, "path + numbers + comment = 3 runs");
@@ -246,7 +247,7 @@ mod tests {
         let job = weidu_job(palette, "~X/X.TP2~ #0 #1 // Y: 1.0", &font);
         let mut produced: Vec<(String, egui::Color32)> = Vec::new();
         for s in &job.sections {
-            let txt = job.text[s.byte_range.clone()].to_string();
+            let txt = s.byte_range.slice(&job.text).to_string();
             produced.push((txt, s.format.color));
         }
         assert_eq!(produced.len(), 3, "path + numbers + comment = 3 runs");
@@ -262,8 +263,8 @@ mod tests {
     fn step3_text_uses_monospace_style_font() {
         let palette = ThemePalette::Dark;
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        ctx.run_ui(egui::RawInput::default(), |root_ui| {
+            egui::CentralPanel::default().show(root_ui, |ui| {
                 let expected_font = egui::TextStyle::Monospace.resolve(ui.style());
                 let widget_text = weidu_widget_text(ui, palette, "~X/X.TP2~ #0 #1 // Y: 1.0");
                 let egui::WidgetText::LayoutJob(job) = widget_text else {
@@ -274,6 +275,7 @@ mod tests {
                     assert_eq!(s.format.font_id, expected_font);
                 }
             });
-        });
+        })
+        .drop_without_applying_deltas();
     }
 }

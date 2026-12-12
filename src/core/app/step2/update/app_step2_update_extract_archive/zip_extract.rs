@@ -38,9 +38,11 @@ pub(super) fn extract_zip_archive(archive_path: &Path, out_dir: &Path) -> Result
             )
         })?;
         let Some(relative) = entry.enclosed_name() else {
+            let name = entry
+                .name()
+                .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()));
             return Err(format!(
-                "ZIP member {} escapes output root {} in {}",
-                entry.name(),
+                "ZIP member {name} escapes output root {} in {}",
                 out_dir.display(),
                 archive_path.display()
             ));

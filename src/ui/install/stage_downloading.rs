@@ -3922,11 +3922,13 @@ mod tests {
         crate::ui::shared::redesign_fonts::install_redesign_fonts(&context);
         let mut outcome = DownloadingOutcome::Advance;
 
-        let _output = context.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                outcome = render_live(ui, &mut app, DownloadScreenCopy::INSTALL);
-            });
-        });
+        context
+            .run_ui(egui::RawInput::default(), |root_ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
+                    outcome = render_live(ui, &mut app, DownloadScreenCopy::INSTALL);
+                });
+            })
+            .drop_without_applying_deltas();
 
         assert_eq!(outcome, DownloadingOutcome::Stay);
         assert!(app.install_screen_state.pipeline_arm_error.is_some());

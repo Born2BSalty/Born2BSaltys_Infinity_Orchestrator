@@ -146,7 +146,7 @@ fn render_row(
             let trigger = source_selector_trigger(ui, palette, params.current_source);
             let popup_id = ui.make_persistent_id("step2_mods_source_selector");
             if trigger.clicked() {
-                ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+                egui::Popup::toggle_id(ui.ctx(), popup_id);
             }
             if let Some(new_source) = source_selector_dropdown(
                 ui,
@@ -174,7 +174,7 @@ fn render_row(
             let popup_id = ui.make_persistent_id("workspace_step2_add_mods_help");
             let help_response = help_glyph_button(ui, palette, help_w);
             if help_response.clicked() {
-                ui.memory_mut(|memory| memory.toggle_popup(popup_id));
+                egui::Popup::toggle_id(ui.ctx(), popup_id);
             }
             let help_response = help_response.on_hover_text(HELP_HOVER);
             let help_folder = source_folder(
@@ -358,7 +358,7 @@ fn source_selector_dropdown(
     is_fork: bool,
     global_settings_non_empty: bool,
 ) -> Option<ModsSource> {
-    if !ui.memory(|mem| mem.is_popup_open(popup_id)) {
+    if !egui::Popup::is_id_open(ui.ctx(), popup_id) {
         return None;
     }
 
@@ -368,6 +368,7 @@ fn source_selector_dropdown(
     }
 
     let frame = egui::Frame::popup(ui.style());
+    egui::Popup::open_id(ui.ctx(), popup_id);
     let area_resp = egui::Area::new(popup_id)
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
@@ -401,12 +402,12 @@ fn source_selector_dropdown(
 
     let should_close = trigger.clicked_elsewhere() && area_resp.response.clicked_elsewhere();
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) || should_close {
-        ui.memory_mut(egui::Memory::close_popup);
+        egui::Popup::close_id(ui.ctx(), popup_id);
     }
 
     let chosen = area_resp.inner;
     if chosen.is_some() {
-        ui.memory_mut(egui::Memory::close_popup);
+        egui::Popup::close_id(ui.ctx(), popup_id);
     }
     chosen
 }

@@ -537,11 +537,18 @@ impl OrchestratorApp {
         }
     }
 
+    pub(crate) fn poll_catalog(&mut self) {
+        self.catalog_runtime.poll(
+            &mut self.catalog_screen_state,
+            &mut self.notification_manager,
+        );
+    }
+
     fn poll_sources_before_render(&mut self, ctx: &egui::Context) {
         oauth_glue::poll_github_oauth_flow(self);
         oauth_glue::poll_gitlab_oauth_flow(self, ctx);
 
-        self.catalog_runtime.poll(&mut self.catalog_screen_state);
+        self.poll_catalog();
         self.poll_step2_channels();
         self.reconcile_scan_and_advance_log_imports();
         if self.step2_needs_repaint() {
@@ -718,6 +725,22 @@ impl OrchestratorApp {
             self.step5_console_view.request_input_focus = true;
         }
         requested
+    }
+
+    fn finish_frame_work(&mut self, ctx: &egui::Context) {
+        let step5_requested_repaint = self.start_step5_and_check_focus();
+        schedule_repaint_if_needed(
+            ctx,
+            step5_requested_repaint,
+            self.step5_needs_repaint(),
+            self.slow_workers_active(),
+        );
+
+        self.drain_background_workers();
+
+        self.sync_active_workspace_if_dirty();
+
+        self.tick_persistence();
     }
 
     const fn slow_workers_active(&self) -> bool {
@@ -1491,7 +1514,7 @@ fn refresh_source_compatibility(app: &mut OrchestratorApp) {
 }
 
 impl eframe::App for OrchestratorApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let palette = self.theme_palette;
         self.apply_frame_display_settings(ctx, palette);
         self.sync_diagnostic_mode(ctx);
@@ -1505,7 +1528,7 @@ impl eframe::App for OrchestratorApp {
         self.poll_sources_before_render(ctx);
 
         let install_was_running = self.wizard_state.step5.install_running;
-        let mut step5_requested_repaint = self.poll_step5_before_render();
+        let step5_requested_repaint = self.poll_step5_before_render();
         if !install_was_running && self.wizard_state.step5.install_running {
             self.step5_console_view.request_input_focus = true;
             self.install_running_since = Some(Instant::now());
@@ -1516,6 +1539,21 @@ impl eframe::App for OrchestratorApp {
         }
 
         self.refresh_path_validation_status();
+        if step5_requested_repaint {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        if ctx.input(|input| {
+            let viewport = input.viewport();
+            viewport.minimized == Some(true) || viewport.occluded == Some(true)
+        }) {
+            self.finish_frame_work(ctx);
+        }
+    }
+
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root_ui.ctx().clone();
+        let palette = self.theme_palette;
+        root_ui.set_style(ctx.global_style());
 
         let modlist_count = self.registry.entries.len();
 
@@ -1548,19 +1586,19 @@ impl eframe::App for OrchestratorApp {
         let history_has_items = self.notification_manager.has_history();
         let history_open = self.notification_manager.history_open;
         let history_clicked = shell_chrome::render_shell(
-            ctx,
+            root_ui,
             palette,
             modlist_count,
             running_status.as_ref(),
             history_has_items,
             history_open,
             |ui| {
-                egui::SidePanel::left("orchestrator_left_rail")
-                    .exact_width(REDESIGN_NAV_WIDTH_PX)
+                egui::Panel::left("orchestrator_left_rail")
+                    .exact_size(REDESIGN_NAV_WIDTH_PX)
                     .resizable(false)
                     .show_separator_line(false)
                     .frame(egui::Frame::NONE)
-                    .show_inside(ui, |ui| {
+                    .show(ui, |ui| {
                         left_rail::render(
                             ui,
                             palette,
@@ -1578,28 +1616,16 @@ impl eframe::App for OrchestratorApp {
                         top: 24,
                         bottom: 24,
                     }))
-                    .show_inside(ui, |ui| {
+                    .show(ui, |ui| {
                         page_router::render(ui, self, ctx);
                     });
             },
         );
-        self.drive_notifications(ctx, palette, history_clicked);
+        self.drive_notifications(root_ui, palette, history_clicked);
 
         self.render_popups(ctx);
 
-        step5_requested_repaint |= self.start_step5_and_check_focus();
-        schedule_repaint_if_needed(
-            ctx,
-            step5_requested_repaint,
-            self.step5_needs_repaint(),
-            self.slow_workers_active(),
-        );
-
-        self.drain_background_workers();
-
-        self.sync_active_workspace_if_dirty();
-
-        self.tick_persistence();
+        self.finish_frame_work(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1617,14 +1643,14 @@ struct IsolatedAppRoot {
 
 #[cfg(test)]
 impl IsolatedAppRoot {
-    fn new(root: std::path::PathBuf) -> Self {
+    fn try_new(root: std::path::PathBuf) -> std::io::Result<Self> {
+        std::fs::create_dir(&root)?;
         let guard = Self {
             root,
             transferred: false,
         };
-        std::fs::create_dir_all(&guard.root).unwrap();
         crate::platform_defaults::set_config_dir_override(Some(guard.root.clone()));
-        guard
+        Ok(guard)
     }
 }
 
@@ -1643,14 +1669,19 @@ impl OrchestratorApp {
     pub(crate) fn new_isolated_for_test(tag: &str) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static ISOLATED_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-        let stem = format!(
-            "bio_{tag}_{}_{}",
-            std::process::id(),
-            ISOLATED_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
         let dir = std::env::temp_dir();
-        let config_root = dir.join(format!("{stem}_config"));
-        let mut guard = IsolatedAppRoot::new(config_root.clone());
+        let (config_root, mut guard) = loop {
+            let path = dir.join(format!(
+                "bio_{tag}_{}_{}_config",
+                std::process::id(),
+                ISOLATED_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            match IsolatedAppRoot::try_new(path.clone()) {
+                Ok(guard) => break (path, guard),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("Could not create test config root: {error}"),
+            }
+        };
         let mut app = Self::new(false);
         app.registry_store = RegistryStore::new_with_path(config_root.join("registry.json"));
         app.registry = ModlistRegistry::default();
@@ -1767,10 +1798,11 @@ impl OrchestratorApp {
 
     fn drive_notifications(
         &mut self,
-        ctx: &egui::Context,
+        root_ui: &mut egui::Ui,
         palette: ThemePalette,
         history_clicked: bool,
     ) {
+        let ctx = &root_ui.ctx().clone();
         for msg in clipboard::take_pending_toasts(ctx) {
             self.notification_manager.success(msg);
         }
@@ -1783,7 +1815,7 @@ impl OrchestratorApp {
         if history_clicked {
             self.notification_manager.history_open = !self.notification_manager.history_open;
         }
-        self.notification_manager.show(ctx, palette);
+        self.notification_manager.show(root_ui, palette);
         self.notification_manager
             .render_history_popup(ctx, palette, !history_clicked);
     }
@@ -2086,6 +2118,24 @@ mod tests {
         );
         assert_ne!(std::fs::read(app.settings_store.path()).unwrap(), good);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn minimized_logic_finishes_background_worker_without_rendering() {
+        let mut app = OrchestratorApp::new_isolated_for_test("minimized_logic");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.install_size_worker_rx = Some(receiver);
+        drop(sender);
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .minimized = Some(true);
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run_logic(&input, |ctx| eframe::App::logic(&mut app, ctx, &mut frame));
+        assert!(app.install_size_worker_rx.is_none());
     }
 
     #[test]
@@ -2933,6 +2983,28 @@ mod gitlab_gl6_fixture_tests {
     use super::*;
 
     #[test]
+    fn gitlab_gl6_app_root_rejects_an_occupied_root() {
+        let owner = IsolatedAppRoot::try_new(
+            std::env::temp_dir().join(format!("bio_gl6_collision_{}", std::process::id())),
+        )
+        .unwrap();
+        let occupied = owner.root.join("occupied");
+        std::fs::create_dir(&occupied).unwrap();
+        let marker = occupied.join("marker");
+        std::fs::write(&marker, b"existing").unwrap();
+
+        let Err(error) = IsolatedAppRoot::try_new(occupied) else {
+            panic!("claimed an occupied app fixture root");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(marker).unwrap(), b"existing");
+        assert_eq!(
+            crate::platform_defaults::app_config_dir(),
+            Some(owner.root.clone())
+        );
+    }
+
+    #[test]
     fn gitlab_gl6_app_root_owns_partial_setup_on_error_and_unwind() {
         for unwind in [false, true] {
             let root = std::env::temp_dir().join(format!(
@@ -2941,7 +3013,7 @@ mod gitlab_gl6_fixture_tests {
                 unwind
             ));
             let result = std::panic::catch_unwind(|| {
-                let guard = IsolatedAppRoot::new(root.clone());
+                let guard = IsolatedAppRoot::try_new(root.clone())?;
                 std::fs::write(guard.root.join("partial.json"), b"partial").unwrap();
                 assert!(!unwind, "controlled app fixture setup unwind");
                 Err::<(), _>(std::io::Error::other("controlled setup error"))

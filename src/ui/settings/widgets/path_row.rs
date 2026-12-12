@@ -146,7 +146,7 @@ fn render_download_link(ui: &mut egui::Ui, palette: ThemePalette, help: PathRowH
     ui.visuals_mut().hyperlink_color = color;
     let response = ui.hyperlink_to(layout, help.url);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), help.link_label)
+        egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), help.link_label)
     });
 }
 
@@ -163,9 +163,11 @@ fn render_row_controls(
     ui.horizontal(|ui| {
         render_label(ui, palette, label);
         let edit_width = (ui.available_width() - BROWSE_W_PX - ROW_GAP_PX).max(120.0);
-        input_x_range = Some(render_path_input(
-            ui, palette, mono_value, tone, edit_width, on_change,
-        ));
+        let response = render_path_input(ui, palette, mono_value, tone, edit_width, on_change);
+        response.ctx.accesskit_node_builder(response.id, |node| {
+            node.set_label(label);
+        });
+        input_x_range = Some((response.rect.left(), response.rect.right()));
         render_browse_button(ui, palette, mono_value, mode, on_change);
     });
     input_x_range
@@ -190,7 +192,7 @@ fn render_path_input(
     tone: PathStatusTone,
     edit_width: f32,
     on_change: &mut impl FnMut(),
-) -> (f32, f32) {
+) -> egui::Response {
     let border_color = match tone {
         PathStatusTone::Neutral => redesign_border_strong(palette),
         PathStatusTone::Success => redesign_success_soft(palette),
@@ -219,7 +221,7 @@ fn render_path_input(
     if response.changed() || *mono_value != pre {
         on_change();
     }
-    (response.rect.left(), response.rect.right())
+    response
 }
 
 fn render_browse_button(

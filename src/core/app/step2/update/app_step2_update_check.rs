@@ -854,8 +854,9 @@ mod tests {
     #[test]
     fn sentrizeal_worker_outcome_survives_versions_materialization_and_grouped_download() {
         use crate::app::app_step2_update_download::test_download_assets;
+        use crate::app::app_step2_update_sentrizeal::PAGE_URL;
         use crate::app::app_step2_update_sentrizeal::test_support::{
-            DOWNLOAD_URL, Fixture, TestRoot, request,
+            DOWNLOAD_URL, Fixture, TestRoot, captured_header, request,
         };
 
         let root = TestRoot::new();
@@ -880,9 +881,12 @@ mod tests {
         );
         let requests = fixture.requests();
         assert_eq!(requests.len(), 3);
-        assert!(requests[2].contains("Referer: https://www.sentrizeal.com/pst_7.htm\r\n"));
-        assert!(!requests[2].contains("Range:"));
-        assert!(requests[2].contains("User-Agent: BIO-update-download\r\n"));
+        assert_eq!(captured_header(&requests[2], "Referer"), Some(PAGE_URL));
+        assert_eq!(captured_header(&requests[2], "Range"), None);
+        assert_eq!(
+            captured_header(&requests[2], "User-Agent"),
+            Some("BIO-update-download")
+        );
     }
 
     #[test]
@@ -1494,7 +1498,10 @@ mod tests {
     fn unresolvable_request_still_fails() {
         let request =
             questpack_request("https://www.nexusmods.com/baldursgateenhancededition/mods/1");
-        let outcome = check_latest_release_for_worker(&ureq::AgentBuilder::new().build(), request);
+        let outcome = check_latest_release_for_worker(
+            &crate::app::http_agent_config().build().new_agent(),
+            request,
+        );
         assert_eq!(
             outcome.error.as_deref(),
             Some("source is not auto-resolvable")

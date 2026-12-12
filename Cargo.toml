@@ -24,23 +24,28 @@ serde_json = "1.0.149"
 toml = "0.8"
 toml_edit = "=0.22.27"
 confy = "=2.0.0"
-ureq = { version = "2.12", features = ["json", "native-tls"] }
+ureq = { version = "3.6.0", features = ["json"] }
+url = "2.5"
+base64 = "0.23"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.22"
 flate2 = "1.1.5"
 tar = "0.4.44"
 native-tls = "0.2"
-sevenz-rust2 = "0.20"
+sevenz-rust2 = "0.28.0"
 unrar = "0.5.8"
 walkdir = "2.5.0"
 trash = "5.2.9"
-zip = "2.4.2"
+zip = "=9.9.0"
 wait-timeout = "0.2.1"
-eframe = "0.31.1"
-egui-toast = "=0.17.0"
+eframe = { version = "0.38.0", features = ["glow"] }
+egui-toast = { git = "https://github.com/urholaukkarinen/egui-toast.git", rev = "efeb428939aff469bb44ae80ce625e17e130bdd0" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.15.2"
 lapdu_parser_rust = { package = "lapdu-parser-rust", path = "vendor/lapdu-parser-rust-master" }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["prebuilt-nasm"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
@@ -59,5 +64,5 @@ winres = "0.1"
 # `wgpu` adds the wgpu test renderer (`Harness::render() -> RgbaImage`);
 # `snapshot` adds the dify-based image-snapshot utility (the permanent gate).
 [dev-dependencies]
-egui_kittest = { version = "0.31", features = ["wgpu", "snapshot"] }
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu", "snapshot"] }
 image = { version = "0.25", features = ["png"] }

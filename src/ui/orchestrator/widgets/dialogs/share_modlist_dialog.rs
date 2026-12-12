@@ -47,7 +47,7 @@ pub fn render(
         .inner_margin(egui::Margin::same(18));
 
     egui::Window::new("Share this modlist")
-        .id(egui::Id::new((
+        .id(egui::Id::unique((
             "orchestrator_share_modlist_dialog",
             dialog.id_salt,
         )))

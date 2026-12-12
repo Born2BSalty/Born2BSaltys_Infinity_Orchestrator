@@ -61,8 +61,9 @@ fn save_through_dialog(app: OrchestratorApp, typed: &str) -> Harness<'static, Sc
     let mut harness = Harness::builder()
         .with_size(egui::vec2(800.0, 600.0))
         .with_max_steps(64)
-        .build_state(
-            |ctx, scene: &mut Scene| {
+        .build_ui_state(
+            |root_ui, scene: &mut Scene| {
+                let ctx = &root_ui.ctx().clone();
                 if !scene.fonts_ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     scene.fonts_ready = true;
@@ -91,7 +92,7 @@ fn save_through_dialog(app: OrchestratorApp, typed: &str) -> Harness<'static, Sc
             .map(|state| state.buffer.as_str()),
         Some(typed)
     );
-    harness.press_key(egui::Key::Enter);
+    harness.key_press(egui::Key::Enter);
     harness.run();
     harness
 }
@@ -231,11 +232,11 @@ fn a_step2_rename_is_cancelled_when_its_originating_list_changes() {
         let second_text = format!("format = 2\n\n[[mods]]\nname = \"List B\"\ntp2 = \"{TP2}\"\n");
         std::fs::write(&second, &second_text).unwrap();
         set_active_modlist_dir((!clear_active).then_some(second_dir));
-        let mut harness = Harness::builder().build_state(
-            |ctx, app: &mut OrchestratorApp| app.render_rename_mod_dialog(ctx),
+        let mut harness = Harness::builder().build_ui_state(
+            |ui, app: &mut OrchestratorApp| app.render_rename_mod_dialog(ui.ctx()),
             app,
         );
-        harness.press_key(egui::Key::Enter);
+        harness.key_press(egui::Key::Enter);
         harness.run();
         assert!(harness.state().rename_mod.is_none());
         assert_eq!(std::fs::read_to_string(&first).unwrap(), first_text);

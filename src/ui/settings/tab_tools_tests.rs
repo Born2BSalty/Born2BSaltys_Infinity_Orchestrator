@@ -2,7 +2,7 @@ use super::*;
 use crate::ui::orchestrator::orchestrator_app::OrchestratorApp;
 use crate::ui::settings::state_settings::SettingsTab;
 use crate::ui::settings::tool_validation::{ProbeTicket, ToolStatus};
-use eframe::egui;
+use eframe::{egui, epaint::text::ByteRangeExt};
 use egui_kittest::{Harness, kittest::Queryable};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -86,8 +86,9 @@ fn scene(size: egui::Vec2, wrong_tool: bool, empty: bool) -> Harness<'static, Sc
     Harness::builder()
         .with_size(size)
         .with_max_steps(12)
-        .build_state(
-            move |ctx, scene| {
+        .build_ui_state(
+            move |root_ui, scene| {
+                let ctx = &root_ui.ctx().clone();
                 if !fonts_ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     fonts_ready = true;
@@ -97,7 +98,8 @@ fn scene(size: egui::Vec2, wrong_tool: bool, empty: bool) -> Harness<'static, Sc
                 ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
                     scene.app.theme_palette,
                 ));
-                egui::CentralPanel::default().show(ctx, |ui| {
+                root_ui.set_style(ctx.global_style());
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     crate::ui::settings::page_settings::render(ui, &mut scene.app, ctx);
                 });
                 ctx.output(|output| {
@@ -188,11 +190,8 @@ fn editing_a_path_immediately_replaces_the_old_detected_result() {
         .into_owned();
     harness.get_all_by_value(&original).next().unwrap().focus();
     harness.run();
-    harness.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::Text(missing.clone()));
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.event(egui::Event::Text(missing.clone()));
     harness.run();
     assert_eq!(harness.state().app.wizard_state.step1.weidu_binary, missing);
     assert!(
@@ -279,7 +278,10 @@ fn tool_download_links_keep_teal_icon_and_click_target_under_production_theme() 
                 .sections
                 .iter()
                 .find(|section| {
-                    shape.galley.job.text[section.byte_range.clone()].contains('\u{F08E}')
+                    section
+                        .byte_range
+                        .slice(&shape.galley.job.text)
+                        .contains('\u{F08E}')
                 })
                 .unwrap();
             assert_eq!(

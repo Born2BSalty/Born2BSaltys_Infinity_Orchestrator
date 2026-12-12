@@ -116,9 +116,12 @@ fn paint_watermark(ui: &egui::Ui, rect: egui::Rect) {
     );
     let target_px = mark_size * ui.ctx().pixels_per_point();
     let tex = brand_mark::texture(ui.ctx(), brand_mark::pixels_for(target_px));
-    egui::Image::new(egui::load::SizedTexture::new(tex.id(), tex.size_vec2()))
-        .tint(egui::Color32::from_white_alpha(WATERMARK_ALPHA))
-        .paint_at(ui, mark_rect);
+    egui::Image::new(egui::load::SizedTexture::new(
+        tex.id(),
+        tex.resolution_vec2(),
+    ))
+    .tint(egui::Color32::from_white_alpha(WATERMARK_ALPHA))
+    .paint_at(ui, mark_rect);
 }
 
 pub(crate) fn paint_cover(
@@ -133,7 +136,7 @@ pub(crate) fn paint_cover(
         return;
     }
 
-    let cache_id = egui::Id::new(("gallery_cover", entry_id, png.len()));
+    let cache_id = egui::Id::unique(("gallery_cover", entry_id, png.len()));
     let cached: Option<egui::TextureHandle> = ui.ctx().memory(|m| m.data.get_temp(cache_id));
     let texture = if let Some(tex) = cached {
         tex
@@ -221,10 +224,10 @@ mod tests {
         crate::ui::shared::redesign_fonts::install_redesign_fonts(&ctx);
         let png = cover_png(460, 215);
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(460.0, 215.0));
-        let cache_id = egui::Id::new(("gallery_cover", "entry-under-test", png.len()));
+        let cache_id = egui::Id::unique(("gallery_cover", "entry-under-test", png.len()));
 
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        ctx.run_ui(egui::RawInput::default(), |root_ui| {
+            egui::CentralPanel::default().show(root_ui, |ui| {
                 paint_cover(
                     ui,
                     ThemePalette::Dark,
@@ -234,14 +237,15 @@ mod tests {
                     rect,
                 );
             });
-        });
+        })
+        .drop_without_applying_deltas();
         assert!(
             ctx.memory(|m| m.data.get_temp::<egui::TextureHandle>(cache_id).is_some()),
             "first paint must load and cache the texture"
         );
 
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        ctx.run_ui(egui::RawInput::default(), |root_ui| {
+            egui::CentralPanel::default().show(root_ui, |ui| {
                 paint_cover(
                     ui,
                     ThemePalette::Dark,
@@ -251,7 +255,8 @@ mod tests {
                     rect,
                 );
             });
-        });
+        })
+        .drop_without_applying_deltas();
         assert!(
             ctx.memory(|m| m.data.get_temp::<egui::TextureHandle>(cache_id).is_some()),
             "second paint must reuse the cached texture"

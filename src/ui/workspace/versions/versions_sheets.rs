@@ -64,7 +64,7 @@ struct NoteSheetState {
 }
 
 fn note_state_id() -> egui::Id {
-    egui::Id::new("versions_note_sheet_state")
+    egui::Id::unique("versions_note_sheet_state")
 }
 
 pub(crate) fn seed_note_sheet(ctx: &egui::Context, tp2: &str, seed: NoteSeed, who: String) {
@@ -98,7 +98,7 @@ fn render_sheet_shell(
 ) -> SheetOutcome {
     let mut outcome = SheetOutcome::default();
     let panel = panel_rect(drawer_rect);
-    egui::Area::new(egui::Id::new(id_salt))
+    egui::Area::new(egui::Id::unique(id_salt))
         .order(egui::Order::Tooltip)
         .fixed_pos(backdrop_rect.min)
         .interactable(true)
@@ -106,7 +106,7 @@ fn render_sheet_shell(
             let backdrop = ui.allocate_rect(backdrop_rect, egui::Sense::click());
             ui.painter()
                 .rect_filled(backdrop_rect, 0.0, egui::Color32::from_black_alpha(89));
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(panel), |ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
                 egui::Frame::default()
                     .fill(redesign_shell_bg(palette))
                     .shadow(redesign_overlay_shadow(palette))
@@ -639,7 +639,7 @@ fn render_fork_open_icon(
     );
     let response = ui.interact(
         rect,
-        ui.id().with(("fork_open", full_name)),
+        ui.scope_id().with(("fork_open", full_name)),
         egui::Sense::click(),
     );
     if ui.is_rect_visible(rect) {
@@ -872,13 +872,12 @@ fn render_note_text_area(ui: &mut egui::Ui, palette: ThemePalette, state: &mut N
                     ui.add_sized(
                         egui::vec2(ui.available_width(), NOTE_TEXT_AREA_H),
                         egui::TextEdit::multiline(&mut state.text)
-                            .frame(false)
+                            .frame(egui::Frame::NONE.inner_margin(margin))
                             .hint_text(
                                 egui::RichText::new("Why this version?")
                                     .color(redesign_text_faint(palette)),
                             )
                             .text_color(redesign_text_primary(palette))
-                            .margin(margin)
                             .font(egui::FontId::new(
                                 13.0,
                                 egui::FontFamily::Name("poppins_light".into()),

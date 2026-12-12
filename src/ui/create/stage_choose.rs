@@ -204,9 +204,9 @@ fn render_setup_box(
                     egui::vec2(RIGHT_COL_W_PX, 0.0),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
-                        field_label(ui, palette, "game");
+                        let label = field_label(ui, palette, "game");
                         ui.add_space(4.0);
-                        game_combo(ui, palette, &mut state.game, input_box_h);
+                        game_combo(ui, palette, &mut state.game, input_box_h).labelled_by(label.id);
                     },
                 );
 
@@ -308,22 +308,27 @@ fn render_global_mods_folder_notice(
     );
 }
 
-fn field_label(ui: &mut egui::Ui, palette: ThemePalette, text: &str) {
+fn field_label(ui: &mut egui::Ui, palette: ThemePalette, text: &str) -> egui::Response {
     ui.label(
         egui::RichText::new(text)
             .size(14.0)
             .family(egui::FontFamily::Name("poppins_light".into()))
             .color(redesign_text_muted(palette)),
-    );
+    )
 }
 
-fn game_combo(ui: &mut egui::Ui, palette: ThemePalette, game: &mut Game, box_h: f32) {
+fn game_combo(
+    ui: &mut egui::Ui,
+    palette: ThemePalette,
+    game: &mut Game,
+    box_h: f32,
+) -> egui::Response {
     let mut selected = *game;
 
     let combo_w = ui.available_width();
     let combo_font = egui::FontId::new(12.0, egui::FontFamily::Name("poppins_medium".into()));
     let content_h = ui
-        .fonts(|f| f.row_height(&combo_font))
+        .fonts_mut(|f| f.row_height(&combo_font))
         .max(ui.spacing().icon_width);
     let pad_y = ((box_h - content_h) / 2.0).max(0.0);
 
@@ -340,7 +345,7 @@ fn game_combo(ui: &mut egui::Ui, palette: ThemePalette, game: &mut Game, box_h: 
     }
     ui.spacing_mut().button_padding = egui::vec2(10.0, pad_y);
 
-    egui::ComboBox::from_id_salt("create_game_combo")
+    let response = egui::ComboBox::from_id_salt("create_game_combo")
         .width(combo_w)
         .selected_text(
             egui::RichText::new(game_label(selected))
@@ -359,11 +364,13 @@ fn game_combo(ui: &mut egui::Ui, palette: ThemePalette, game: &mut Game, box_h: 
                         .color(redesign_text_primary(palette)),
                 );
             }
-        });
+        })
+        .response;
 
     if selected != *game {
         *game = selected;
     }
+    response
 }
 
 const fn game_label(game: Game) -> &'static str {
@@ -426,7 +433,7 @@ fn folder_input(
                     )
                     .text_color(redesign_text_primary(palette))
                     .background_color(redesign_input_bg(palette))
-                    .vertical_align(egui::Align::Center)
+                    .align(egui::Align2::LEFT_CENTER)
                     .margin(FORM_INPUT_MARGIN),
                 margin: FORM_INPUT_MARGIN,
                 size: egui::vec2(edit_width, box_h),

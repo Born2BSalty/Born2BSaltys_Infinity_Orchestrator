@@ -204,10 +204,11 @@ fn fetch_release_list_cached(owner_repo: &str, force: bool) -> Result<Vec<Cached
     let (owner, repo) = split_owner_repo(owner_repo)?;
     let token = super::app_step2_update_github_auth::load_github_token()
         .ok_or_else(|| "Not connected to GitHub".to_string())?;
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(20))
-        .build();
+    let agent = crate::app::http_agent_config()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(Duration::from_secs(20)))
+        .build()
+        .new_agent();
     let releases = fetch_release_list(&agent, &owner, &repo, &token)?;
     store_cache_entry(owner_repo, &releases);
     Ok(releases)
@@ -221,15 +222,16 @@ pub(crate) fn fetch_release_list(
 ) -> Result<Vec<CachedRelease>, String> {
     let response = agent
         .post("https://api.github.com/graphql")
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("User-Agent", "BIO-update-check")
-        .set("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token}"))
+        .header("User-Agent", "BIO-update-check")
+        .header("Content-Type", "application/json")
         .send_json(serde_json::json!({
             "query": RELEASE_LIST_QUERY,
             "variables": { "owner": owner, "repo": repo },
         }))
         .map_err(|err| err.to_string())?;
-    let text = response.into_string().map_err(|err| err.to_string())?;
+    let text =
+        crate::app::http_response_text(response.into_body()).map_err(|err| err.to_string())?;
     parse_release_list_response(&text)
 }
 

@@ -454,7 +454,13 @@ fn will_fetch_direct_link(form: &SourceForm) -> String {
     if mod_downloads::is_direct_archive_url(link) {
         mod_downloads::parse_dropbox_url(link).map_or_else(
             || format!("{} from {}", file_name_from_url(link), host_from_url(link)),
-            |url| format!("{} from {}", file_name_from_url(url.path()), url.host()),
+            |url| {
+                format!(
+                    "{} from {}",
+                    file_name_from_url(url.path()),
+                    url.host_str().unwrap_or_default()
+                )
+            },
         )
     } else {
         "nothing automatically \u{b7} manual download from this page".to_string()

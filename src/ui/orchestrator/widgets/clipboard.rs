@@ -6,7 +6,7 @@ use eframe::egui;
 const TOAST_QUEUE_CAP: usize = 8;
 
 fn queue_id() -> egui::Id {
-    egui::Id::new("clipboard_pending_toasts")
+    egui::Id::unique("clipboard_pending_toasts")
 }
 
 fn enqueue_toast(ctx: &egui::Context, message: String) {
@@ -50,9 +50,10 @@ mod tests {
     #[test]
     fn copy_emits_copy_text_command() {
         let ctx = egui::Context::default();
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
+        let mut output = ctx.run_pass(egui::RawInput::default(), |ctx| {
             copy(ctx, "SOME-TEXT");
         });
+        output.textures_delta.clear();
         assert!(
             has_copy_text(&output, "SOME-TEXT"),
             "expected CopyText(\"SOME-TEXT\") in platform output commands"
@@ -62,9 +63,10 @@ mod tests {
     #[test]
     fn copy_enqueues_default_toast() {
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        ctx.run_pass(egui::RawInput::default(), |ctx| {
             copy(ctx, "TEXT");
-        });
+        })
+        .drop_without_applying_deltas();
         let toasts = take_pending_toasts(&ctx);
         assert_eq!(toasts.len(), 1, "copy must enqueue exactly one toast");
         assert_eq!(
@@ -76,9 +78,10 @@ mod tests {
     #[test]
     fn copy_with_message_emits_copy_text_command() {
         let ctx = egui::Context::default();
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
+        let mut output = ctx.run_pass(egui::RawInput::default(), |ctx| {
             copy_with_message(ctx, "MSG-TEXT", "Custom message");
         });
+        output.textures_delta.clear();
         assert!(
             has_copy_text(&output, "MSG-TEXT"),
             "expected CopyText(\"MSG-TEXT\") in platform output commands"
@@ -88,9 +91,10 @@ mod tests {
     #[test]
     fn copy_with_message_enqueues_given_message() {
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        ctx.run_pass(egui::RawInput::default(), |ctx| {
             copy_with_message(ctx, "TEXT", "Copied import code for \"My List\"");
-        });
+        })
+        .drop_without_applying_deltas();
         let toasts = take_pending_toasts(&ctx);
         assert_eq!(
             toasts.len(),
@@ -106,10 +110,11 @@ mod tests {
     #[test]
     fn take_pending_toasts_drains_the_queue() {
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        ctx.run_pass(egui::RawInput::default(), |ctx| {
             copy(ctx, "A");
             copy(ctx, "B");
-        });
+        })
+        .drop_without_applying_deltas();
         let first = take_pending_toasts(&ctx);
         assert_eq!(
             first.len(),
@@ -123,11 +128,12 @@ mod tests {
     #[test]
     fn cap_bounds_queue_at_eight() {
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        ctx.run_pass(egui::RawInput::default(), |ctx| {
             for i in 0..12_usize {
                 copy(ctx, format!("text-{i}"));
             }
-        });
+        })
+        .drop_without_applying_deltas();
         let toasts = take_pending_toasts(&ctx);
         assert_eq!(
             toasts.len(),

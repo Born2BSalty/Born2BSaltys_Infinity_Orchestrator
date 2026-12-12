@@ -43,10 +43,11 @@ pub(crate) fn spawn_update_check_worker(
         let outcomes = Arc::clone(&outcomes);
         let completed = Arc::clone(&completed);
         thread::spawn(move || {
-            let agent = ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(10))
-                .timeout_read(Duration::from_secs(20))
-                .build();
+            let agent = crate::app::http_agent_config()
+                .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_per_read(Some(Duration::from_secs(20)))
+                .build()
+                .new_agent();
             loop {
                 let next = {
                     let mut guard = shared_requests.lock().ok();

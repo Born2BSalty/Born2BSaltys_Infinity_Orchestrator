@@ -346,7 +346,7 @@ fn render_rows(ui: &mut egui::Ui, ctx: &mut RenderCtx<'_>, lineno_w: f32) -> Row
     let viewport_w = (ui.clip_rect().width() - SCROLLBAR_RESERVE)
         .min(ui.available_width())
         .max(0.0);
-    let tab_w_id = egui::Id::new(("step3_tab_w", ctx.tab_id));
+    let tab_w_id = egui::Id::unique(("step3_tab_w", ctx.tab_id));
     let remembered = ui
         .ctx()
         .data(|d| d.get_temp::<f32>(tab_w_id))
@@ -507,17 +507,17 @@ fn estimated_header_band_height(ui: &egui::Ui) -> f32 {
 
 fn remembered_header_band_height(ui: &egui::Ui) -> f32 {
     ui.ctx()
-        .data(|d| d.get_temp::<f32>(egui::Id::new(HEADER_BAND_HEIGHT_KEY)))
+        .data(|d| d.get_temp::<f32>(egui::Id::unique(HEADER_BAND_HEIGHT_KEY)))
         .unwrap_or_else(|| estimated_header_band_height(ui))
 }
 
 fn remember_header_band_height(ui: &egui::Ui, measured: f32) {
     let remembered = ui
         .ctx()
-        .data(|d| d.get_temp::<f32>(egui::Id::new(HEADER_BAND_HEIGHT_KEY)));
+        .data(|d| d.get_temp::<f32>(egui::Id::unique(HEADER_BAND_HEIGHT_KEY)));
     if remembered.is_none_or(|old| (measured - old).abs() > 0.5) {
         ui.ctx().data_mut(|d| {
-            d.insert_temp(egui::Id::new(HEADER_BAND_HEIGHT_KEY), measured);
+            d.insert_temp(egui::Id::unique(HEADER_BAND_HEIGHT_KEY), measured);
         });
         ui.ctx().request_repaint();
     }
@@ -1075,11 +1075,11 @@ fn render_prompt_pill(
 fn render_move_selection_entries(ui: &mut egui::Ui, idx: usize, acc: &mut RowAccumulator) {
     if ui.button("Move selection to top").clicked() {
         acc.move_request = Some((idx, MoveSelectionTarget::Top));
-        ui.close_menu();
+        ui.close();
     }
     if ui.button("Move selection to bottom").clicked() {
         acc.move_request = Some((idx, MoveSelectionTarget::Bottom));
-        ui.close_menu();
+        ui.close();
     }
     ui.separator();
 }
@@ -1087,7 +1087,7 @@ fn render_move_selection_entries(ui: &mut egui::Ui, idx: usize, acc: &mut RowAcc
 fn render_add_separator_entry(ui: &mut egui::Ui, idx: usize, acc: &mut RowAccumulator) {
     if ui.button("Add separator above").clicked() {
         acc.separator_request = Some(SeparatorRequest::AddAbove(idx));
-        ui.close_menu();
+        ui.close();
     }
 }
 
@@ -1099,20 +1099,20 @@ fn render_separator_context_menu(
     drag_response.context_menu(|ui| {
         if ui.button("Move separator to top").clicked() {
             acc.move_request = Some((idx, MoveSelectionTarget::Top));
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("Move separator to bottom").clicked() {
             acc.move_request = Some((idx, MoveSelectionTarget::Bottom));
-            ui.close_menu();
+            ui.close();
         }
         ui.separator();
         if ui.button("Rename\u{2026}").clicked() {
             acc.separator_request = Some(SeparatorRequest::Rename(idx));
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("Remove separator").clicked() {
             acc.separator_request = Some(SeparatorRequest::Remove(idx));
-            ui.close_menu();
+            ui.close();
         }
     });
 }
@@ -1134,7 +1134,7 @@ fn render_parent_context_menu(
                 ctx.redo_stack,
             );
             blocks::clone_parent_empty_block(ctx.items, idx, ctx.clone_seq);
-            ui.close_menu();
+            ui.close();
         }
     });
 }
@@ -1155,7 +1155,7 @@ fn render_child_context_menu(
         if ui.button("Uncheck In Step 2").clicked() {
             acc.uncheck_requests
                 .push((tp_file.clone(), component_id.clone()));
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("Set @wlb-inputs...").clicked() {
             acc.prompt_requests.push(PromptActionRequest::SetWlb {
@@ -1164,14 +1164,14 @@ fn render_child_context_menu(
                 component_label: component_label.clone(),
                 mod_name: mod_name.clone(),
             });
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("Clear Prompt Data").clicked() {
             acc.prompt_requests.push(PromptActionRequest::Clear {
                 tp_file: tp_file.clone(),
                 component_id: component_id.clone(),
             });
-            ui.close_menu();
+            ui.close();
         }
     });
 }
@@ -1342,7 +1342,7 @@ fn run_section_drag(ui: &egui::Ui, ctx: &mut RenderCtx<'_>, visible_rows: &[(usi
         .ctx()
         .layer_painter(egui::LayerId::new(
             egui::Order::Tooltip,
-            egui::Id::new(("step3_section_drag", ctx.tab_id)),
+            egui::Id::unique(("step3_section_drag", ctx.tab_id)),
         ))
         .with_clip_rect(clip);
     painter.rect_filled(

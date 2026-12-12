@@ -62,7 +62,7 @@ pub fn render(
             ..Default::default()
         },
     );
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
 
     let desired = egui::vec2(
         CHIP_PAD_X_PX.mul_add(2.0, galley.size().x),
