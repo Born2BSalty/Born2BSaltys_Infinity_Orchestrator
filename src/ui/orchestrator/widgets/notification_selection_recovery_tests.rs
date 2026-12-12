@@ -51,8 +51,9 @@ fn popup(
     Harness::builder()
         .with_size(size)
         .with_max_steps(64)
-        .build_state(
-            move |ctx, state| {
+        .build_ui_state(
+            move |root_ui, state| {
+                let ctx = &root_ui.ctx().clone();
                 if !fonts_ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     fonts_ready = true;
@@ -60,8 +61,9 @@ fn popup(
                     return;
                 }
                 ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(palette));
-                egui::CentralPanel::default().show(ctx, |_| {});
-                if ctx.data(|data| data.get_temp::<bool>(egui::Id::new("recovery-test-versions"))).unwrap_or(false) {
+                root_ui.set_style(ctx.global_style());
+                egui::CentralPanel::default().show(root_ui, |_| {});
+                if ctx.data(|data| data.get_temp::<bool>(egui::Id::unique("recovery-test-versions"))).unwrap_or(false) {
                     state.guard_selection_recovery_escape(ctx);
                     let app = versions_app.get_or_insert_with(|| {
                         let mut app = crate::ui::orchestrator::orchestrator_app::OrchestratorApp::new_isolated_for_test("recovery-overlay");
@@ -69,12 +71,12 @@ fn popup(
                         app
                     });
                     crate::ui::workspace::versions::versions_drawer::render(ctx, app, &mut None, palette);
-                    ctx.data_mut(|data| data.insert_temp(egui::Id::new("recovery-test-versions-open"), app.wizard_state.step2.update_selected_popup_open));
+                    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("recovery-test-versions-open"), app.wizard_state.step2.update_selected_popup_open));
                 }
-                if ctx.data(|data| data.get_temp::<bool>(egui::Id::new("recovery-test-guard"))).unwrap_or(false) {
+                if ctx.data(|data| data.get_temp::<bool>(egui::Id::unique("recovery-test-guard"))).unwrap_or(false) {
                     state.guard_selection_recovery_escape(ctx);
                 }
-                state.show(ctx, palette);
+                state.show(root_ui, palette);
                 state.render_history_popup(ctx, palette, false);
                 let copies = ctx.output(|output| {
                     output
@@ -87,7 +89,7 @@ fn popup(
                         .collect::<Vec<_>>()
                 });
                 ctx.data_mut(|data| {
-                    data.get_temp_mut_or_default::<Vec<String>>(egui::Id::new(
+                    data.get_temp_mut_or_default::<Vec<String>>(egui::Id::unique(
                         "recovery-test-copies",
                     ))
                     .extend(copies);
@@ -192,7 +194,7 @@ fn selection_recovery_drawer_keep_copy_and_ordinary_warning() {
     assert!(
         harness
             .ctx
-            .data(|data| data.get_temp::<Vec<String>>(egui::Id::new("recovery-test-copies")))
+            .data(|data| data.get_temp::<Vec<String>>(egui::Id::unique("recovery-test-copies")))
             .unwrap_or_default()
             .iter()
             .any(|text| text == &expected.text())
@@ -206,7 +208,7 @@ fn selection_recovery_drawer_keep_copy_and_ordinary_warning() {
     assert!(
         ordinary
             .ctx
-            .memory(|memory| memory.area_rect(egui::Id::new("notification_view_all_window")))
+            .memory(|memory| memory.area_rect(egui::Id::unique("notification_view_all_window")))
             .is_some()
     );
     click(&mut ordinary, "Copy");
@@ -261,6 +263,8 @@ fn selection_recovery_drawer_snapshots_actual_widget_and_footer_bounds() {
                 egui::Event::PointerMoved(pos),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
                     delta: egui::vec2(0.0, -5000.0),
                     modifiers: egui::Modifiers::NONE,
                 },
@@ -323,7 +327,7 @@ fn button_rect(harness: &Harness<'_, NotificationManager>, label: &str) -> egui:
 fn drawer_rect(harness: &Harness<'_, NotificationManager>) -> egui::Rect {
     harness.ctx.memory(|memory| {
         memory
-            .area_rect(egui::Id::new("selection_recovery_drawer"))
+            .area_rect(egui::Id::unique("selection_recovery_drawer"))
             .unwrap()
     })
 }
@@ -412,6 +416,8 @@ fn selection_recovery_drawer_snapshots_true_narrow_scroll_and_resize_back() {
         egui::Event::PointerMoved(pos),
         egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             delta: egui::vec2(0.0, -5000.0),
             modifiers: egui::Modifiers::NONE,
         },
@@ -507,14 +513,14 @@ fn selection_recovery_drawer_over_actual_versions_and_single_escape() {
     );
     harness
         .ctx
-        .data_mut(|data| data.insert_temp(egui::Id::new("recovery-test-versions"), true));
+        .data_mut(|data| data.insert_temp(egui::Id::unique("recovery-test-versions"), true));
     harness.run();
     let footer = button_rect(&harness, "Keep unresolved for now");
     assert_eq!(
         harness.ctx.layer_id_at(footer.center()),
         Some(egui::LayerId::new(
             egui::Order::Foreground,
-            egui::Id::new("selection_recovery_drawer")
+            egui::Id::unique("selection_recovery_drawer")
         ))
     );
     click(&mut harness, "Copy");
@@ -532,7 +538,7 @@ fn selection_recovery_drawer_over_actual_versions_and_single_escape() {
     assert!(
         harness
             .ctx
-            .data(|data| data.get_temp::<bool>(egui::Id::new("recovery-test-versions-open")))
+            .data(|data| data.get_temp::<bool>(egui::Id::unique("recovery-test-versions-open")))
             .unwrap()
     );
     harness.state_mut().history_open = true;
@@ -564,7 +570,7 @@ fn selection_recovery_drawer_over_actual_versions_and_single_escape() {
     assert!(
         harness
             .ctx
-            .data(|data| data.get_temp::<bool>(egui::Id::new("recovery-test-versions-open")))
+            .data(|data| data.get_temp::<bool>(egui::Id::unique("recovery-test-versions-open")))
             .unwrap()
     );
 }
@@ -577,9 +583,7 @@ fn selection_recovery_drawer_popup_suppresses_escape() {
         Some(fixture_notice(1)),
     );
     harness.run();
-    harness
-        .ctx
-        .memory_mut(|memory| memory.open_popup(egui::Id::new("recovery-test-popup")));
+    egui::Popup::open_id(&harness.ctx, egui::Id::unique("recovery-test-popup"));
     harness.input_mut().events.push(egui::Event::Key {
         key: egui::Key::Escape,
         physical_key: None,
@@ -633,8 +637,9 @@ fn live_recovery() -> Harness<'static, NotificationManager> {
 fn recovery_toast_count(harness: &Harness<'_, NotificationManager>) -> usize {
     harness
         .ctx
-        .data(|data| data.get_temp::<Vec<Toast>>(toasts_id()))
+        .data(|data| data.get_temp::<(Vec<Toast>, bool)>(toasts_id()))
         .unwrap_or_default()
+        .0
         .iter()
         .filter(|toast| toast.kind == ToastKind::Custom(KIND_SELECTION_RECOVERY))
         .count()
@@ -712,9 +717,9 @@ fn selection_recovery_visible_toast_all_close_paths_preserve_ordinary_warning() 
             "Keep unresolved for now" => click(&mut harness, action),
             "escape" => recovery_escape(&mut harness),
             "guard" => {
-                harness
-                    .ctx
-                    .data_mut(|data| data.insert_temp(egui::Id::new("recovery-test-guard"), true));
+                harness.ctx.data_mut(|data| {
+                    data.insert_temp(egui::Id::unique("recovery-test-guard"), true)
+                });
                 recovery_escape(&mut harness);
             }
             "close" => {
@@ -740,8 +745,9 @@ fn selection_recovery_visible_toast_all_close_paths_preserve_ordinary_warning() 
         assert!(
             harness
                 .ctx
-                .data(|data| data.get_temp::<Vec<Toast>>(toasts_id()))
+                .data(|data| data.get_temp::<(Vec<Toast>, bool)>(toasts_id()))
                 .unwrap()
+                .0
                 .iter()
                 .any(|toast| toast.kind == ToastKind::Warning
                     && toast.text.text() == "Ordinary persistent warning")
@@ -762,10 +768,8 @@ fn selection_recovery_visible_toast_copy_and_popup_escape_remain_open() {
     for guarded in [false, true] {
         harness
             .ctx
-            .data_mut(|data| data.insert_temp(egui::Id::new("recovery-test-guard"), guarded));
-        harness
-            .ctx
-            .memory_mut(|memory| memory.open_popup(egui::Id::new("recovery-test-popup")));
+            .data_mut(|data| data.insert_temp(egui::Id::unique("recovery-test-guard"), guarded));
+        egui::Popup::open_id(&harness.ctx, egui::Id::unique("recovery-test-popup"));
         recovery_escape(&mut harness);
         assert!(harness.state().view_all.is_some());
         assert_eq!(recovery_toast_count(&harness), 1);
@@ -841,7 +845,7 @@ fn selection_recovery_pending_toast_dismissal_prevents_first_display() {
     );
     harness.state_mut().warn_selection_recovery(notice.clone());
     let ctx = harness.ctx.clone();
-    let _ = ctx.run(
+    ctx.run_pass(
         egui::RawInput {
             events: vec![egui::Event::Key {
                 key: egui::Key::Escape,
@@ -853,7 +857,8 @@ fn selection_recovery_pending_toast_dismissal_prevents_first_display() {
             ..Default::default()
         },
         |ctx| harness.state_mut().guard_selection_recovery_escape(ctx),
-    );
+    )
+    .drop_without_applying_deltas();
     assert!(harness.state().view_all.is_none());
     harness.run_steps(32);
     assert_eq!(recovery_toast_count(&harness), 0);

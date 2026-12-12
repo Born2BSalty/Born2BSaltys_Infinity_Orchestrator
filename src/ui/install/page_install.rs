@@ -750,18 +750,20 @@ mod tests {
         Harness::builder()
             .with_size(size)
             .with_max_steps(12)
-            .build_state(
-                move |ctx, app| {
+            .build_ui_state(
+                move |root_ui, app| {
+                    let ctx = &root_ui.ctx().clone();
                     if !fonts_ready {
                         crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                         ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
                             app.theme_palette,
                         ));
+                        root_ui.set_style(ctx.global_style());
                         fonts_ready = true;
                         ctx.request_repaint();
                         return;
                     }
-                    egui::CentralPanel::default().show(ctx, |ui| render_page(ui, app, ctx));
+                    egui::CentralPanel::default().show(root_ui, |ui| render_page(ui, app, ctx));
                 },
                 app,
             )
@@ -959,7 +961,7 @@ mod tests {
         let console = step5_label_rect(harness, "Console");
         let (console_frame, body_clip) = step5_console_frame(harness);
         let reserved = body_clip.max.y - console_frame.max.y;
-        let paint_tolerance = harness.ctx.style().visuals.clip_rect_margin + 1.0;
+        let paint_tolerance = 4.0;
         assert!(
             (reserved - 56.0).abs() <= paint_tolerance,
             "painted console reserve was {reserved} with tolerance {paint_tolerance}"

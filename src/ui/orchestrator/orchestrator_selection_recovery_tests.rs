@@ -59,13 +59,13 @@ impl TempRoot {
     fn new() -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
-        let root = Self(std::env::temp_dir().join(format!(
+        let path = std::env::temp_dir().join(format!(
             "bio_recovery_routes_{}_{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
-        )));
-        std::fs::create_dir_all(&root.0).expect("create temp root");
-        root
+        ));
+        std::fs::create_dir(&path).expect("create temp root");
+        Self(path)
     }
 }
 
@@ -126,11 +126,13 @@ fn selection_recovery_actual_autosave_and_nav_away_keep_unresolved_with_new_edit
             };
             let ctx = egui::Context::default();
             crate::ui::shared::redesign_fonts::install_redesign_fonts(&ctx);
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            ctx.run_ui(egui::RawInput::default(), |root_ui| {
+                let ctx = &root_ui.ctx().clone();
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     crate::ui::orchestrator::page_router::render(ui, &mut app, ctx);
                 });
-            });
+            })
+            .drop_without_applying_deltas();
             assert!(app.workspace_view.loaded_workspace_id.is_none());
         }
         let loaded = store.load().unwrap();

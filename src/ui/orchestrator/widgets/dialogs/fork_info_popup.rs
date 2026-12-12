@@ -52,7 +52,7 @@ pub(crate) fn render(
         .inner_margin(egui::Margin::same(18));
 
     egui::Window::new("orchestrator_fork_info_popup")
-        .id(egui::Id::new(("orchestrator_fork_info_popup", id_salt)))
+        .id(egui::Id::unique(("orchestrator_fork_info_popup", id_salt)))
         .title_bar(false)
         .resizable(false)
         .collapsible(false)

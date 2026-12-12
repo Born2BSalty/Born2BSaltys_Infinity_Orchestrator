@@ -231,14 +231,77 @@ pub(super) struct GitLabAuthState<Flag = bool> {
     pub(crate) failed: Flag,
 }
 
+fn http_agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    use std::time::Duration;
+
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(5)
+        .max_idle_connections(100)
+        .max_idle_connections_per_host(1)
+        .timeout_connect(Some(Duration::from_secs(30)))
+}
+
+fn http_header<'a>(headers: &'a ureq::http::HeaderMap, name: &str) -> Option<&'a str> {
+    std::str::from_utf8(headers.get(name)?.as_bytes())
+        .ok()
+        .map(str::trim)
+}
+
+fn http_response_text(mut body: ureq::Body) -> Result<String, ureq::Error> {
+    body.with_config()
+        .limit(10 * 1024 * 1024)
+        .lossy_utf8(true)
+        .read_to_string()
+}
+
+fn http_uri(value: &str) -> Result<ureq::http::Uri, ureq::Error> {
+    let url = url::Url::parse(value).map_err(|error| ureq::Error::BadUri(error.to_string()))?;
+    http_uri_from_url(url)
+}
+
+fn http_uri_from_url(mut url: url::Url) -> Result<ureq::http::Uri, ureq::Error> {
+    url.set_fragment(None);
+    url.as_str()
+        .parse()
+        .map_err(|_| ureq::Error::BadUri("Invalid HTTP URL".to_string()))
+}
+
+fn http_archive_request(
+    value: &str,
+    build: impl FnOnce(ureq::http::Uri) -> ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+) -> Result<ureq::RequestBuilder<ureq::typestate::WithoutBody>, ureq::Error> {
+    use base64::Engine as _;
+    use ureq::http::header::{AUTHORIZATION, HeaderValue};
+
+    let mut url = url::Url::parse(value).map_err(|error| ureq::Error::BadUri(error.to_string()))?;
+    let (username, password) = (url.username(), url.password().unwrap_or_default());
+    if username.is_empty() && password.is_empty() {
+        return Ok(build(http_uri_from_url(url)?));
+    }
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+    let mut authorization = HeaderValue::from_str(&format!("Basic {encoded}"))
+        .map_err(|error| ureq::Error::Http(error.into()))?;
+    authorization.set_sensitive(true);
+    url.set_password(None)
+        .and_then(|()| url.set_username(""))
+        .map_err(|()| ureq::Error::BadUri("Invalid HTTP URL credentials".to_string()))?;
+    Ok(build(http_uri_from_url(url)?)
+        .header(AUTHORIZATION, authorization)
+        .config()
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+        .build())
+}
+
 pub(super) fn safe_gitlab_verification_uri(uri: &str) -> bool {
     if uri.chars().any(char::is_control) || uri.contains('\\') {
         return false;
     }
-    let Ok(parsed) = ureq::get(uri).request_url() else {
+    let Ok(parsed) = url::Url::parse(uri) else {
         return false;
     };
-    let url = parsed.as_url();
+    let url = parsed;
     url.scheme() == "https"
         && url.host_str() == Some("gitlab.com")
         && url.username().is_empty()

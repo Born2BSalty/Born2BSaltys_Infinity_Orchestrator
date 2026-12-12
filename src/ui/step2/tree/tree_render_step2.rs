@@ -49,7 +49,7 @@ pub fn render_mod_tree(
         return None;
     }
 
-    let header_id = egui::Id::new((
+    let header_id = egui::Id::unique((
         "mod_header",
         ctx.collapse_epoch,
         &mod_state.tp_file,

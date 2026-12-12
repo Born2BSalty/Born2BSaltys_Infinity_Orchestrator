@@ -635,10 +635,11 @@ fn run_download_inner(
     }
     let groups = destination_groups(archive_dir, assets, skipped);
     let archive_index = ArchiveIndex::load(archive_dir);
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_mins(2))
-        .build();
+    let agent = crate::app::http_agent_config()
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_per_read(Some(Duration::from_mins(2)))
+        .build()
+        .new_agent();
     let next = AtomicUsize::new(0);
     let outcomes = Mutex::new(Vec::<AssetOutcome>::new());
     thread::scope(|scope| {
@@ -941,21 +942,29 @@ pub(crate) struct UreqGitLabDownloadTransport {
 impl Default for UreqGitLabDownloadTransport {
     fn default() -> Self {
         Self {
-            agent: ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout_connect(Duration::from_secs(20))
-                .timeout_read(Duration::from_mins(2))
-                .build(),
+            agent: crate::app::http_agent_config()
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_connect(Some(Duration::from_secs(20)))
+                .timeout_per_read(Some(Duration::from_mins(2)))
+                .build()
+                .new_agent(),
         }
     }
 }
 
 impl UreqGitLabDownloadTransport {
-    pub(crate) fn request(&self, request: &GitLabHttpRequest<'_>) -> Result<ureq::Request, String> {
+    pub(crate) fn request(
+        &self,
+        request: &GitLabHttpRequest<'_>,
+    ) -> Result<ureq::RequestBuilder<ureq::typestate::WithoutBody>, String> {
         let mut outgoing = self
             .agent
-            .get(request.url)
-            .set("User-Agent", "BIO-update-download");
+            .get(
+                crate::app::http_uri(request.url)
+                    .map_err(|_| "GitLab download transport failed".to_string())?,
+            )
+            .header("User-Agent", "BIO-update-download");
         if let Some(bearer) = request.bearer {
             if !gitlab_download_bearer_allowed(request.url)
                 || bearer.is_empty()
@@ -967,7 +976,7 @@ impl UreqGitLabDownloadTransport {
                     "GitLab download credentials require an approved API endpoint".to_string(),
                 );
             }
-            outgoing = outgoing.set("Authorization", &format!("Bearer {bearer}"));
+            outgoing = outgoing.header("Authorization", format!("Bearer {bearer}"));
         }
         Ok(outgoing)
     }
@@ -975,25 +984,22 @@ impl UreqGitLabDownloadTransport {
 
 impl GitLabDownloadTransport for UreqGitLabDownloadTransport {
     fn get(&self, request: &GitLabHttpRequest<'_>) -> Result<GitLabDownloadResponse, String> {
-        let response = match self.request(request)?.call() {
-            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(_)) => {
-                return Err("GitLab download transport failed".to_string());
-            }
-        };
+        let response = self
+            .request(request)?
+            .call()
+            .map_err(|_| "GitLab download transport failed".to_string())?;
         let headers = ["Location", "Content-Length"]
             .into_iter()
             .chain(RATE_LIMIT_HEADERS)
             .filter_map(|name| {
-                response
-                    .header(name)
+                crate::app::http_header(response.headers(), name)
                     .map(|value| (name.to_string(), value.to_string()))
             })
             .collect();
         Ok(GitLabDownloadResponse {
-            status: response.status(),
+            status: response.status().as_u16(),
             headers,
-            body: response.into_reader(),
+            body: Box::new(response.into_body().into_reader()),
         })
     }
 }
@@ -1031,8 +1037,8 @@ fn gitlab_stream_response<T: GitLabDownloadTransport, C: GitLabClock>(
                 if location.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\') {
                     return Err("Unsafe GitLab download redirect refused".to_string());
                 }
-                let base = ureq::get(&url).request_url().map_err(|_| "Invalid GitLab download URL".to_string())?;
-                url = base.as_url().join(location).map_err(|_| "Invalid GitLab download redirect".to_string())?.to_string();
+                let base = url::Url::parse(&url).map_err(|_| "Invalid GitLab download URL".to_string())?;
+                url = base.join(location).map_err(|_| "Invalid GitLab download redirect".to_string())?.to_string();
             }
             401 | 403 if !credentials_allowed => return Err("This external or registry download requires authentication unsupported by GitLab OAuth; choose a public link or download it manually".to_string()),
             401 => return Err("GitLab download authentication was rejected; reconnect".to_string()),
@@ -1125,17 +1131,21 @@ fn stream_to_destination(
         return Err(StreamFailure::new(0, None, "Canceled".to_string()));
     }
     let response = super::app_step2_update_sentrizeal::download_request(agent, url)
-        .set("User-Agent", "BIO-update-download")
+        .map_err(|err| StreamFailure::new(0, None, err.to_string()))?
+        .header("User-Agent", "BIO-update-download")
         .call()
         .map_err(|err| StreamFailure::new(0, None, err.to_string()))?;
     let status = response.status();
-    if !(200..300).contains(&status) {
-        return Err(StreamFailure::new(0, None, format!("HTTP {status}")));
+    if !status.is_success() {
+        return Err(StreamFailure::new(
+            0,
+            None,
+            format!("HTTP {}", status.as_u16()),
+        ));
     }
-    let total = response
-        .header("Content-Length")
+    let total = crate::app::http_header(response.headers(), "Content-Length")
         .and_then(|value| value.trim().parse::<u64>().ok());
-    let mut reader = response.into_reader();
+    let mut reader = response.into_body().into_reader();
     let prefix = if super::app_step2_update_sentrizeal::download_referer(url).is_some() {
         super::app_step2_update_sentrizeal::archive_prefix(&mut reader)
             .map_err(|error| StreamFailure::new(0, total, error))?
@@ -2960,13 +2970,13 @@ pub(super) mod gitlab_gl5_tests {
     impl Root {
         pub(in crate::app) fn new() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
-            let guard = Self(std::env::temp_dir().join(format!(
+            let path = std::env::temp_dir().join(format!(
                 "bio_gitlab_gl5_{}_{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
-            )));
-            fs::create_dir_all(&guard.0).unwrap();
-            guard
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
         }
     }
 
@@ -3006,8 +3016,10 @@ pub(super) mod gitlab_gl5_tests {
             let outgoing = UreqGitLabDownloadTransport::default()
                 .request(request)
                 .unwrap();
-            assert_eq!(outgoing.header("Cookie"), None);
-            let authorization = outgoing.header("Authorization").map(str::to_string);
+            let headers = outgoing.headers_ref().unwrap();
+            assert_eq!(crate::app::http_header(headers, "Cookie"), None);
+            let authorization =
+                crate::app::http_header(headers, "Authorization").map(str::to_string);
             assert_eq!(
                 authorization,
                 request.bearer.map(|value| format!("Bearer {value}"))
@@ -3571,7 +3583,8 @@ pub(super) mod gitlab_gl5_tests {
             Self::with_response(b"HTTP/1.1 302 Found\r\nLocation: /must-not-follow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         }
 
-        fn with_response(response: &'static [u8]) -> Self {
+        fn with_response(response: &[u8]) -> Self {
+            let response = response.to_vec();
             let (tx, capture) = mpsc::channel();
             let (ready_tx, ready) = mpsc::channel();
             let mut guard = Self {
@@ -3609,7 +3622,7 @@ pub(super) mod gitlab_gl5_tests {
                             }
                             tx.send(String::from_utf8_lossy(&bytes[..count]).into_owned())
                                 .map_err(io::Error::other)?;
-                            stream.write_all(response)?;
+                            stream.write_all(&response)?;
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             std::thread::park_timeout(Duration::from_millis(5));
@@ -3701,11 +3714,19 @@ pub(super) mod gitlab_gl5_tests {
             })
             .unwrap();
         eprintln!("GL5 production request built; bounded call beginning");
-        let response = request.timeout(Duration::from_secs(2)).call().unwrap();
+        let response = request
+            .config()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .call()
+            .unwrap();
         eprintln!("GL5 bounded default request returned");
         LocalHop::stage("status and header assertions beginning");
-        assert_eq!(response.status(), 302);
-        assert_eq!(response.header("Location"), Some("/must-not-follow"));
+        assert_eq!(response.status().as_u16(), 302);
+        assert_eq!(
+            crate::app::http_header(response.headers(), "Location"),
+            Some("/must-not-follow")
+        );
         LocalHop::stage("status and header assertions passed; capture receive beginning");
         let captured = fixture
             .capture
@@ -3791,6 +3812,77 @@ pub(super) mod gitlab_gl5_tests {
     }
 
     #[test]
+    fn direct_archive_userinfo_is_used_once_and_stripped_on_redirect() {
+        let downstream = LocalHop::with_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nzip",
+        );
+        let port = downstream
+            .listener
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/archive.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let upstream = LocalHop::with_response(redirect.as_bytes());
+        let address = upstream.listener.as_ref().unwrap().local_addr().unwrap();
+        let url = format!("http://alice:p%20w@{address}/archive.zip");
+        let agent = crate::app::http_agent_config()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .new_agent();
+
+        let response = crate::app::app_step2_update_sentrizeal::download_request(&agent, &url)
+            .unwrap()
+            .call()
+            .unwrap();
+        assert_eq!(response.into_body().read_to_vec().unwrap(), b"zip");
+
+        let initial_request = upstream
+            .capture
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        let redirected_request = downstream
+            .capture
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert!(initial_request.starts_with("GET /archive.zip HTTP/1.1\r\n"));
+        assert!(initial_request.lines().any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("authorization")
+                    && value.trim() == "Basic YWxpY2U6cCUyMHc="
+            })
+        }));
+        assert!(!initial_request.contains("alice:"));
+        assert!(
+            !redirected_request
+                .to_ascii_lowercase()
+                .contains("authorization:")
+        );
+    }
+
+    #[derive(Debug)]
+    struct SentrizealFixtureResolver(std::net::SocketAddr);
+
+    impl ureq::unversioned::resolver::Resolver for SentrizealFixtureResolver {
+        fn resolve(
+            &self,
+            uri: &ureq::http::Uri,
+            _: &ureq::config::Config,
+            _: ureq::unversioned::transport::NextTimeout,
+        ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+            if uri.host() != Some("www.sentrizeal.com") || uri.port_u16().unwrap_or(80) != 80 {
+                return Err(io::Error::other("unexpected fixture destination").into());
+            }
+            let mut addresses = self.empty();
+            addresses.push(self.0);
+            Ok(addresses)
+        }
+    }
+
+    #[test]
     fn gitlab_shared_sentrizeal_stream_retains_referer_prefix_and_old_archive_on_rejection() {
         for valid in [false, true] {
             let fixture = LocalHop::with_response(if valid {
@@ -3799,17 +3891,13 @@ pub(super) mod gitlab_gl5_tests {
                 b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<html>denied</html>"
             });
             let address = fixture.listener.as_ref().unwrap().local_addr().unwrap();
-            let agent = ureq::AgentBuilder::new()
-                .try_proxy_from_env(false)
-                .resolver(move |host: &str| {
-                    if host == "www.sentrizeal.com:80" {
-                        Ok(vec![address])
-                    } else {
-                        Err(io::Error::other("unexpected fixture destination"))
-                    }
-                })
-                .timeout(Duration::from_secs(2))
-                .build();
+            let agent = ureq::Agent::with_parts(
+                crate::app::http_agent_config()
+                    .timeout_global(Some(Duration::from_secs(2)))
+                    .build(),
+                ureq::unversioned::transport::DefaultConnector::default(),
+                SentrizealFixtureResolver(address),
+            );
             let root = Root::new();
             let destination = root.0.join("old.zip");
             fs::write(&destination, b"old").unwrap();

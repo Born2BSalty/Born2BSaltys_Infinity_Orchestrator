@@ -119,6 +119,30 @@ fn all_four_valid_backends_install_exact_deep_member_bytes_under_selected_root()
 }
 
 #[test]
+fn zip64_member_installs_exact_tp2_bytes_under_selected_root() {
+    use std::io::Write as _;
+
+    let fixture = Fixture::new("backend-zip64");
+    let archive = fixture.root.join("fixture.zip");
+    let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    writer
+        .start_file(
+            "fixture/fixture.tp2",
+            zip::write::SimpleFileOptions::default().large_file(true),
+        )
+        .unwrap();
+    writer.write_all(INERT).unwrap();
+    writer.finish().unwrap();
+
+    let mods = fixture.dir("selected-mods-root");
+    let (installed, _) = extract_one_archive_global(&job(&fixture, &mods, &archive)).unwrap();
+    assert_eq!(installed, mods.join("fixture"));
+    assert_eq!(fs::read(installed.join("fixture.tp2")).unwrap(), INERT);
+    assert!(!mods.join(".bio-tmp").exists());
+    fixture.finish();
+}
+
+#[test]
 fn existing_inert_rar_extracts_inside_owned_payload_at_deep_destination() {
     let fixture = Fixture::new("existing-rar");
     let archive = fixture.file("unchanged.rar", EXISTING_RAR);

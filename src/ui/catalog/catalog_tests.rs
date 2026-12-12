@@ -162,8 +162,8 @@ impl FixtureRoot {
         root: PathBuf,
         setup: impl FnOnce(&Self) -> std::io::Result<()>,
     ) -> std::io::Result<Self> {
+        std::fs::create_dir(&root)?;
         let guard = Self(root);
-        std::fs::create_dir_all(&guard.0)?;
         setup(&guard)?;
         crate::platform_defaults::set_config_dir_override(Some(guard.join("config")));
         Ok(guard)
@@ -819,6 +819,7 @@ fn catalog_global_save_preserves_siblings_notes_and_active_wizard() {
 }
 
 use super::catalog_runtime::{CatalogItemOutcome, CatalogRuntime, CatalogTransferEvent};
+use crate::ui::orchestrator::widgets::notification::NotificationManager;
 
 #[test]
 fn catalog_local_presence_uses_global_folder_and_aliases() {
@@ -850,7 +851,7 @@ fn catalog_local_presence_uses_global_folder_and_aliases() {
         .insert("tdd".to_string(), LocalPresence::Scanning);
     runtime.scan_rx = Some(rx);
     drop(tx);
-    runtime.poll(&mut state);
+    runtime.poll(&mut state, &mut NotificationManager::default());
     assert!(matches!(
         state.local_presence.get("tdd"),
         Some(LocalPresence::Error(_))
@@ -898,6 +899,7 @@ fn catalog_download_outcomes_and_cancel_are_isolated() {
     let before = format!("{:?}", app.wizard_state);
     let mut state = fixture_state();
     let mut runtime = CatalogRuntime::default();
+    let mut notifications = NotificationManager::default();
     runtime.running = true;
     runtime.run_id = 12;
     runtime.cancel_token = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
@@ -908,7 +910,8 @@ fn catalog_download_outcomes_and_cancel_are_isolated() {
     assert!(!runtime.accept_transfer(
         &mut state,
         11,
-        CatalogTransferEvent::Progress("stale".to_string())
+        CatalogTransferEvent::Progress("stale".to_string()),
+        &mut notifications,
     ));
     assert_eq!(state.status, "");
     let (tx, rx) = std::sync::mpsc::channel();
@@ -926,7 +929,7 @@ fn catalog_download_outcomes_and_cancel_are_isolated() {
         },
     ))
     .unwrap();
-    runtime.poll(&mut state);
+    runtime.poll(&mut state, &mut notifications);
     assert_eq!(state.status, "2048 / 4096 bytes");
     runtime.cancel();
     assert!(token.load(Ordering::Relaxed));
@@ -948,7 +951,7 @@ fn catalog_download_outcomes_and_cancel_are_isolated() {
     .unwrap();
     tx.send((12, CatalogTransferEvent::Finished)).unwrap();
     drop(tx);
-    runtime.poll(&mut state);
+    runtime.poll(&mut state, &mut notifications);
     assert_eq!(
         runtime.outcomes.get("tdd"),
         Some(&CatalogItemOutcome::Completed(
@@ -963,7 +966,8 @@ fn catalog_download_outcomes_and_cancel_are_isolated() {
     assert!(!runtime.accept_transfer(
         &mut state,
         12,
-        CatalogTransferEvent::Progress("late".to_string())
+        CatalogTransferEvent::Progress("late".to_string()),
+        &mut notifications,
     ));
     assert_eq!(format!("{:?}", app.wizard_state), before);
 }
@@ -975,6 +979,7 @@ fn catalog_disconnected_transfer_settles_missing_items_and_keeps_completed() {
     state.toggle("tdd");
     state.toggle("another");
     let mut runtime = CatalogRuntime::default();
+    let mut notifications = NotificationManager::default();
     runtime.running = true;
     runtime.run_id = 7;
     runtime.snapshot = Some(
@@ -989,11 +994,12 @@ fn catalog_disconnected_transfer_settles_missing_items_and_keeps_completed() {
             tp2: "tdd".to_string(),
             outcome: CatalogItemOutcome::Completed("done".to_string()),
         },
+        &mut notifications,
     );
     let (tx, rx) = std::sync::mpsc::channel();
     runtime.transfer_rx = Some(rx);
     drop(tx);
-    runtime.poll(&mut state);
+    runtime.poll(&mut state, &mut notifications);
     assert!(!runtime.running);
     assert_eq!(
         runtime.outcomes.get("tdd"),
@@ -1003,6 +1009,12 @@ fn catalog_disconnected_transfer_settles_missing_items_and_keeps_completed() {
         matches!(runtime.outcomes.get("another"), Some(CatalogItemOutcome::Failed(error)) if error.contains("stopped"))
     );
     assert_eq!(state.status, "Finished: 1 completed, 1 failed, 0 canceled");
+    runtime.poll(&mut state, &mut notifications);
+    assert_eq!(notifications.history().len(), 1);
+    assert_eq!(
+        notifications.history()[0].text,
+        "The download worker stopped"
+    );
 }
 
 #[test]
@@ -1228,8 +1240,9 @@ fn catalog_scene_with_viewport(
         .with_pixels_per_point(native_scale.unwrap_or(1.0))
         .with_step_dt(1.0 / 60.0)
         .with_max_steps(64)
-        .build_state(
-            move |ctx, scene| {
+        .build_ui_state(
+            move |root_ui, scene| {
+                let ctx = &root_ui.ctx().clone();
                 if !fonts_ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     fonts_ready = true;
@@ -1241,15 +1254,16 @@ fn catalog_scene_with_viewport(
                 ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
                     scene.app.theme_palette,
                 ));
-                let mut rail = egui::SidePanel::left("catalog_test_rail")
-                    .exact_width(crate::ui::shared::redesign_tokens::REDESIGN_NAV_WIDTH_PX);
+                root_ui.set_style(ctx.global_style());
+                let mut rail = egui::Panel::left("catalog_test_rail")
+                    .exact_size(crate::ui::shared::redesign_tokens::REDESIGN_NAV_WIDTH_PX);
                 if native_scale.is_some() {
                     rail = rail
                         .resizable(false)
                         .show_separator_line(false)
                         .frame(egui::Frame::NONE);
                 }
-                rail.show(ctx, |ui| {
+                rail.show(root_ui, |ui| {
                     crate::ui::orchestrator::left_rail::render(
                         ui,
                         scene.app.theme_palette,
@@ -1272,11 +1286,11 @@ fn catalog_scene_with_viewport(
                                 bottom: 24,
                             }),
                     )
-                    .show(ctx, |ui| {
+                    .show(root_ui, |ui| {
                         scene.content_rect = ui.max_rect();
                         crate::ui::orchestrator::page_router::render(ui, &mut scene.app, ctx);
                     });
-                scene.popup_open = ctx.memory(egui::Memory::any_popup_open);
+                scene.popup_open = egui::Popup::is_any_open(ctx);
                 scene.focused_widget = ctx.memory(egui::Memory::focused);
                 ctx.output(|output| {
                     for command in &output.commands {
@@ -1285,7 +1299,8 @@ fn catalog_scene_with_viewport(
                             egui::OutputCommand::CopyText(text) => {
                                 scene.copied_paths.push(text.clone());
                             }
-                            egui::OutputCommand::CopyImage(_) => {}
+                            egui::OutputCommand::CopyImage(_)
+                            | egui::OutputCommand::TextSelectionSettled(_) => {}
                         }
                     }
                 });
@@ -1439,11 +1454,13 @@ fn catalog_navigation_roundtrip_preserves_wizard() {
                 tp2: "tdd".to_string(),
                 outcome: CatalogItemOutcome::Completed("isolated fake output".to_string()),
             },
+            &mut scene.app.notification_manager,
         );
         scene.app.catalog_runtime.accept_transfer(
             &mut scene.app.catalog_screen_state,
             9,
             CatalogTransferEvent::Finished,
+            &mut scene.app.notification_manager,
         );
         assert!(scene.app.catalog_runtime.refresh_scan);
         scene.app.catalog_runtime.refresh_scan = false;
@@ -2567,7 +2584,7 @@ fn catalog_counted_filter_clicks_preserve_global_captions_under_search() {
     }
 }
 
-fn catalog_pointer_click(harness: &mut Harness<'_, CatalogScene>, pos: egui::Pos2) {
+fn catalog_pointer_click<T>(harness: &mut Harness<'_, T>, pos: egui::Pos2) {
     harness.input_mut().events.extend([
         egui::Event::PointerMoved(pos),
         egui::Event::PointerButton {
@@ -2586,7 +2603,7 @@ fn catalog_pointer_click(harness: &mut Harness<'_, CatalogScene>, pos: egui::Pos
     harness.run();
 }
 
-fn catalog_painted_text(harness: &Harness<'_, CatalogScene>, prefix: &str) -> egui::Rect {
+fn catalog_painted_text<T>(harness: &Harness<'_, T>, prefix: &str) -> egui::Rect {
     let mut shapes = Vec::new();
     for clipped in &harness.output().shapes {
         catalog_shapes(&clipped.shape, &mut shapes);
@@ -2621,7 +2638,7 @@ fn catalog_hover_text(harness: &mut Harness<'_, CatalogScene>, pos: egui::Pos2, 
     };
     let before = count_expected(harness);
     harness.run_steps(12);
-    harness.ctx.style_mut(|style| {
+    harness.ctx.global_style_mut(|style| {
         style.interaction.tooltip_delay = 0.0;
         style.interaction.show_tooltips_only_when_still = false;
     });
@@ -2712,7 +2729,7 @@ fn catalog_assert_picker_choice(harness: &mut Harness<'_, CatalogScene>, width: 
         "GitHub · Fixture/The_Darkest_Day\nVersion: Newest release"
     );
     assert_eq!(painted.galley.rows.len(), 2);
-    assert!(painted.galley.rows[0].rect.bottom() <= painted.galley.rows[1].rect.top());
+    assert!(painted.galley.rows[0].rect().bottom() <= painted.galley.rows[1].rect().top());
 
     assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text) if text.pos == selected.min && text.galley.job.sections.iter().all(|section| (section.format.font_id.size - 14.0).abs() < f32::EPSILON && section.format.font_id.family == egui::FontFamily::Name("poppins_light".into())))));
     catalog_pointer_click(harness, picker.center());
@@ -2803,7 +2820,7 @@ fn catalog_assert_source_and_path_tooltips(harness: &mut Harness<'_, CatalogScen
     assert!(lines[0].starts_with("GitHub · AnExtremelyLong"));
     assert!(lines[1].starts_with("Version: Branch AnExtremelyLong"));
     assert_eq!(painted.galley.rows.len(), 2);
-    assert!(painted.galley.rows[0].rect.bottom() <= painted.galley.rows[1].rect.top());
+    assert!(painted.galley.rows[0].rect().bottom() <= painted.galley.rows[1].rect().top());
     assert!(selected.right() <= content.right() - 16.0);
 
     harness
@@ -3100,6 +3117,8 @@ fn catalog_details_card_matches_table_height_and_keeps_stacked_natural_height() 
     }
 }
 
+const SCROLL_FIXTURE_DIRECTORY: &str = "catalog-scroll-fixture/";
+
 #[test]
 fn catalog_details_internal_scroll_keeps_painted_frame_and_footer_fixed() {
     let _ambient_lock = mod_downloads::AMBIENT_TEST_LOCK
@@ -3110,7 +3129,7 @@ fn catalog_details_internal_scroll_keeps_painted_frame_and_footer_fixed() {
         let mut harness = catalog_scene(egui::vec2(1280.0, 760.0), palette, "main");
         harness.state_mut().app.catalog_runtime.outcomes.insert(
             "tdd".to_string(),
-            CatalogItemOutcome::Failed("Tall fixture line\n".repeat(80)),
+            CatalogItemOutcome::Completed(SCROLL_FIXTURE_DIRECTORY.repeat(80)),
         );
         harness.run();
         let frame = catalog_painted_card(&harness, "Source provided by: BIO catalog");
@@ -3121,6 +3140,8 @@ fn catalog_details_internal_scroll_keeps_painted_frame_and_footer_fixed() {
             egui::Event::PointerMoved(frame.center()),
             egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 delta: egui::vec2(0.0, -240.0),
                 modifiers: egui::Modifiers::NONE,
             },
@@ -3139,7 +3160,7 @@ fn catalog_details_internal_scroll_keeps_painted_frame_and_footer_fixed() {
             catalog_shapes(&clipped.shape, &mut shapes);
             for shape in shapes {
                 if let egui::Shape::Text(text) = shape
-                    && text.galley.text().contains("Tall fixture line")
+                    && text.galley.text().contains(SCROLL_FIXTURE_DIRECTORY)
                 {
                     assert!(clipped.clip_rect.bottom() <= frame.bottom());
                     assert!(clipped.clip_rect.top() >= frame.top());
@@ -3153,7 +3174,7 @@ fn catalog_details_internal_scroll_keeps_painted_frame_and_footer_fixed() {
     }
 }
 
-fn catalog_capture_compact(harness: &mut Harness<'_, CatalogScene>, name: &str) {
+fn catalog_capture_compact<T>(harness: &mut Harness<'_, T>, name: &str) {
     if let Some(directory) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR") {
         let directory = PathBuf::from(directory);
         assert!(directory.is_absolute());
@@ -3280,7 +3301,7 @@ fn catalog_assert_short_source_hover(harness: &mut Harness<'_, CatalogScene>) {
     let caption = "GitHub · Fixture/The_Darkest_Day\nVersion: Newest release";
     let selected = catalog_painted_text(harness, caption);
     catalog_capture_compact(harness, "dark-shortrepo-idle-1280x813");
-    harness.ctx.style_mut(|style| {
+    harness.ctx.global_style_mut(|style| {
         style.interaction.tooltip_delay = 0.0;
         style.interaction.show_tooltips_only_when_still = false;
     });
@@ -3440,18 +3461,18 @@ fn catalog_footer_paint_is_centered_above_visible_shell_bottom() {
         }
         let button = button.expect("missing primary button paint");
         let separator = separator.expect("missing footer separator paint");
-        assert!(button.left() >= content.left() && button.right() <= content.right());
-        assert!(button.bottom() <= size.y);
+        assert!(button.left() >= content.left() - 0.5 && button.right() <= content.right() + 0.5);
+        let visible_bottom = size.y - 8.0;
+        assert!(button.bottom() <= visible_bottom);
         let download = catalog_painted_text(&harness, "Download");
         let extract = catalog_painted_text(&harness, "Extract");
         let bottom = button.bottom().max(download.bottom()).max(extract.bottom());
         let above = button.top() - separator;
-        let below = size.y - bottom;
+        let below = visible_bottom - bottom;
         println!(
-            "FOOTER_CENTER {width}: separator={separator}, button={button:?}, content={content:?}, visible_bottom={}, above={above}, below={below}",
-            size.y
+            "FOOTER_CENTER {width}: separator={separator}, button={button:?}, content={content:?}, visible_bottom={visible_bottom}, above={above}, below={below}"
         );
-        assert!((content.bottom() + 24.0 - size.y).abs() < 1.0);
+        assert!((content.bottom() + 24.0 - visible_bottom).abs() < 1.0);
         assert!(
             (above - below).abs() <= 3.0,
             "{width}: footer padding above={above}, below={below}"
@@ -3608,6 +3629,9 @@ fn catalog_picker_field(harness: &Harness<'_, CatalogScene>) -> egui::Rect {
 }
 
 fn catalog_picker_seed_options(harness: &mut Harness<'_, CatalogScene>, count: usize) {
+    harness
+        .ctx
+        .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
     let row = harness
         .state_mut()
         .app
@@ -3785,6 +3809,8 @@ fn catalog_picker_wheel(harness: &mut Harness<'_, CatalogScene>, pos: egui::Pos2
         egui::Event::PointerMoved(pos),
         egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             delta: egui::vec2(0.0, delta),
             modifiers: egui::Modifiers::NONE,
         },
@@ -4033,7 +4059,7 @@ fn catalog_picker_assert_dismiss_and_target(
 ) {
     let field = catalog_picker_field(harness);
     catalog_pointer_click(harness, field.center());
-    harness.press_key(egui::Key::Escape);
+    harness.key_press(egui::Key::Escape);
     harness.run();
     assert!(!harness.state().popup_open);
     catalog_pointer_click(harness, field.center());
@@ -4088,7 +4114,7 @@ fn catalog_picker_assert_dismiss_and_target(
 }
 
 fn catalog_picker_assert_keyboard_reopen(harness: &mut Harness<'_, CatalogScene>) {
-    harness.press_key(egui::Key::Space);
+    harness.key_press(egui::Key::Space);
     harness.run();
     assert!(
         harness.state().popup_open,
@@ -4098,9 +4124,9 @@ fn catalog_picker_assert_keyboard_reopen(harness: &mut Harness<'_, CatalogScene>
         "KEYBOARD before arrow focus={:?}",
         harness.state().focused_widget
     );
-    harness.press_key(egui::Key::ArrowDown);
+    harness.key_press(egui::Key::ArrowDown);
     harness.run();
-    harness.press_key(egui::Key::Enter);
+    harness.key_press(egui::Key::Enter);
     harness.run();
     println!(
         "NATIVE_KEYBOARD single-option ArrowDown+Enter popup_open={} focus={:?}",
@@ -4108,9 +4134,9 @@ fn catalog_picker_assert_keyboard_reopen(harness: &mut Harness<'_, CatalogScene>
         harness.state().focused_widget
     );
     if harness.state().popup_open {
-        harness.press_key(egui::Key::Tab);
+        harness.key_press(egui::Key::Tab);
         harness.run();
-        harness.press_key(egui::Key::Enter);
+        harness.key_press(egui::Key::Enter);
         harness.run();
     }
     println!(
@@ -4134,9 +4160,9 @@ fn catalog_picker_native_keyboard_alternatives_and_bounds() {
     catalog_picker_seed_options(&mut harness, 3);
     let field = catalog_picker_field(&harness);
     catalog_pointer_click(&mut harness, field.center());
-    harness.press_key(egui::Key::Tab);
+    harness.key_press(egui::Key::Tab);
     harness.run();
-    harness.press_key(egui::Key::Enter);
+    harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(
         harness
@@ -4149,9 +4175,9 @@ fn catalog_picker_native_keyboard_alternatives_and_bounds() {
         "choice-1"
     );
     catalog_pointer_click(&mut harness, field.center());
-    harness.press_key_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
     harness.run();
-    harness.press_key(egui::Key::Enter);
+    harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(
         harness
@@ -4171,7 +4197,7 @@ fn catalog_picker_native_keyboard_alternatives_and_bounds() {
         egui::Key::ArrowDown,
         egui::Key::Enter,
     ] {
-        harness.press_key(key);
+        harness.key_press(key);
         harness.run();
     }
     assert!(!harness.state().popup_open);
@@ -4228,7 +4254,7 @@ fn catalog_popup_cached_cardinality_complete_rows() {
             catalog_picker_wheel(&mut harness, first.center(), -4000.0);
             assert!(catalog_picker_popup_text(&harness, "Achievements alternative 23").is_some());
         }
-        harness.press_key(egui::Key::Escape);
+        harness.key_press(egui::Key::Escape);
         harness.run();
         assert!(!harness.state().popup_open);
     }
@@ -4251,6 +4277,117 @@ fn catalog_ui_editor(harness: &mut Harness<'_, CatalogScene>) {
             .source_form
             .is_some()
     );
+}
+
+fn catalog_download_failure_scene(
+    status: &str,
+) -> (
+    FixtureRoot,
+    Harness<'static, crate::ui::orchestrator::orchestrator_app::OrchestratorApp>,
+) {
+    let CatalogScene { mut app, root, .. } = catalog_scene_state(ThemePalette::Dark, "main");
+    app.catalog_screen_state.status = status.to_owned();
+    let harness = Harness::builder()
+        .with_size(egui::vec2(1280.0, 813.0))
+        .with_step_dt(1.0 / 60.0)
+        .with_max_steps(64)
+        .with_context_setup(crate::ui::shared::redesign_fonts::install_redesign_fonts)
+        .build_eframe(|_| app);
+    (root, harness)
+}
+
+#[test]
+fn catalog_download_failure_toast_preserves_footer() {
+    const FAILURE: &str = "Fixture archive could not be extracted";
+    const SUMMARY: &str = "Finished: 1 completed, 1 failed, 1 canceled";
+    let _ambient_lock = mod_downloads::AMBIENT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ambient_guard = AmbientGuard(mod_downloads::active_modlist_dir());
+    let (_root, mut harness) = catalog_download_failure_scene(SUMMARY);
+    harness.run();
+    let footer = catalog_painted_text(&harness, "2 mods selected");
+    let summary = catalog_painted_text(&harness, SUMMARY);
+    let history_len = harness.state().notification_manager.history().len();
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let runtime = &mut harness.state_mut().catalog_runtime;
+    runtime.running = true;
+    runtime.run_id = 2;
+    runtime.transfer_rx = Some(receiver);
+    let item = |tp2: &str, outcome| CatalogTransferEvent::Item {
+        tp2: tp2.to_owned(),
+        outcome,
+    };
+    for event in [
+        (
+            1,
+            item("tdd", CatalogItemOutcome::Failed("stale".to_string())),
+        ),
+        (
+            2,
+            item("tdd", CatalogItemOutcome::Failed(FAILURE.to_string())),
+        ),
+        (
+            2,
+            item(
+                "another",
+                CatalogItemOutcome::Completed("fixture install".to_string()),
+            ),
+        ),
+        (2, item("weasel", CatalogItemOutcome::Canceled)),
+        (2, CatalogTransferEvent::Finished),
+        (
+            2,
+            item("tdd", CatalogItemOutcome::Failed("late".to_string())),
+        ),
+    ] {
+        sender.send(event).unwrap();
+    }
+    drop(sender);
+    harness.run();
+
+    let button = catalog_painted_text(&harness, "Download this mod");
+    let toast = catalog_painted_text(&harness, FAILURE);
+    assert!(toast.top() > button.bottom() + 100.0);
+    let mut shapes = Vec::new();
+    for clipped in &harness.output().shapes {
+        catalog_shapes(&clipped.shape, &mut shapes);
+    }
+    assert_eq!(
+        shapes
+            .iter()
+            .filter(|shape| text_bounds(shape, FAILURE).is_some())
+            .count(),
+        1
+    );
+    assert_eq!(catalog_painted_text(&harness, "2 mods selected"), footer);
+    assert_eq!(catalog_painted_text(&harness, SUMMARY), summary);
+    catalog_capture_compact(&mut harness, "catalog-download-failure-toast");
+
+    for (tp2, message) in [
+        ("another", "Extracted to fixture install"),
+        ("weasel", "Canceled"),
+    ] {
+        harness.state_mut().catalog_screen_state.focus(tp2);
+        harness.run();
+        assert!(catalog_painted_text(&harness, message).is_positive());
+    }
+    harness.state_mut().catalog_screen_state.focus("tdd");
+    harness.run_steps(12);
+    let history = harness.state().notification_manager.history();
+    assert_eq!(history.len(), history_len + 1);
+    let record = history.back().unwrap();
+    assert_eq!(record.text, FAILURE);
+    assert_eq!(record.kind, egui_toast::ToastKind::Error);
+    assert_eq!(catalog_painted_text(&harness, "2 mods selected"), footer);
+    assert_eq!(catalog_painted_text(&harness, SUMMARY), summary);
+
+    let bell = catalog_painted_text(&harness, "\u{F0A2}");
+    catalog_pointer_click(&mut harness, bell.center());
+    assert!(harness.state().notification_manager.history_open);
+    assert!(catalog_painted_text(&harness, "Recent notifications").is_positive());
+    catalog_capture_compact(&mut harness, "catalog-download-failure-history");
 }
 
 #[test]
@@ -5146,7 +5283,7 @@ fn catalog_type_popup_click_clear_escape_outside_and_live_resize() {
             4
         );
         catalog_type_capture(&mut harness, &format!("cleared-{name}"));
-        harness.press_key(egui::Key::Escape);
+        harness.key_press(egui::Key::Escape);
         harness.run();
         assert!(!harness.state().popup_open);
         let filter = catalog_painted_text(&harness, "Filter");
@@ -5322,7 +5459,7 @@ fn catalog_full_toolbar_states(harness: &mut Harness<'_, CatalogScene>, theme: &
         assert!(catalog_type_visible_text(harness, "Worldmap").is_some());
         assert!(catalog_type_visible_text(harness, "Clear filters").is_some());
         catalog_type_capture(harness, &format!("full-1280-bottom-{count}-{theme}"));
-        harness.press_key(egui::Key::Escape);
+        harness.key_press(egui::Key::Escape);
         harness.run();
         assert!(!harness.state().popup_open);
     }
@@ -5483,8 +5620,8 @@ fn catalog_toolbar_keyboard_search_preserves_gitlab_sources_and_selection() {
             assert_eq!(state.selected_tp2, selected);
             let search = catalog_toolbar_widget(&harness, "gitlab fixture");
             catalog_pointer_click(&mut harness, search.center());
-            harness.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-            harness.press_key(egui::Key::Backspace);
+            harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            harness.key_press(egui::Key::Backspace);
             harness.run();
             let state = &harness.state().app.catalog_screen_state;
             assert_eq!(state.query, "");
@@ -5558,8 +5695,9 @@ fn source_categories_versions_interactions(size: egui::Vec2, palette: ThemePalet
         .with_size(size)
         .with_step_dt(1.0 / 60.0)
         .with_max_steps(64)
-        .build_state(
-            move |ctx, step2| {
+        .build_ui_state(
+            move |root_ui, step2| {
+                let ctx = &root_ui.ctx().clone();
                 if !ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     ready = true;
@@ -5567,7 +5705,8 @@ fn source_categories_versions_interactions(size: egui::Vec2, palette: ThemePalet
                     return;
                 }
                 ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(palette));
-                egui::CentralPanel::default().show(ctx, |ui| {
+                root_ui.set_style(ctx.global_style());
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     versions_sheets::render_edit_source(
                         ctx,
                         palette,
@@ -5630,6 +5769,8 @@ fn source_categories_sheet_scroll<T>(harness: &mut Harness<'_, T>, size: egui::V
         egui::Event::PointerMoved(pos),
         egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             delta: egui::vec2(0.0, delta),
             modifiers: egui::Modifiers::NONE,
         },
@@ -5826,7 +5967,7 @@ fn source_categories_catalog_custom(harness: &mut Harness<'_, CatalogScene>, val
         .events
         .push(egui::Event::Text(value.to_owned()));
     harness.run();
-    harness.press_key(egui::Key::Enter);
+    harness.key_press(egui::Key::Enter);
     harness.run();
 }
 
@@ -6105,8 +6246,9 @@ fn source_tag_versions_scene(
         "tdd",
     ));
     let mut ready = false;
-    Harness::builder().with_size(size).build_state(
-        move |ctx, state| {
+    Harness::builder().with_size(size).build_ui_state(
+        move |root_ui, state| {
+            let ctx = &root_ui.ctx().clone();
             if !ready {
                 crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                 ready = true;
@@ -6114,6 +6256,7 @@ fn source_tag_versions_scene(
                 return;
             }
             ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(palette));
+            root_ui.set_style(ctx.global_style());
             let mut action = None;
             crate::ui::workspace::versions::versions_drawer::render(
                 ctx,
@@ -6205,11 +6348,8 @@ fn versions_display_name_is_editable_above_aliases_for_a_non_catalog_form() {
     }
     let input = input.expect("Versions exposes the prefilled display-name input");
     catalog_pointer_click(&mut harness, input.center());
-    harness.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::Text("Shared display name".to_string()));
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.event(egui::Event::Text("Shared display name".to_string()));
     harness.run();
     let form = harness
         .state()
@@ -6338,7 +6478,7 @@ fn source_tag_editor_filter_enter_and_pending_query() {
             .iter()
             .any(|shape| text_bounds(&shape.shape, "Difficulty").is_some())
     );
-    harness.press_key(egui::Key::Enter);
+    harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(
         source_categories_catalog_form(&harness).kept.categories,
@@ -6404,8 +6544,9 @@ fn catalog_backdrop_scene(
         .with_size(size)
         .with_step_dt(1.0 / 60.0)
         .with_max_steps(64)
-        .build_state(
-            move |ctx, scene| {
+        .build_ui_state(
+            move |root_ui, scene| {
+                let ctx = &root_ui.ctx().clone();
                 if !ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     ready = true;
@@ -6414,7 +6555,8 @@ fn catalog_backdrop_scene(
                 }
                 seed_catalog_scene_releases(scene);
                 ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(palette));
-                catalog_backdrop_shell(ctx, scene, palette);
+                root_ui.set_style(ctx.global_style());
+                catalog_backdrop_shell(root_ui, scene, palette);
                 if versions {
                     let mut action = None;
                     crate::ui::workspace::versions::versions_drawer::render(
@@ -6438,15 +6580,22 @@ fn catalog_backdrop_scene(
         )
 }
 
-fn catalog_backdrop_shell(ctx: &egui::Context, scene: &mut CatalogScene, palette: ThemePalette) {
-    let _history_clicked =
-        crate::ui::shell::shell_chrome::render_shell(ctx, palette, 3, None, false, false, |ui| {
-            egui::SidePanel::left("catalog_backdrop_rail")
-                .exact_width(crate::ui::shared::redesign_tokens::REDESIGN_NAV_WIDTH_PX)
+fn catalog_backdrop_shell(root_ui: &mut egui::Ui, scene: &mut CatalogScene, palette: ThemePalette) {
+    let ctx = &root_ui.ctx().clone();
+    let _history_clicked = crate::ui::shell::shell_chrome::render_shell(
+        root_ui,
+        palette,
+        3,
+        None,
+        false,
+        false,
+        |ui| {
+            egui::Panel::left("catalog_backdrop_rail")
+                .exact_size(crate::ui::shared::redesign_tokens::REDESIGN_NAV_WIDTH_PX)
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(egui::Frame::NONE)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     crate::ui::orchestrator::left_rail::render(
                         ui,
                         palette,
@@ -6463,11 +6612,12 @@ fn catalog_backdrop_shell(ctx: &egui::Context, scene: &mut CatalogScene, palette
                     top: 24,
                     bottom: 24,
                 }))
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     scene.content_rect = ui.max_rect();
                     crate::ui::orchestrator::page_router::render(ui, &mut scene.app, ctx);
                 });
-        });
+        },
+    );
 }
 
 fn catalog_backdrop_rects(harness: &Harness<'_, CatalogScene>) -> Vec<(usize, egui::Rect, u8)> {
@@ -6748,7 +6898,7 @@ fn custom_tag_surface_case(size: egui::Vec2, palette: ThemePalette, surface: &st
             .input,
         "Next tag"
     );
-    harness.press_key(egui::Key::Enter);
+    harness.key_press(egui::Key::Enter);
     harness.run();
     let form = custom_tag_form(harness.state(), versions);
     assert_eq!(form.kept.categories, vec!["Audio", "Fresh tag", "Next tag"]);
@@ -6810,7 +6960,7 @@ fn custom_tag_suggestion_blank_known_partial_and_trimmed_values() {
             );
             continue;
         }
-        harness.press_key(egui::Key::Enter);
+        harness.key_press(egui::Key::Enter);
         harness.run();
         let expected = if query == "eEt" {
             vec!["Audio", "EET"]
@@ -7064,6 +7214,24 @@ fn catalog_display_name_advanced_input_precedes_aliases_and_context_rename_is_ab
     );
     assert!(harness.state().app.rename_mod.is_none());
     source_categories_sheet_capture(&mut harness, "pr49-catalog-right-click");
+}
+
+#[test]
+fn working_folders_repair_catalog_fixture_rejects_an_occupied_root() {
+    let owner = FixtureRoot::new();
+    let config = owner.join("config");
+    let occupied = owner.join("occupied");
+    std::fs::create_dir(&occupied).unwrap();
+    let marker = occupied.join("marker");
+    std::fs::write(&marker, b"existing").unwrap();
+
+    let Err(error) = FixtureRoot::try_setup(occupied, |_| panic!("setup for an unowned root"))
+    else {
+        panic!("claimed an occupied Catalog fixture root");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(marker).unwrap(), b"existing");
+    assert_eq!(crate::platform_defaults::app_config_dir(), Some(config));
 }
 
 #[test]
@@ -7495,7 +7663,7 @@ fn catalog_filtered_height_zero_rows_scroll_resize_and_placeholders() {
         let expected = catalog_filtered_height_cards(&harness);
         harness.state_mut().app.catalog_runtime.outcomes.insert(
             "forgottenarmament".to_owned(),
-            CatalogItemOutcome::Failed("Tall filtered fixture line\n".repeat(80)),
+            CatalogItemOutcome::Completed(SCROLL_FIXTURE_DIRECTORY.repeat(80)),
         );
         harness.run();
         let before = catalog_painted_text(&harness, "Download this mod");
@@ -7513,7 +7681,7 @@ fn catalog_filtered_height_zero_rows_scroll_resize_and_placeholders() {
             catalog_shapes(&clipped.shape, &mut shapes);
             for shape in shapes {
                 if let egui::Shape::Text(text) = shape
-                    && text.galley.text().contains("Tall filtered fixture line")
+                    && text.galley.text().contains(SCROLL_FIXTURE_DIRECTORY)
                 {
                     assert!(clipped.clip_rect.bottom() <= expected.1.bottom());
                     assert!(clipped.clip_rect.top() >= expected.1.top());

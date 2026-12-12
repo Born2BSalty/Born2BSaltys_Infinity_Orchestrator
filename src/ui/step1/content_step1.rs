@@ -19,7 +19,8 @@ use crate::ui::step1::service_step1::{sync_install_mode, sync_weidu_log_mode};
 pub fn render_game_selection_content(ui: &mut egui::Ui, s: &mut Step1State) {
     section_title(ui, "Game Selection");
     ui.horizontal(|ui| {
-        ui.label("Game Install")
+        let label = ui
+            .label("Game Install")
             .on_hover_text(tt::STEP1_GAME_INSTALL);
         egui::ComboBox::from_id_salt("game_install")
             .selected_text(&s.game_install)
@@ -27,71 +28,85 @@ pub fn render_game_selection_content(ui: &mut egui::Ui, s: &mut Step1State) {
                 ui.selectable_value(&mut s.game_install, "BGEE".to_string(), "BGEE");
                 ui.selectable_value(&mut s.game_install, "BG2EE".to_string(), "BG2EE");
                 ui.selectable_value(&mut s.game_install, "EET".to_string(), "EET");
-            });
+            })
+            .response
+            .labelled_by(label.id);
 
         ui.add_space(12.0);
-        ui.label("Language");
+        let label = ui.label("Language");
         egui::ComboBox::from_id_salt("install_language")
             .selected_text(installation_language_label(&s.language))
             .show_ui(ui, |ui| {
                 for (value, label) in INSTALLATION_LANGUAGES {
                     ui.selectable_value(&mut s.language, value.to_string(), *label);
                 }
-            });
+            })
+            .response
+            .labelled_by(label.id);
     });
 }
 
 pub fn render_advanced_options_content(ui: &mut egui::Ui, s: &mut Step1State, dev_mode: bool) {
     section_title(ui, "Advanced Options");
     ui.horizontal(|ui| {
-        ui.checkbox(&mut s.custom_scan_depth, "Custom scan depth")
+        let label = ui
+            .checkbox(&mut s.custom_scan_depth, "Custom scan depth")
             .on_hover_text(tt::STEP1_CUSTOM_SCAN_DEPTH);
         ui.add_enabled(
             s.custom_scan_depth,
             egui::DragValue::new(&mut s.depth).range(1..=10),
-        );
+        )
+        .labelled_by(label.id);
     });
     ui.horizontal(|ui| {
-        ui.checkbox(
-            &mut s.timeout_per_mod_enabled,
-            "Mod install timeout (off = 3600s default)",
-        )
-        .on_hover_text(tt::STEP1_TIMEOUT_PER_MOD);
+        let label = ui
+            .checkbox(
+                &mut s.timeout_per_mod_enabled,
+                "Mod install timeout (off = 3600s default)",
+            )
+            .on_hover_text(tt::STEP1_TIMEOUT_PER_MOD);
         ui.add_enabled(
             s.timeout_per_mod_enabled,
             egui::DragValue::new(&mut s.timeout).range(30..=86400),
-        );
+        )
+        .labelled_by(label.id);
     });
     ui.horizontal(|ui| {
-        ui.checkbox(
-            &mut s.auto_answer_initial_delay_enabled,
-            "Auto-answer initial delay (ms)",
-        )
-        .on_hover_text(tt::STEP1_AUTO_ANSWER_INITIAL_DELAY);
+        let label = ui
+            .checkbox(
+                &mut s.auto_answer_initial_delay_enabled,
+                "Auto-answer initial delay (ms)",
+            )
+            .on_hover_text(tt::STEP1_AUTO_ANSWER_INITIAL_DELAY);
         ui.add_enabled(
             s.auto_answer_initial_delay_enabled,
             egui::DragValue::new(&mut s.auto_answer_initial_delay_ms).range(500..=15000),
-        );
+        )
+        .labelled_by(label.id);
     });
     ui.horizontal(|ui| {
-        ui.checkbox(
-            &mut s.auto_answer_post_send_delay_enabled,
-            "Auto-answer post-send delay (ms)",
-        )
-        .on_hover_text(tt::STEP1_AUTO_ANSWER_POST_SEND_DELAY);
+        let label = ui
+            .checkbox(
+                &mut s.auto_answer_post_send_delay_enabled,
+                "Auto-answer post-send delay (ms)",
+            )
+            .on_hover_text(tt::STEP1_AUTO_ANSWER_POST_SEND_DELAY);
         ui.add_enabled(
             s.auto_answer_post_send_delay_enabled,
             egui::DragValue::new(&mut s.auto_answer_post_send_delay_ms).range(500..=15000),
-        );
+        )
+        .labelled_by(label.id);
     });
     if dev_mode {
         ui.horizontal(|ui| {
-            ui.checkbox(&mut s.tick_dev_enabled, "Tick (dev)")
+            let label = ui
+                .checkbox(&mut s.tick_dev_enabled, "Tick (dev)")
                 .on_hover_text(tt::STEP1_TICK_DEV);
             ui.add_enabled(
                 s.tick_dev_enabled,
                 egui::DragValue::new(&mut s.tick).range(50..=5000),
-            );
+            )
+            .labelled_by(label.id);
         });
     }
 }

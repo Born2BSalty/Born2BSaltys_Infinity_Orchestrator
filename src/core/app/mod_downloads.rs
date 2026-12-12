@@ -1785,12 +1785,12 @@ pub(crate) fn preferred_pkg_for_current_platform(source: &ModDownloadSource) -> 
     }
 }
 
-pub(crate) fn parse_dropbox_url(url: &str) -> Option<ureq::RequestUrl> {
-    let parsed = ureq::get(url.trim()).request_url().ok()?;
+pub(crate) fn parse_dropbox_url(url: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
     (matches!(parsed.scheme(), "http" | "https")
         && matches!(
-            parsed.host(),
-            "dropbox.com" | "www.dropbox.com" | "dl.dropboxusercontent.com"
+            parsed.host_str(),
+            Some("dropbox.com" | "www.dropbox.com" | "dl.dropboxusercontent.com")
         ))
     .then_some(parsed)
 }
@@ -1798,7 +1798,7 @@ pub(crate) fn parse_dropbox_url(url: &str) -> Option<ureq::RequestUrl> {
 pub(crate) fn is_direct_archive_url(url: &str) -> bool {
     let lower = parse_dropbox_url(url)
         .as_ref()
-        .map_or_else(|| url.trim(), ureq::RequestUrl::path)
+        .map_or_else(|| url.trim(), url::Url::path)
         .to_ascii_lowercase();
     [
         ".zip", ".7z", ".rar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz",
@@ -2511,9 +2511,7 @@ const fn repository_hex_digit(value: u8) -> Option<u8> {
 
 fn is_gitlab_repository_url(value: &str) -> bool {
     value.contains("://")
-        && ureq::get(value)
-            .request_url()
-            .is_ok_and(|url| url.as_url().host_str() == Some("gitlab.com"))
+        && url::Url::parse(value).is_ok_and(|url| url.host_str() == Some("gitlab.com"))
 }
 
 fn source_repository_error(source: &ModDownloadSource) -> Option<&'static str> {

@@ -26,10 +26,11 @@ pub(crate) fn fetch_github_forks(repo: &str) -> Result<Vec<Step2DiscoveredFork>,
     if repo.split('/').count() != 2 {
         return Err(format!("GitHub repo must be owner/repo: {repo}"));
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(20))
-        .build();
+    let agent = crate::app::http_agent_config()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(Duration::from_secs(20)))
+        .build()
+        .new_agent();
     let url = format!("https://api.github.com/repos/{repo}/forks?per_page=100");
     let forks =
         super::app_step2_update_github_http::github_api_get_json::<Vec<GitHubFork>>(&agent, &url)?;

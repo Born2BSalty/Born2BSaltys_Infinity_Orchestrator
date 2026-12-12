@@ -505,9 +505,8 @@ mod tests {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
             let path =
                 std::env::temp_dir().join(format!("bio_logimport_test_{}_{n}", std::process::id()));
-            let root = Self { path };
-            std::fs::create_dir_all(&root.path).expect("create temp root");
-            root
+            std::fs::create_dir(&path).expect("create temp root");
+            Self { path }
         }
 
         fn write_log(&self, name: &str, text: &str) -> PathBuf {
@@ -835,13 +834,17 @@ mod tests {
 
     fn toasts_on_screen(app: &mut OrchestratorApp, ctx: &egui::Context) -> Vec<String> {
         crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            app.notification_manager
-                .show(ctx, crate::ui::shared::redesign_tokens::ThemePalette::Dark);
-        });
+        ctx.run_ui(egui::RawInput::default(), |root_ui| {
+            app.notification_manager.show(
+                root_ui,
+                crate::ui::shared::redesign_tokens::ThemePalette::Dark,
+            );
+        })
+        .drop_without_applying_deltas();
         let id = crate::ui::orchestrator::widgets::notification::toasts_id();
-        ctx.data_mut(|d| d.get_temp::<Vec<egui_toast::Toast>>(id))
+        ctx.data_mut(|d| d.get_temp::<(Vec<egui_toast::Toast>, bool)>(id))
             .unwrap_or_default()
+            .0
             .iter()
             .map(|toast| toast.text.text().to_string())
             .collect()

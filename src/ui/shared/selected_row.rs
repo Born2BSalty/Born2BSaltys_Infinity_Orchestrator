@@ -43,13 +43,14 @@ mod tests {
     fn painted_rect_fills(palette: ThemePalette, selected: bool) -> (Vec<egui::Color32>, bool) {
         let ctx = egui::Context::default();
         let mut fill_leaked = false;
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
+            egui::CentralPanel::default().show(root_ui, |ui| {
                 let before = ui.visuals().selection.bg_fill;
                 let _ = selectable_row(ui, palette, selected, "row");
                 fill_leaked = ui.visuals().selection.bg_fill != before;
             });
         });
+        output.textures_delta.clear();
         let fills = output
             .shapes
             .iter()

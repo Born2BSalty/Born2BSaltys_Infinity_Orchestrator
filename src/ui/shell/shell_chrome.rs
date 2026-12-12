@@ -16,7 +16,7 @@ use crate::ui::shell::shell_titlebar;
 
 #[must_use]
 pub fn render_shell<F: FnOnce(&mut egui::Ui)>(
-    ctx: &egui::Context,
+    root_ui: &mut egui::Ui,
     palette: ThemePalette,
     modlist_count: usize,
     running_install: Option<&RunningInstallStatus>,
@@ -24,24 +24,27 @@ pub fn render_shell<F: FnOnce(&mut egui::Ui)>(
     history_open: bool,
     body: F,
 ) -> bool {
+    let ctx = &root_ui.ctx().clone();
     let bg_painter = ctx.layer_painter(egui::LayerId::background());
-    paint_dot_background(&bg_painter, ctx.screen_rect(), palette);
+    paint_dot_background(&bg_painter, ctx.viewport_rect(), palette);
 
     #[cfg(not(target_os = "windows"))]
-    egui::TopBottomPanel::top("redesign_titlebar")
-        .exact_height(REDESIGN_TITLEBAR_HEIGHT_PX)
+    egui::Panel::top("redesign_titlebar")
+        .exact_size(REDESIGN_TITLEBAR_HEIGHT_PX)
+        .resizable(false)
         .show_separator_line(false)
         .frame(egui::Frame::NONE)
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             shell_titlebar::render(ui, palette);
         });
 
     let mut history_clicked = false;
-    egui::TopBottomPanel::bottom("redesign_statusbar")
-        .exact_height(REDESIGN_STATUSBAR_HEIGHT_PX)
+    egui::Panel::bottom("redesign_statusbar")
+        .exact_size(REDESIGN_STATUSBAR_HEIGHT_PX)
+        .resizable(false)
         .show_separator_line(false)
         .frame(egui::Frame::NONE)
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             if shell_statusbar::render(
                 ui,
                 palette,
@@ -56,7 +59,7 @@ pub fn render_shell<F: FnOnce(&mut egui::Ui)>(
 
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(redesign_page_bg(palette)))
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             body(ui);
         });
 
@@ -67,8 +70,8 @@ pub fn render_shell<F: FnOnce(&mut egui::Ui)>(
 }
 
 fn paint_window_border(ctx: &egui::Context, palette: ThemePalette) {
-    let screen = ctx.screen_rect();
-    egui::Area::new(egui::Id::new("redesign_window_border"))
+    let screen = ctx.viewport_rect();
+    egui::Area::new(egui::Id::unique("redesign_window_border"))
         .order(egui::Order::Foreground)
         .interactable(false)
         .fixed_pos(screen.min)
@@ -85,7 +88,7 @@ fn paint_window_border(ctx: &egui::Context, palette: ThemePalette) {
 
 #[cfg(not(target_os = "windows"))]
 fn paint_resize_handles(ctx: &egui::Context) {
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let edge = 4.0;
     let corner = 8.0;
 
@@ -154,7 +157,7 @@ fn paint_resize_handles(ctx: &egui::Context) {
     ];
 
     for (i, (rect, direction, cursor)) in zones.iter().enumerate() {
-        egui::Area::new(egui::Id::new(("redesign_resize", i)))
+        egui::Area::new(egui::Id::unique(("redesign_resize", i)))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.min)
             .interactable(true)
@@ -211,7 +214,7 @@ mod native_window_tests {
                         }],
                         vec![egui::Event::PointerMoved(pos + egui::vec2(12.0, 12.0))],
                     ] {
-                        let output = ctx.run(
+                        let mut output = ctx.run_ui(
                             egui::RawInput {
                                 screen_rect: Some(egui::Rect::from_min_size(
                                     egui::Pos2::ZERO,
@@ -220,13 +223,22 @@ mod native_window_tests {
                                 events,
                                 ..Default::default()
                             },
-                            |ctx| {
-                                assert!(!render_shell(ctx, palette, 3, None, false, false, |ui| {
-                                    body_rect = ui.max_rect();
-                                    ui.label("Client content");
-                                }));
+                            |root_ui| {
+                                assert!(!render_shell(
+                                    root_ui,
+                                    palette,
+                                    3,
+                                    None,
+                                    false,
+                                    false,
+                                    |ui| {
+                                        body_rect = ui.max_rect();
+                                        ui.label("Client content");
+                                    }
+                                ));
                             },
                         );
+                        output.textures_delta.clear();
                         assert!(body_rect.top().abs() < 0.01);
                         assert!((body_rect.width() - size.x).abs() < 0.01);
                         assert!(
@@ -260,6 +272,32 @@ mod native_window_tests {
         }
     }
 
+    struct ShellFixture {
+        palette: ThemePalette,
+        step1: crate::app::state::Step1State,
+    }
+
+    impl eframe::App for ShellFixture {
+        fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+            let _ = render_shell(root_ui, self.palette, 3, None, false, false, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    crate::ui::step1::content_step1::render_game_selection_content(
+                        ui,
+                        &mut self.step1,
+                    );
+                    ui.add_space(20.0);
+                    crate::ui::step1::content_step1::render_advanced_options_content(
+                        ui,
+                        &mut self.step1,
+                        false,
+                    );
+                    ui.add_space(20.0);
+                    crate::ui::step1::content_step1::render_flags_content(ui, &mut self.step1);
+                });
+            });
+        }
+    }
+
     #[test]
     fn native_window_shell_palette_snapshots() {
         let Some(directory) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR") else {
@@ -279,28 +317,17 @@ mod native_window_tests {
                 ("minimum", egui::vec2(1024.0, 700.0)),
                 ("normal", egui::vec2(1280.0, 820.0)),
             ] {
-                let mut fonts_installed = false;
-                let mut harness = egui_kittest::Harness::builder().with_size(size).build_state(
-                    move |ctx, state| {
-                        if !fonts_installed {
-                            crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
-                            fonts_installed = true;
-                            ctx.request_repaint();
-                            return;
+                let mut harness = egui_kittest::Harness::builder()
+                    .with_size(size)
+                    .build_eframe(|cc| {
+                        crate::ui::shared::redesign_fonts::install_redesign_fonts(&cc.egui_ctx);
+                        cc.egui_ctx
+                            .set_visuals(crate::ui::shared::redesign_visuals::build_for(palette));
+                        ShellFixture {
+                            palette,
+                            step1: crate::app::state::Step1State::default(),
                         }
-                        ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(palette));
-                        let _ = render_shell(ctx, palette, 3, None, false, false, |ui| {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                crate::ui::step1::content_step1::render_game_selection_content(ui, state);
-                                ui.add_space(20.0);
-                                crate::ui::step1::content_step1::render_advanced_options_content(ui, state, false);
-                                ui.add_space(20.0);
-                                crate::ui::step1::content_step1::render_flags_content(ui, state);
-                            });
-                        });
-                    },
-                    crate::app::state::Step1State::default(),
-                );
+                    });
                 harness.run();
                 for expected in [
                     "Game Selection",

@@ -242,8 +242,9 @@ fn scene(
         .with_size(size)
         .with_step_dt(1.0 / 60.0)
         .with_max_steps(64)
-        .build_state(
-            move |ctx, scene| {
+        .build_ui_state(
+            move |root_ui, scene| {
+                let ctx = &root_ui.ctx().clone();
                 if !fonts_ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     fonts_ready = true;
@@ -253,7 +254,8 @@ fn scene(
                 ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
                     scene.palette,
                 ));
-                egui::CentralPanel::default().show(ctx, |ui| {
+                root_ui.set_style(ctx.global_style());
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     ui.heading("Step 2 — Scan and Select");
                     let rect = ui.available_rect_before_wrap();
                     let mods = if scene.state.step2.active_game_tab == "BG2EE" {
@@ -305,7 +307,7 @@ fn click(harness: &mut Harness<'_, Scene>, label: &str) {
 
 fn expansion_id(state: &WizardState) -> egui::Id {
     let mods = &state.step2.bgee_mods;
-    egui::Id::new((
+    egui::Id::unique((
         "mod_header",
         state.step2.collapse_epoch,
         &mods[0].tp_file,
@@ -399,6 +401,8 @@ fn wheel(harness: &mut Harness<'_, Scene>, pos: egui::Pos2) {
         egui::Event::PointerMoved(pos),
         egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             delta: egui::vec2(0.0, -90.0),
             modifiers: egui::Modifiers::NONE,
         },

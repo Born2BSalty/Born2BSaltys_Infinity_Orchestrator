@@ -1,6 +1,9 @@
 use super::*;
 use crate::settings::redesign_fields::UiLanguage;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 
 struct LanguageScanFixture(std::path::PathBuf);
 
@@ -116,17 +119,13 @@ fn combination_red_settings_click_home_resume_uses_memory_language() {
     }
 }
 
-fn general_combos<'h>(
-    harness: &'h Harness<'_, OrchestratorApp>,
-) -> Vec<egui_kittest::kittest::Node<'h>> {
+fn general_combos<'h>(harness: &'h Harness<'_, OrchestratorApp>) -> Vec<egui_kittest::Node<'h>> {
     harness
         .query_all_by_role(egui::accesskit::Role::ComboBox)
         .collect()
 }
 
-fn language_combo<'h>(
-    harness: &'h Harness<'_, OrchestratorApp>,
-) -> egui_kittest::kittest::Node<'h> {
+fn language_combo<'h>(harness: &'h Harness<'_, OrchestratorApp>) -> egui_kittest::Node<'h> {
     general_combos(harness)
         .into_iter()
         .next()
@@ -135,9 +134,10 @@ fn language_combo<'h>(
 
 fn display_mod_names_toggle<'h>(
     harness: &'h Harness<'_, OrchestratorApp>,
-) -> egui_kittest::kittest::Node<'h> {
+) -> egui_kittest::Node<'h> {
     let label = harness
         .get_by_label(DISPLAY_MOD_NAMES_LABEL)
+        .accesskit_node()
         .bounding_box()
         .unwrap();
     harness
@@ -206,8 +206,9 @@ fn scene_with_size(
     Harness::builder()
         .with_size(size)
         .with_max_steps(12)
-        .build_state(
-            move |ctx, app| {
+        .build_ui_state(
+            move |root_ui, app| {
+                let ctx = &root_ui.ctx().clone();
                 if !fonts_ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     fonts_ready = true;
@@ -217,7 +218,8 @@ fn scene_with_size(
                 ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
                     app.theme_palette,
                 ));
-                egui::CentralPanel::default().show(ctx, |ui| render(ui, app));
+                root_ui.set_style(ctx.global_style());
+                egui::CentralPanel::default().show(root_ui, |ui| render(ui, app));
             },
             app,
         )
@@ -381,8 +383,12 @@ fn general_hints_are_one_line_left_of_their_control() {
             (LANGUAGE_HINT, language_combo(&harness)),
             (DISPLAY_MOD_NAMES_HINT, display_mod_names_toggle(&harness)),
         ] {
-            let control = control.bounding_box().unwrap();
-            let hint = harness.get_by_label(hint_text).bounding_box().unwrap();
+            let control = control.accesskit_node().bounding_box().unwrap();
+            let hint = harness
+                .get_by_label(hint_text)
+                .accesskit_node()
+                .bounding_box()
+                .unwrap();
             assert!(
                 hint.y1 - hint.y0 < 20.0,
                 "hint wraps past one line: {hint:?}"
@@ -411,15 +417,16 @@ fn mod_language_general_settings_page_english_german_english_round_trip() {
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1280.0, 820.0))
         .with_max_steps(12)
-        .build_state(
-            move |ctx, app| {
+        .build_ui_state(
+            move |root_ui, app| {
+                let ctx = &root_ui.ctx().clone();
                 if !fonts_ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     fonts_ready = true;
                     ctx.request_repaint();
                     return;
                 }
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     crate::ui::settings::page_settings::render(ui, app, ctx);
                 });
             },
@@ -452,15 +459,16 @@ fn language_resume_scene(app: OrchestratorApp) -> Harness<'static, OrchestratorA
     Harness::builder()
         .with_size(egui::vec2(1280.0, 820.0))
         .with_max_steps(12)
-        .build_state(
-            move |ctx, app| {
+        .build_ui_state(
+            move |root_ui, app| {
+                let ctx = &root_ui.ctx().clone();
                 if !fonts_ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     fonts_ready = true;
                     ctx.request_repaint();
                     return;
                 }
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     if matches!(
                         app.nav,
                         crate::ui::orchestrator::nav_destination::NavDestination::Settings

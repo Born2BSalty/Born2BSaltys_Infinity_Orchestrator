@@ -47,7 +47,7 @@ pub fn render(
         ),
     );
 
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
         ui.set_clip_rect(content_rect);
         ui.vertical(|ui| {
             render_brand_row(ui, palette);
@@ -132,9 +132,12 @@ fn render_brand_row(ui: &mut egui::Ui, palette: ThemePalette) {
 
     let target_px = brand_mark_size * ui.ctx().pixels_per_point();
     let tex = brand_mark::texture(ui.ctx(), brand_mark::pixels_for(target_px));
-    egui::Image::new(egui::load::SizedTexture::new(tex.id(), tex.size_vec2()))
-        .corner_radius(egui::CornerRadius::same(REDESIGN_BORDER_RADIUS_U8))
-        .paint_at(ui, mark_square);
+    egui::Image::new(egui::load::SizedTexture::new(
+        tex.id(),
+        tex.resolution_vec2(),
+    ))
+    .corner_radius(egui::CornerRadius::same(REDESIGN_BORDER_RADIUS_U8))
+    .paint_at(ui, mark_square);
 
     painter.rect_stroke(
         mark_square,

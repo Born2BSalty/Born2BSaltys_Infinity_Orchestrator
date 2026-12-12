@@ -36,25 +36,27 @@ pub(crate) type RemoteFileProbe<'a> = &'a dyn Fn(&str) -> Result<RemoteFileFacts
 
 const PROBE_USER_AGENT: &str = "BIO-update-check";
 
-fn header_value(response: &ureq::Response, name: &str) -> Option<String> {
-    response
-        .header(name)
+fn header_value(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
+    crate::app::http_header(response.headers(), name)
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
 }
 
-fn content_length(response: &ureq::Response) -> Option<u64> {
+fn content_length(response: &ureq::http::Response<ureq::Body>) -> Option<u64> {
     header_value(response, "Content-Length").and_then(|value| value.parse().ok())
 }
 
-fn content_range_total(response: &ureq::Response) -> Option<u64> {
+fn content_range_total(response: &ureq::http::Response<ureq::Body>) -> Option<u64> {
     header_value(response, "Content-Range")
         .and_then(|value| value.rsplit('/').next().map(str::trim).map(str::to_string))
         .and_then(|total| total.parse().ok())
 }
 
-fn facts_from(response: &ureq::Response, size: Option<u64>) -> Result<RemoteFileFacts, String> {
+fn facts_from(
+    response: &ureq::http::Response<ureq::Body>,
+    size: Option<u64>,
+) -> Result<RemoteFileFacts, String> {
     let facts = RemoteFileFacts {
         size,
         last_modified: header_value(response, "Last-Modified"),
@@ -67,34 +69,40 @@ fn facts_from(response: &ureq::Response, size: Option<u64>) -> Result<RemoteFile
 }
 
 pub(super) fn probe_remote_file(agent: &ureq::Agent, url: &str) -> Result<RemoteFileFacts, String> {
-    if let Ok(response) = agent.head(url).set("User-Agent", PROBE_USER_AGENT).call()
-        && (200..300).contains(&response.status())
+    let head = crate::app::http_archive_request(url, |uri| agent.head(uri))
+        .map_err(|err| err.to_string())?;
+    if let Ok(response) = head.header("User-Agent", PROBE_USER_AGENT).call()
+        && response.status().is_success()
     {
         let facts = facts_from(&response, content_length(&response));
         if facts.is_ok() || parse_dropbox_url(url).is_none() {
             return facts;
         }
     }
-    match agent
-        .get(url)
-        .set("User-Agent", PROBE_USER_AGENT)
-        .set("Range", "bytes=0-0")
+    let get = crate::app::http_archive_request(url, |uri| agent.get(uri))
+        .map_err(|err| err.to_string())?;
+    match get
+        .header("User-Agent", PROBE_USER_AGENT)
+        .header("Range", "bytes=0-0")
+        .config()
+        .accept_encoding("")
+        .build()
         .call()
     {
-        Ok(response) => match response.status() {
+        Ok(response) => match response.status().as_u16() {
             206 => facts_from(&response, content_range_total(&response)),
             200 => facts_from(&response, content_length(&response)),
             status => Err(format!("HTTP {status}")),
         },
-        Err(ureq::Error::Status(status, _)) => Err(format!("HTTP {status}")),
+        Err(ureq::Error::StatusCode(status)) => Err(format!("HTTP {status}")),
         Err(err) => Err(err.to_string()),
     }
 }
 
 fn dropbox_download_url(url: &str) -> Option<String> {
     let parsed = parse_dropbox_url(url)?;
-    let mut download = parsed.as_url().clone();
-    let mut pairs = parsed.query_pairs().into_iter();
+    let mut download = parsed.clone();
+    let mut pairs = parsed.query_pairs();
     let raw = download.query().filter(|query| !query.is_empty());
     let segments = raw.into_iter().flat_map(|query| query.split('&'));
     let kept = segments
@@ -144,7 +152,9 @@ mod tests {
     };
     use crate::app::app_step2_update_source_refs::RemoteFileFacts;
     use crate::app::mod_downloads::is_direct_archive_url;
-    use ureq::{Middleware, MiddlewareNext, Request, Response};
+    use ureq::http::{Request, Response};
+    use ureq::middleware::{Middleware, MiddlewareNext};
+    use ureq::{Body, SendBody};
 
     const QUESTPACK_URL: &str = "https://pocketplane.net/mods/questpack-v35-win.zip";
 
@@ -154,23 +164,35 @@ mod tests {
     }
 
     impl Middleware for FixtureTransport {
-        fn handle(&self, request: Request, _: MiddlewareNext<'_>) -> Result<Response, ureq::Error> {
-            let method = request.method();
-            assert_eq!(request.url(), self.url);
+        fn handle(
+            &self,
+            request: Request<SendBody<'_>>,
+            _: MiddlewareNext<'_>,
+        ) -> Result<Response<Body>, ureq::Error> {
+            let method = request.method().as_str();
+            assert_eq!(request.uri().to_string(), self.url);
             assert_eq!(Some(method), self.methods.lock().unwrap().next().copied());
             if method == "HEAD" {
-                return Response::new(200, "OK", "");
+                return Ok(Response::new(Body::builder().data(Vec::new())));
             }
-            assert_eq!(request.header("Range"), Some("bytes=0-0"));
-            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/123\r\n\r\nP".parse()
+            assert_eq!(
+                crate::app::http_header(request.headers(), "Range"),
+                Some("bytes=0-0")
+            );
+            Response::builder()
+                .status(206)
+                .header("Content-Range", "bytes 0-0/123")
+                .body(Body::builder().data(vec![b'P']))
+                .map_err(ureq::Error::from)
         }
     }
 
     fn fixture_agent(url: &'static str, methods: &'static [&'static str]) -> ureq::Agent {
         let methods = std::sync::Mutex::new(methods.iter());
-        ureq::builder()
+        crate::app::http_agent_config()
             .middleware(FixtureTransport { url, methods })
             .build()
+            .new_agent()
     }
 
     fn questpack_request() -> Step2UpdateCheckRequest {

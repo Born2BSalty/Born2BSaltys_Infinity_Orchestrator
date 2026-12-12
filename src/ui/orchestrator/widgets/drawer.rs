@@ -67,20 +67,20 @@ pub(crate) fn render<F>(
     body: impl FnOnce(&mut egui::Ui),
     footer: impl FnOnce(&mut egui::Ui) -> F,
 ) -> DrawerResponse<F> {
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let panel = egui::Rect::from_min_max(
         Pos2::new(screen.left(), screen.top() + REDESIGN_TITLEBAR_HEIGHT_PX),
         screen.max,
     );
     let w = drawer_width(screen.width(), spec.width);
-    let popup_was_open = ctx.memory(egui::Memory::any_popup_open);
-    let footer_h_id = Id::new(("drawer_footer_height", spec.id_salt));
+    let popup_was_open = egui::Popup::is_any_open(ctx);
+    let footer_h_id = Id::unique(("drawer_footer_height", spec.id_salt));
     let footer_h = ctx
         .data(|d| d.get_temp::<f32>(footer_h_id))
         .unwrap_or(FOOTER_MIN_HEIGHT_PX)
         .clamp(FOOTER_MIN_HEIGHT_PX, FOOTER_MAX_HEIGHT_PX);
 
-    let scrim_clicked = egui::Area::new(Id::new(("drawer_scrim", spec.id_salt)))
+    let scrim_clicked = egui::Area::new(Id::unique(("drawer_scrim", spec.id_salt)))
         .order(Order::Middle)
         .fixed_pos(panel.min)
         .interactable(true)
@@ -96,7 +96,7 @@ pub(crate) fn render<F>(
     let mut head_button_clicked = false;
     let mut footer_out: Option<F> = None;
 
-    let drawer_id = Id::new(("drawer", spec.id_salt));
+    let drawer_id = Id::unique(("drawer", spec.id_salt));
     egui::Area::new(drawer_id)
         .order(Order::Foreground)
         .fixed_pos(Pos2::new(panel.right() - w, panel.top()))
@@ -117,7 +117,6 @@ pub(crate) fn render<F>(
 
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.visuals_mut().clip_rect_margin = 0.0;
                         let head = render_head(ui, palette, spec);
                         head_close_clicked = head.close_clicked;
                         head_button_clicked = head.button_clicked;
@@ -125,6 +124,7 @@ pub(crate) fn render<F>(
                         let body_h = (ui.available_height() - footer_h).max(0.0);
                         ScrollArea::vertical()
                             .id_salt(("drawer_body", spec.id_salt))
+                            .content_margin(Margin::ZERO)
                             .auto_shrink([false, false])
                             .max_height(body_h)
                             .show(ui, |ui| {

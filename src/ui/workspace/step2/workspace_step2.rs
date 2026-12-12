@@ -226,7 +226,7 @@ fn render_details_splitter(
 ) {
     let resp = ui.interact(
         gap,
-        ui.id().with("workspace_step2_details_splitter"),
+        ui.scope_id().with("workspace_step2_details_splitter"),
         egui::Sense::click_and_drag(),
     );
 
@@ -287,7 +287,7 @@ pub(super) fn render_help_popover(
     global_source: bool,
 ) {
     let popup_id = ui.make_persistent_id("workspace_step2_add_mods_help");
-    if !ui.memory(|memory| memory.is_popup_open(popup_id)) {
+    if !egui::Popup::is_id_open(ui.ctx(), popup_id) {
         return;
     }
 
@@ -297,6 +297,7 @@ pub(super) fn render_help_popover(
     }
 
     let popup_frame = egui::Frame::popup(ui.style());
+    egui::Popup::open_id(ui.ctx(), popup_id);
     let area_response = egui::Area::new(popup_id)
         .kind(egui::UiKind::Popup)
         .order(egui::Order::Foreground)
@@ -367,7 +368,7 @@ pub(super) fn render_help_popover(
 
     let should_close = anchor.clicked_elsewhere() && area_response.response.clicked_elsewhere();
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) || should_close {
-        ui.memory_mut(egui::Memory::close_popup);
+        egui::Popup::close_id(ui.ctx(), popup_id);
     }
 }
 
@@ -401,7 +402,7 @@ fn help_step_2_job(
             ..Default::default()
         },
     );
-    egui::WidgetText::LayoutJob(job)
+    egui::WidgetText::LayoutJob(job.into())
 }
 
 fn sync_details_selection(orchestrator: &mut OrchestratorApp) {

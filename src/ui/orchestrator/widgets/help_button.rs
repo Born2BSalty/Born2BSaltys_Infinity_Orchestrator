@@ -51,11 +51,11 @@ pub(crate) fn take_export_request(ctx: &egui::Context) -> bool {
 }
 
 fn diagnostic_mode_id() -> egui::Id {
-    egui::Id::new("orchestrator_help_diagnostic_mode")
+    egui::Id::unique("orchestrator_help_diagnostic_mode")
 }
 
 fn export_request_id() -> egui::Id {
-    egui::Id::new("orchestrator_help_export_request")
+    egui::Id::unique("orchestrator_help_export_request")
 }
 
 fn diagnostic_mode(ctx: &egui::Context) -> bool {
@@ -71,7 +71,7 @@ fn request_export(ctx: &egui::Context) {
 }
 
 fn popup_id(page: HelpPage) -> egui::Id {
-    egui::Id::new("orchestrator_help_popover").with(page_salt(page))
+    egui::Id::unique("orchestrator_help_popover").with(page_salt(page))
 }
 
 const fn page_salt(page: HelpPage) -> &'static str {
@@ -106,7 +106,7 @@ fn wrench_button(ui: &mut egui::Ui, palette: ThemePalette, page: HelpPage) -> eg
     }
 
     if response.clicked() {
-        ui.memory_mut(|memory| memory.toggle_popup(popup_id(page)));
+        egui::Popup::toggle_id(ui.ctx(), popup_id(page));
     }
 
     response.on_hover_text(HOVER_TEXT)
@@ -139,7 +139,7 @@ fn paint_wrench_glyph(
 
 fn render_popover(ui: &egui::Ui, palette: ThemePalette, anchor: &egui::Response, page: HelpPage) {
     let popup_id = popup_id(page);
-    if !ui.memory(|memory| memory.is_popup_open(popup_id)) {
+    if !egui::Popup::is_id_open(ui.ctx(), popup_id) {
         return;
     }
 
@@ -147,11 +147,12 @@ fn render_popover(ui: &egui::Ui, palette: ThemePalette, anchor: &egui::Response,
     if let Some(to_global) = ui.ctx().layer_transform_to_global(ui.layer_id()) {
         anchor_pos = to_global * anchor_pos;
     }
-    let constrain_to = ui.ctx().screen_rect();
+    let constrain_to = ui.ctx().content_rect();
     let popup_frame = egui::Frame::popup(ui.style());
     let body_height =
         (constrain_to.bottom() - anchor_pos.y - POPOVER_BOTTOM_MARGIN).max(POPOVER_MIN_BODY_HEIGHT);
 
+    egui::Popup::open_id(ui.ctx(), popup_id);
     let area_response = egui::Area::new(popup_id)
         .kind(egui::UiKind::Popup)
         .order(egui::Order::Foreground)
@@ -189,7 +190,7 @@ fn render_popover(ui: &egui::Ui, palette: ThemePalette, anchor: &egui::Response,
 
     let should_close = anchor.clicked_elsewhere() && area_response.response.clicked_elsewhere();
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) || should_close {
-        ui.memory_mut(egui::Memory::close_popup);
+        egui::Popup::close_id(ui.ctx(), popup_id);
     }
 }
 
@@ -218,11 +219,11 @@ fn render_popover_body(
 
 fn render_bullet(ui: &mut egui::Ui, palette: ThemePalette, bullet: &HelpBullet) {
     let wrap_width = (ui.available_width().min(POPOVER_TEXT_WIDTH) - GUTTER_W).max(0.0);
-    let galley = ui.fonts(|fonts| fonts.layout_job(bullet_job(palette, bullet, wrap_width)));
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(bullet_job(palette, bullet, wrap_width)));
     let row_height = galley
         .rows
         .first()
-        .map_or_else(|| galley.size().y, eframe::epaint::text::Row::height);
+        .map_or_else(|| galley.size().y, |row| row.height());
 
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(GUTTER_W + wrap_width, galley.size().y),
@@ -293,7 +294,7 @@ fn render_diagnostics_line(ui: &mut egui::Ui, ctx: &egui::Context, palette: Them
         );
         if response.clicked() {
             request_export(ctx);
-            ui.memory_mut(egui::Memory::close_popup);
+            egui::Popup::close_all(ui.ctx());
         }
     } else {
         ui.label(
@@ -317,9 +318,10 @@ mod tests {
     fn export_request_is_taken_once() {
         let ctx = egui::Context::default();
         assert!(!take_export_request(&ctx));
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        ctx.run_pass(egui::RawInput::default(), |ctx| {
             request_export(ctx);
-        });
+        })
+        .drop_without_applying_deltas();
         assert!(take_export_request(&ctx));
         assert!(!take_export_request(&ctx));
     }

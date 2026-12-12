@@ -75,7 +75,7 @@ pub(crate) fn render_parent_row(
     };
 
     ui.horizontal(|ui| {
-        render_parent_checkbox(ui, mod_state, next_selection_order, counts);
+        render_parent_checkbox(ui, mod_state, next_selection_order, counts, &mod_label);
         render_parent_label_area(
             ui,
             mod_state,
@@ -125,6 +125,7 @@ fn render_parent_checkbox(
     mod_state: &mut Step2ModState,
     next_selection_order: &mut usize,
     counts: ParentSelectionCounts,
+    mod_label: &str,
 ) {
     let mut parent_checked = counts.all_selected;
     let mut checkbox = egui::Checkbox::new(&mut parent_checked, "");
@@ -140,8 +141,14 @@ fn render_parent_checkbox(
                 &mod_state.tp2_path,
             ),
             |ui| {
-                ui.add_enabled_ui(counts.enabled_count > 0, |ui| ui.add(checkbox).clicked())
-                    .inner
+                ui.add_enabled_ui(counts.enabled_count > 0, |ui| {
+                    let response = ui.add(checkbox);
+                    response.ctx.accesskit_node_builder(response.id, |node| {
+                        node.set_label(mod_label);
+                    });
+                    response.clicked()
+                })
+                .inner
             },
         )
         .inner;
@@ -245,7 +252,7 @@ fn render_parent_selection_label(
         row.context_menu(|ui| {
             if ui.button("Rename").clicked() {
                 result.rename_mod = Some(mod_state.tp_file.clone());
-                ui.close_menu();
+                ui.close();
             }
         });
     }

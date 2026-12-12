@@ -46,7 +46,7 @@ pub fn render(
         .inner_margin(egui::Margin::same(18));
 
     egui::Window::new(dialog.title)
-        .id(egui::Id::new((
+        .id(egui::Id::unique((
             "orchestrator_confirm_dialog",
             dialog.id_salt,
         )))

@@ -57,6 +57,24 @@ pub(crate) fn render_component_row(
         ),
     };
 
+    let is_selected = matches!(
+        ctx.selected,
+        Some(Step2Selection::Component {
+            game_tab,
+            tp_file: selected_tp,
+            component_id,
+            component_key,
+        }) if game_tab == ctx.active_tab
+            && selected_tp == ctx.tp_file
+            && component_id == &component.component_id
+            && component_key == &component.raw_line
+    );
+    let row = ComponentRowView {
+        display_label: display_label.as_str(),
+        effectively_disabled,
+        is_selected,
+    };
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.add_space(opts.indent);
@@ -66,7 +84,7 @@ pub(crate) fn render_component_row(
             ui_state,
             component_idx,
             component,
-            effectively_disabled,
+            row,
             opts.is_radio_select,
         );
         if effectively_disabled && component.checked {
@@ -74,29 +92,7 @@ pub(crate) fn render_component_row(
             component.selected_order = None;
         }
         render_compat_dot(ui, ctx, component);
-        let is_selected = matches!(
-            ctx.selected,
-            Some(Step2Selection::Component {
-                game_tab,
-                tp_file: selected_tp,
-                component_id,
-                component_key,
-            }) if game_tab == ctx.active_tab
-                && selected_tp == ctx.tp_file
-                && component_id == &component.component_id
-                && component_key == &component.raw_line
-        );
-        render_component_label_area(
-            ui,
-            ctx,
-            ui_state,
-            component,
-            ComponentRowView {
-                display_label: display_label.as_str(),
-                effectively_disabled,
-                is_selected,
-            },
-        );
+        render_component_label_area(ui, ctx, ui_state, component, row);
     });
 }
 
@@ -106,9 +102,10 @@ fn render_component_checkbox(
     ui_state: &mut ComponentRenderState<'_>,
     component_idx: usize,
     component: &mut Step2ComponentState,
-    effectively_disabled: bool,
+    row: ComponentRowView<'_>,
     is_radio_select: bool,
 ) {
+    let effectively_disabled = row.effectively_disabled;
     let was_checked = component.checked;
     ui.push_id(
         (
@@ -127,7 +124,10 @@ fn render_component_checkbox(
                 }
             } else {
                 ui.add_enabled_ui(!effectively_disabled, |ui| {
-                    ui.checkbox(&mut component.checked, "");
+                    let response = ui.checkbox(&mut component.checked, "");
+                    response.ctx.accesskit_node_builder(response.id, |node| {
+                        node.set_label(row.display_label);
+                    });
                 });
             }
         },
@@ -246,11 +246,11 @@ fn component_widget_text(
     palette: crate::ui::shared::redesign_tokens::ThemePalette,
 ) -> egui::WidgetText {
     if effectively_disabled {
-        egui::WidgetText::RichText(
-            crate::ui::shared::typography_global::strong(display_label).color(
-                crate::ui::shared::redesign_tokens::redesign_text_disabled(palette),
-            ),
-        )
+        crate::ui::shared::typography_global::strong(display_label)
+            .color(crate::ui::shared::redesign_tokens::redesign_text_disabled(
+                palette,
+            ))
+            .into()
     } else {
         colored_component_widget_text(ui, display_label)
     }

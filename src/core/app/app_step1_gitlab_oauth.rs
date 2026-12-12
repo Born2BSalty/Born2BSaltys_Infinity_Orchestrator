@@ -56,12 +56,14 @@ pub(super) struct UreqGitLabOAuthTransport {
 impl Default for UreqGitLabOAuthTransport {
     fn default() -> Self {
         Self {
-            agent: ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout_connect(Duration::from_secs(10))
-                .timeout_read(Duration::from_secs(20))
-                .timeout(Duration::from_secs(30))
-                .build(),
+            agent: crate::app::http_agent_config()
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_per_read(Some(Duration::from_secs(20)))
+                .timeout_global(Some(Duration::from_secs(30)))
+                .build()
+                .new_agent(),
         }
     }
 }
@@ -71,21 +73,17 @@ impl GitLabOAuthTransport for UreqGitLabOAuthTransport {
         if !matches!(request.url, DEVICE_URL | TOKEN_URL) {
             return Err("GitLab OAuth requires an approved endpoint".to_string());
         }
-        let response = match self
+        let response = self
             .agent
             .post(request.url)
-            .set("User-Agent", "BIO-gitlab-auth")
-            .set("Accept", "application/json")
-            .send_form(request.form)
-        {
-            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(_)) => {
-                return Err("GitLab authorization transport failed".to_string());
-            }
-        };
-        let status = response.status();
+            .header("User-Agent", "BIO-gitlab-auth")
+            .header("Accept", "application/json")
+            .send_form(request.form.iter().copied())
+            .map_err(|_| "GitLab authorization transport failed".to_string())?;
+        let status = response.status().as_u16();
         let mut body = Vec::new();
         response
+            .into_body()
             .into_reader()
             .take(MAX_RESPONSE + 1)
             .read_to_end(&mut body)
@@ -1652,8 +1650,8 @@ mod gitlab_auth_runtime_tests {
         assert!(state.running);
         let ctx = eframe::egui::Context::default();
         crate::ui::shared::redesign_fonts::install_redesign_fonts(&ctx);
-        let output = ctx.run(eframe::egui::RawInput::default(), |ctx| {
-            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+        let mut output = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            eframe::egui::CentralPanel::default().show(ui, |ui| {
                 crate::ui::settings::tab_accounts::render_accounts(
                     ui,
                     "github-sentinel",
@@ -1662,6 +1660,7 @@ mod gitlab_auth_runtime_tests {
                 );
             });
         });
+        output.textures_delta.clear();
         assert_ne!(
             output.shapes,
             Vec::<eframe::egui::epaint::ClippedShape>::new()

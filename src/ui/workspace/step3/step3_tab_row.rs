@@ -3,6 +3,8 @@
 
 use eframe::egui;
 
+use crate::ui::orchestrator::widgets::kebab::show_anchored_popup;
+
 use crate::app::game_authority::{self, GameSlot};
 use crate::app::state::WizardState;
 use crate::app::step3_toolbar::Step3ToolbarSummary;
@@ -249,7 +251,7 @@ fn render_separators_menu(
     can_add: bool,
     pending: &mut Option<Step3RowIntent>,
 ) {
-    let popup_id = egui::Id::new(SEPARATORS_MENU_ID);
+    let popup_id = egui::Id::unique(SEPARATORS_MENU_ID);
     let response = redesign_btn(
         ui,
         palette,
@@ -261,13 +263,13 @@ fn render_separators_menu(
     )
     .on_hover_text(crate::ui::shared::tooltip_global::STEP3_SEPARATORS_MENU);
     if response.clicked() {
-        ui.memory_mut(|memory| memory.toggle_popup(popup_id));
+        egui::Popup::toggle_id(ui.ctx(), popup_id);
     }
-    egui::popup::popup_below_widget(
+    show_anchored_popup(
         ui,
         popup_id,
         &response,
-        egui::PopupCloseBehavior::CloseOnClickOutside,
+        egui::RectAlign::BOTTOM_START,
         |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             let entries = [
@@ -282,7 +284,7 @@ fn render_separators_menu(
             for (label, enabled, intent) in entries {
                 if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
                     *pending = Some(intent);
-                    ui.memory_mut(egui::Memory::close_popup);
+                    egui::Popup::close_id(ui.ctx(), popup_id);
                 }
             }
         },

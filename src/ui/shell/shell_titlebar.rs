@@ -41,7 +41,7 @@ pub fn render(ui: &mut egui::Ui, palette: ThemePalette) {
 
     let bar_response = ui.interact(
         rect,
-        ui.id().with("titlebar_drag"),
+        ui.scope_id().with("titlebar_drag"),
         egui::Sense::click_and_drag(),
     );
 
@@ -149,7 +149,7 @@ fn render_traffic_lights(
         let dot_rect = egui::Rect::from_center_size(center, egui::vec2(dot_d, dot_d));
         let response = ui.interact(
             dot_rect,
-            ui.id().with(("traffic_light", i)),
+            ui.scope_id().with(("traffic_light", i)),
             egui::Sense::click(),
         );
         interactive_rects.push(dot_rect);
@@ -209,7 +209,7 @@ fn render_windows_controls(
         );
         let response = ui.interact(
             control_rect,
-            ui.id().with(("windows_ctrl", *glyph)),
+            ui.scope_id().with(("windows_ctrl", *glyph)),
             egui::Sense::click(),
         );
         interactive_rects.push(control_rect);

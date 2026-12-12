@@ -86,7 +86,7 @@ fn render_title_row(ui: &mut egui::Ui, orchestrator: &mut OrchestratorApp, palet
                     .rename_temp
                     .clone_from(&orchestrator.workspace_view.modlist_name);
                 orchestrator.workspace_view.renaming = true;
-                let m = egui::Id::new(("workspace_header_rename_edit",)).with("focused_once");
+                let m = egui::Id::unique(("workspace_header_rename_edit",)).with("focused_once");
                 ui.memory_mut(|mem| mem.data.remove::<bool>(m));
             }
         }
@@ -109,7 +109,7 @@ fn render_rename_editor(
             .color(redesign_text_primary(palette)),
     );
 
-    let edit_id = egui::Id::new(("workspace_header_rename_edit",));
+    let edit_id = egui::Id::unique(("workspace_header_rename_edit",));
     let response = ui.add_sized(
         egui::vec2(240.0, 28.0),
         egui::TextEdit::singleline(&mut orchestrator.workspace_view.rename_temp)

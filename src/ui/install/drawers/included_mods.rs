@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Born2BSalty
 
 use eframe::egui;
+
+use crate::ui::orchestrator::widgets::kebab::show_anchored_popup;
 use tracing::warn;
 
 use crate::app::controller::util::open_in_shell;
@@ -167,7 +169,7 @@ fn render_toolbar(
             bottom: 8,
         };
         let field_font = egui::FontId::new(13.0, egui::FontFamily::Name("poppins_light".into()));
-        let box_h = ui.fonts(|f| f.row_height(&field_font))
+        let box_h = ui.fonts_mut(|f| f.row_height(&field_font))
             + f32::from(margin.top)
             + f32::from(margin.bottom);
         let width = (ui.available_width() - count_w - 12.0).max(120.0);
@@ -185,7 +187,7 @@ fn render_toolbar(
                     )
                     .text_color(redesign_text_primary(palette))
                     .background_color(redesign_input_bg(palette))
-                    .vertical_align(egui::Align::Center)
+                    .align(egui::Align2::LEFT_CENTER)
                     .margin(margin),
                 margin,
                 size: egui::vec2(width, box_h),
@@ -338,7 +340,7 @@ fn render_group_head(
                 let order_font =
                     egui::FontId::new(12.0, egui::FontFamily::Name("firacode_nerd".into()));
                 ui.add_sized(
-                    egui::vec2(26.0, ui.fonts(|f| f.row_height(&order_font))),
+                    egui::vec2(26.0, ui.fonts_mut(|f| f.row_height(&order_font))),
                     egui::Label::new(
                         egui::RichText::new(format!("{:02}", group_index + 1))
                             .font(order_font)
@@ -420,13 +422,13 @@ fn render_source_button(
                 redesign_with_alpha(redesign_text_primary(palette), 4, 10),
             );
             if response.clicked() {
-                ui.memory_mut(|memory| memory.toggle_popup(popup_id));
+                egui::Popup::toggle_id(ui.ctx(), popup_id);
             }
-            egui::popup_below_widget(
+            show_anchored_popup(
                 ui,
                 popup_id,
                 &response,
-                egui::PopupCloseBehavior::CloseOnClickOutside,
+                egui::RectAlign::BOTTOM_START,
                 |ui| {
                     ui.set_max_width(280.0);
                     ui.label(

@@ -92,6 +92,8 @@ fn main() -> Result<()> {
 
 fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        system_font_fallback: false,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT])
             .with_min_inner_size([WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT])

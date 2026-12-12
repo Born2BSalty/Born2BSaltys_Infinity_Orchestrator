@@ -2,7 +2,10 @@ use super::*;
 use crate::app::state::{Step2ComponentState, Step2ModState, Step2ScanReport};
 use crate::settings::installation_language::{INSTALLATION_LANGUAGES, installation_language_label};
 use crate::settings::redesign_fields::UiLanguage;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 
 #[test]
 fn combination_language_rescan_gate_requires_a_matching_completed_scan() {
@@ -330,9 +333,7 @@ fn mod_language_choices_preserve_existing_order_and_append_four_locales() {
     }
 }
 
-fn mod_language_combo<'h>(
-    harness: &'h Harness<'_, OrchestratorApp>,
-) -> egui_kittest::kittest::Node<'h> {
+fn mod_language_combo<'h>(harness: &'h Harness<'_, OrchestratorApp>) -> egui_kittest::Node<'h> {
     harness
         .query_all_by_role(egui::accesskit::Role::ComboBox)
         .next()
@@ -365,8 +366,9 @@ fn mod_language_dropdown_selects_new_choices_and_disables_during_install() {
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1280.0, 820.0))
         .with_max_steps(12)
-        .build_state(
-            move |ctx, app| {
+        .build_ui_state(
+            move |root_ui, app| {
+                let ctx = &root_ui.ctx().clone();
                 if !fonts_ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     fonts_ready = true;
@@ -376,13 +378,15 @@ fn mod_language_dropdown_selects_new_choices_and_disables_during_install() {
                 ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
                     app.theme_palette,
                 ));
-                egui::CentralPanel::default()
-                    .show(ctx, |ui| crate::ui::settings::tab_general::render(ui, app));
+                root_ui.set_style(ctx.global_style());
+                egui::CentralPanel::default().show(root_ui, |ui| {
+                    crate::ui::settings::tab_general::render(ui, app);
+                });
             },
             app,
         );
     for (locale, label) in &INSTALLATION_LANGUAGES[11..] {
-        mod_language_combo(&harness).simulate_click();
+        mod_language_combo(&harness).click();
         harness.run();
         INSTALLATION_LANGUAGES
             .iter()
@@ -392,11 +396,13 @@ fn mod_language_dropdown_selects_new_choices_and_disables_during_install() {
         harness.run();
         harness.input_mut().events.extend([egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             delta: egui::vec2(0.0, -600.0),
             modifiers: egui::Modifiers::NONE,
         }]);
         harness.run_steps(3);
-        harness.get_by_label(label).simulate_click();
+        harness.get_by_label(label).click();
         harness.run();
         assert_eq!(harness.state().wizard_state.step1.language, *locale);
         assert_eq!(
@@ -408,15 +414,15 @@ fn mod_language_dropdown_selects_new_choices_and_disables_during_install() {
         }));
     }
     mod_language_capture(&mut harness, "language-dropdown-selected");
-    mod_language_combo(&harness).simulate_click();
+    mod_language_combo(&harness).click();
     harness.run();
     mod_language_capture(&mut harness, "language-dropdown-open");
-    mod_language_combo(&harness).simulate_click();
+    mod_language_combo(&harness).click();
     harness.run();
     harness.state_mut().wizard_state.step5.install_running = true;
     harness.run();
-    assert!(mod_language_combo(&harness).is_disabled());
-    mod_language_combo(&harness).simulate_click();
+    assert!(mod_language_combo(&harness).accesskit_node().is_disabled());
+    mod_language_combo(&harness).click();
     harness.run();
     assert!(harness.query_by_label("Hungarian").is_none());
     assert_eq!(harness.state().wizard_state.step1.language, "zh_CN");

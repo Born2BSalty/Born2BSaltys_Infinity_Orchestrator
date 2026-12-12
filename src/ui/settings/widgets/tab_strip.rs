@@ -101,7 +101,7 @@ pub fn render<T: TabLabel>(
     }
 
     let inner_rect = body_rect.shrink(body_padding);
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
         ui.set_clip_rect(inner_rect);
         ui.vertical(|ui| body(ui));
     });

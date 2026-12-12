@@ -102,7 +102,7 @@ pub fn render(
 }
 
 fn filter_row(ui: &mut egui::Ui, palette: ThemePalette, filter: &mut GalleryFilter) {
-    let box_h = ui.fonts(|f| {
+    let box_h = ui.fonts_mut(|f| {
         f.row_height(&egui::FontId::new(
             14.0,
             egui::FontFamily::Name("poppins_light".into()),
@@ -130,7 +130,7 @@ fn filter_row(ui: &mut egui::Ui, palette: ThemePalette, filter: &mut GalleryFilt
                     )
                     .text_color(redesign_text_primary(palette))
                     .background_color(redesign_input_bg(palette))
-                    .vertical_align(egui::Align::Center)
+                    .align(egui::Align2::LEFT_CENTER)
                     .margin(egui::Margin::symmetric(12, 8)),
                 margin: egui::Margin::symmetric(12, 8),
                 size: egui::vec2(search_w, box_h),
@@ -177,7 +177,7 @@ fn game_combo(ui: &mut egui::Ui, palette: ThemePalette, game: &mut Option<Game>,
 
     let combo_font = egui::FontId::new(12.0, egui::FontFamily::Name("poppins_medium".into()));
     let content_h = ui
-        .fonts(|f| f.row_height(&combo_font))
+        .fonts_mut(|f| f.row_height(&combo_font))
         .max(ui.spacing().icon_width);
     let pad_y = ((box_h - content_h) / 2.0).max(0.0);
 
@@ -194,7 +194,7 @@ fn game_combo(ui: &mut egui::Ui, palette: ThemePalette, game: &mut Option<Game>,
     }
     ui.spacing_mut().button_padding = egui::vec2(10.0, pad_y);
 
-    egui::ComboBox::from_id_salt("install_gallery_game_filter")
+    let response = egui::ComboBox::from_id_salt("install_gallery_game_filter")
         .width(GAME_COMBO_W_PX)
         .selected_text(
             egui::RichText::new(game_label(selected))
@@ -221,7 +221,11 @@ fn game_combo(ui: &mut egui::Ui, palette: ThemePalette, game: &mut Option<Game>,
                         .color(redesign_text_primary(palette)),
                 );
             }
-        });
+        })
+        .response;
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_label("Game filter");
+    });
 
     if selected != *game {
         *game = selected;
@@ -269,25 +273,25 @@ struct CardMetrics {
 fn card_metrics(ui: &egui::Ui, card_w: f32) -> CardMetrics {
     let inner_w = (card_w - 24.0).max(80.0);
     let art_h = card_art::height_for_width(inner_w);
-    let title_h = ui.fonts(|f| {
+    let title_h = ui.fonts_mut(|f| {
         f.row_height(&egui::FontId::new(
             16.0,
             egui::FontFamily::Name("poppins_medium".into()),
         ))
     });
-    let body_line = ui.fonts(|f| {
+    let body_line = ui.fonts_mut(|f| {
         f.row_height(&egui::FontId::new(
             13.0,
             egui::FontFamily::Name("poppins_light".into()),
         ))
     });
-    let author_h = ui.fonts(|f| {
+    let author_h = ui.fonts_mut(|f| {
         f.row_height(&egui::FontId::new(
             12.0,
             egui::FontFamily::Name("poppins_light".into()),
         ))
     });
-    let pill_row = ui.fonts(|f| {
+    let pill_row = ui.fonts_mut(|f| {
         f.row_height(&egui::FontId::new(
             11.0,
             egui::FontFamily::Name("poppins_medium".into()),

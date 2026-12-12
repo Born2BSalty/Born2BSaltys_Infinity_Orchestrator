@@ -1,0 +1,188 @@
+name: Cargo dependency report
+
+on:
+  pull_request:
+    types: [opened, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    name: Direct Cargo dependencies (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout pull request head
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Summarize dependency versions
+        shell: bash
+        run: |
+          report_dir="$(mktemp -d "$RUNNER_TEMP/cargo-dependency-report.XXXXXX")"
+          mkdir "$report_dir/src"
+          cat > "$report_dir/Cargo.toml" <<'TOML'
+          [package]
+          name = "bio-dependency-report"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          cargo_metadata = "=0.23.1"
+          serde = { version = "=1.0.228", features = ["derive"] }
+          serde_json = "=1.0.149"
+          TOML
+
+          cat > "$report_dir/src/main.rs" <<'RUST'
+          use std::{collections::HashMap, env, error::Error, process::Command};
+
+          use cargo_metadata::{CargoOpt, MetadataCommand, semver::Version};
+          use serde::Deserialize;
+
+          #[derive(Deserialize)]
+          struct IndexRelease {
+              vers: Version,
+              yanked: bool,
+          }
+
+          fn registry_versions(name: &str) -> Option<Vec<Version>> {
+              let name = name.to_ascii_lowercase();
+              if name.is_empty()
+                  || !name
+                      .bytes()
+                      .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+              {
+                  return None;
+              }
+              let folder = match name.len() {
+                  1 => "1".to_owned(),
+                  2 => "2".to_owned(),
+                  3 => format!("3/{}", &name[..1]),
+                  _ => format!("{}/{}", &name[..2], &name[2..4]),
+              };
+              let url = format!("https://index.crates.io/{folder}/{name}");
+              let response = Command::new("curl")
+                  .args(["--disable", "--fail", "--silent", "--max-time", "10"])
+                  .arg(url)
+                  .output()
+                  .ok()?;
+              if !response.status.success() {
+                  return None;
+              }
+
+              let body = String::from_utf8(response.stdout).ok()?;
+              let mut versions = Vec::new();
+              for line in body.lines() {
+                  let release: IndexRelease = serde_json::from_str(line).ok()?;
+                  if !release.yanked {
+                      versions.push(release.vers);
+                  }
+              }
+              Some(versions)
+          }
+
+          fn display_version(version: Option<&Version>, empty: &str) -> String {
+              version.map_or_else(|| empty.to_owned(), ToString::to_string)
+          }
+
+          fn main() -> Result<(), Box<dyn Error>> {
+              let checkout = env::args_os().nth(1).ok_or("Missing checkout path")?;
+              let metadata = MetadataCommand::new()
+                  .current_dir(checkout)
+                  .features(CargoOpt::AllFeatures)
+                  .other_options(vec!["--locked".to_owned()])
+                  .exec()?;
+              let root = metadata.root_package().ok_or("Missing root package")?;
+              let graph = metadata
+                  .resolve
+                  .as_ref()
+                  .ok_or("Missing resolved dependencies")?;
+              let node = &graph[&root.id];
+              let mut dependencies: Vec<_> = root.dependencies.iter().collect();
+              dependencies.sort_by(|left, right| left.name.cmp(&right.name));
+              let mut registry = HashMap::new();
+
+              println!("| Dependency | Use | Current | Latest compatible | Latest stable |");
+              println!("| --- | --- | --- | --- | --- |");
+              for dependency in dependencies {
+                  let alias = dependency
+                      .rename
+                      .as_ref()
+                      .map(|name| name.replace('-', "_"));
+                  let selected = node.deps.iter().find_map(|link| {
+                      let package = &metadata[&link.pkg];
+                      let matches_use = link
+                          .dep_kinds
+                          .iter()
+                          .any(|usage| usage.kind == dependency.kind && usage.target == dependency.target);
+                      (package.name == dependency.name
+                          && dependency.req.matches(&package.version)
+                          && alias.as_ref().is_none_or(|name| name == &link.name)
+                          && matches_use)
+                          .then_some(package)
+                  });
+                  let name = dependency.rename.as_ref().map_or_else(
+                      || dependency.name.clone(),
+                      |alias| format!("{alias} ({})", dependency.name),
+                  );
+                  let usage = dependency.target.as_ref().map_or_else(
+                      || dependency.kind.to_string(),
+                      |target| format!("{}, {}", dependency.kind, target).replace('|', "\\|"),
+                  );
+
+                  match selected {
+                      Some(package)
+                          if package
+                              .source
+                              .as_ref()
+                              .is_some_and(|source| source.is_crates_io()) =>
+                      {
+                          let versions = registry
+                              .entry(&dependency.name)
+                              .or_insert_with(|| registry_versions(&dependency.name));
+                          let (compatible, stable) = versions.as_ref().map_or_else(
+                              || ("Unavailable".to_owned(), "Unavailable".to_owned()),
+                              |versions| {
+                                  let compatible =
+                                      versions.iter().filter(|v| dependency.req.matches(v)).max();
+                                  let stable = versions.iter().filter(|v| v.pre.is_empty()).max();
+                                  (
+                                      display_version(compatible, "No match"),
+                                      display_version(stable, "None"),
+                                  )
+                              },
+                          );
+                          println!(
+                              "| {name} | {usage} | {} | {compatible} | {stable} |",
+                              package.version
+                          );
+                      }
+                      Some(package) => {
+                          let source = match &package.source {
+                              None => "path",
+                              Some(source) if source.repr.starts_with("git+") => "Git",
+                              Some(_) => "outside crates.io",
+                          };
+                          println!(
+                              "| {name} | {usage} | {} ({source}) | — | — |",
+                              package.version
+                          );
+                      }
+                      None => println!("| {name} | {usage} | Unresolved | — | — |"),
+                  }
+              }
+              Ok(())
+          }
+          RUST
+
+          printf '## Direct Cargo dependencies\n\n' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n\n' 'Current comes from Cargo.lock. Compatible matches the manifest requirement. Stable excludes prereleases. Both registry columns exclude yanked versions and do not test build compatibility.' >> "$GITHUB_STEP_SUMMARY"
+          if ! (cd "$report_dir" && cargo run --quiet -- "$GITHUB_WORKSPACE") >> "$GITHUB_STEP_SUMMARY"; then
+            printf '\nDependency versions were unavailable. See the job log for details.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi

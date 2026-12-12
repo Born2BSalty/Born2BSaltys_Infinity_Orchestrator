@@ -39,7 +39,7 @@ pub fn render(
 ) -> EditOutcome {
     let mut outcome = EditOutcome::Pending;
 
-    let dialog_id = egui::Id::new(("orchestrator_edit_modlist_dialog", dialog.id_salt));
+    let dialog_id = egui::Id::unique(("orchestrator_edit_modlist_dialog", dialog.id_salt));
 
     let frame = egui::Frame::default()
         .fill(redesign_shell_bg(palette))
@@ -162,13 +162,12 @@ fn render_description_field(ui: &mut egui::Ui, palette: ThemePalette, descriptio
                 .desired_width(f32::INFINITY)
                 .desired_rows(4)
                 .char_limit(MAX_DESCRIPTION_CHARS)
-                .frame(false)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2)))
                 .font(egui::FontId::new(
                     13.0,
                     egui::FontFamily::Name("poppins_light".into()),
                 ))
-                .text_color(redesign_text_primary(palette))
-                .background_color(redesign_input_bg(palette)),
+                .text_color(redesign_text_primary(palette)),
         );
     });
 

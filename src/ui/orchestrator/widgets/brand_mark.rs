@@ -29,7 +29,7 @@ pub(crate) const fn pixels_for(target: f32) -> u32 {
 }
 
 pub(crate) fn texture(ctx: &egui::Context, size_px: u32) -> egui::TextureHandle {
-    let cache_id = egui::Id::new(("bio_brand_mark_texture", size_px));
+    let cache_id = egui::Id::unique(("bio_brand_mark_texture", size_px));
     let cached: Option<egui::TextureHandle> = ctx.memory(|m| m.data.get_temp(cache_id));
     if let Some(tex) = cached {
         return tex;

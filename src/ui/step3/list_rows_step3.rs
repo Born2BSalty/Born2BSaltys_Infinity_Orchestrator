@@ -181,7 +181,7 @@ fn render_parent_toggle(
 ) {
     let mut collapse_state = egui::collapsing_header::CollapsingState::load_with_default_open(
         ui.ctx(),
-        egui::Id::new(("step3_parent_toggle", tab_id, block_id)),
+        egui::Id::unique(("step3_parent_toggle", tab_id, block_id)),
         !collapsed,
     );
     collapse_state.set_open(!collapsed);
@@ -342,7 +342,7 @@ fn render_parent_context_menu(
                 ctx.redo_stack,
             );
             blocks::clone_parent_empty_block(ctx.items, idx, ctx.clone_seq);
-            ui.close_menu();
+            ui.close();
         }
     });
 }
@@ -361,7 +361,7 @@ fn render_child_context_menu(
         if ui.button("Uncheck In Step 2").clicked() {
             out.uncheck_requests
                 .push((tp_file.clone(), component_id.clone()));
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("Set @wlb-inputs...").clicked() {
             out.prompt_requests.push(PromptActionRequest::SetWlb {
@@ -370,7 +370,7 @@ fn render_child_context_menu(
                 component_label: component_label.clone(),
                 mod_name: mod_name.clone(),
             });
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("Edit Prompt JSON...").clicked() {
             out.prompt_requests.push(PromptActionRequest::EditJson {
@@ -379,14 +379,14 @@ fn render_child_context_menu(
                 component_label: component_label.clone(),
                 mod_name: mod_name.clone(),
             });
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("Clear Prompt Data").clicked() {
             out.prompt_requests.push(PromptActionRequest::Clear {
                 tp_file: tp_file.clone(),
                 component_id: component_id.clone(),
             });
-            ui.close_menu();
+            ui.close();
         }
     });
 }

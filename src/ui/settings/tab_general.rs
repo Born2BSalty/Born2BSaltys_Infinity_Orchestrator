@@ -42,7 +42,7 @@ fn render_display_mod_names_row(
         palette,
         DISPLAY_MOD_NAMES_LABEL,
         DISPLAY_MOD_NAMES_HINT,
-        |ui| {
+        |ui, _| {
             let mut on = orchestrator.redesign_settings.display_mod_names;
             let mut changed = false;
             toggle_row::render(ui, palette, "", &mut on, None, || changed = true);
@@ -60,7 +60,7 @@ fn render_name_row(ui: &mut egui::Ui, palette: ThemePalette, orchestrator: &mut 
         palette,
         "Your name",
         "credited as the author on modlists you share",
-        |ui| {
+        |ui, _| {
             name_row::render(
                 ui,
                 palette,
@@ -92,31 +92,37 @@ fn render_mode_rows(ui: &mut egui::Ui, palette: ThemePalette, orchestrator: &mut
 }
 
 fn render_theme_row(ui: &mut egui::Ui, palette: ThemePalette, orchestrator: &mut OrchestratorApp) {
-    settings_row(ui, palette, "Theme", "light parchment or warm dark", |ui| {
-        let current = orchestrator.redesign_settings.theme_palette;
-        let clicked = segmented_toggle::render(
-            ui,
-            palette,
-            [
-                ("light", current == ThemeChoice::Light),
-                ("dark", current == ThemeChoice::Dark),
-            ],
-        );
-        if let Some(i) = clicked {
-            let chosen = if i == 0 {
-                ThemeChoice::Light
-            } else {
-                ThemeChoice::Dark
-            };
-            if chosen != current {
-                orchestrator.redesign_settings.theme_palette = chosen;
-                orchestrator.theme_palette = match chosen {
-                    ThemeChoice::Light => ThemePalette::Light,
-                    ThemeChoice::Dark => ThemePalette::Dark,
+    settings_row(
+        ui,
+        palette,
+        "Theme",
+        "light parchment or warm dark",
+        |ui, _| {
+            let current = orchestrator.redesign_settings.theme_palette;
+            let clicked = segmented_toggle::render(
+                ui,
+                palette,
+                [
+                    ("light", current == ThemeChoice::Light),
+                    ("dark", current == ThemeChoice::Dark),
+                ],
+            );
+            if let Some(i) = clicked {
+                let chosen = if i == 0 {
+                    ThemeChoice::Light
+                } else {
+                    ThemeChoice::Dark
                 };
+                if chosen != current {
+                    orchestrator.redesign_settings.theme_palette = chosen;
+                    orchestrator.theme_palette = match chosen {
+                        ThemeChoice::Light => ThemePalette::Light,
+                        ThemeChoice::Dark => ThemePalette::Dark,
+                    };
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 fn render_language_row(
@@ -130,31 +136,39 @@ fn render_language_row(
     } else {
         LANGUAGE_HINT_DURING_INSTALL
     };
-    settings_row(ui, palette, "Mod installation language", hint, |ui| {
-        let current = orchestrator.wizard_state.step1.language.clone();
-        let mut selected = normalize_installation_locale(&current);
-        ui.add_enabled_ui(available, |ui| {
-            if matches!(palette, ThemePalette::Light) {
-                let widgets = &mut ui.visuals_mut().widgets;
-                widgets.open.bg_fill = widgets.inactive.bg_fill;
-                widgets.open.weak_bg_fill = widgets.inactive.weak_bg_fill;
-            }
-            egui::ComboBox::from_id_salt("settings_general_language")
-                .selected_text(
-                    egui::RichText::new(installation_language_label(&current))
-                        .size(12.0)
-                        .family(egui::FontFamily::Name("poppins_medium".into())),
-                )
-                .show_ui(ui, |ui| {
-                    for (locale, label) in INSTALLATION_LANGUAGES {
-                        if ui.selectable_label(selected == *locale, *label).clicked() {
-                            selected = (*locale).to_string();
-                            orchestrator.select_mod_installation_language(locale);
+    settings_row(
+        ui,
+        palette,
+        "Mod installation language",
+        hint,
+        |ui, label_id| {
+            let current = orchestrator.wizard_state.step1.language.clone();
+            let mut selected = normalize_installation_locale(&current);
+            ui.add_enabled_ui(available, |ui| {
+                if matches!(palette, ThemePalette::Light) {
+                    let widgets = &mut ui.visuals_mut().widgets;
+                    widgets.open.bg_fill = widgets.inactive.bg_fill;
+                    widgets.open.weak_bg_fill = widgets.inactive.weak_bg_fill;
+                }
+                egui::ComboBox::from_id_salt("settings_general_language")
+                    .selected_text(
+                        egui::RichText::new(installation_language_label(&current))
+                            .size(12.0)
+                            .family(egui::FontFamily::Name("poppins_medium".into())),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (locale, label) in INSTALLATION_LANGUAGES {
+                            if ui.selectable_label(selected == *locale, *label).clicked() {
+                                selected = (*locale).to_string();
+                                orchestrator.select_mod_installation_language(locale);
+                            }
                         }
-                    }
-                });
-        });
-    });
+                    })
+                    .response
+                    .labelled_by(label_id);
+            });
+        },
+    );
 }
 
 fn render_validate_on_startup_row(
@@ -167,7 +181,7 @@ fn render_validate_on_startup_row(
         palette,
         "Validate all paths on startup",
         "warns if game folders moved",
-        |ui| {
+        |ui, _| {
             let mut on = orchestrator.redesign_settings.validate_paths_on_startup;
             let mut changed = false;
             toggle_row::render(ui, palette, "", &mut on, None, || changed = true);
@@ -196,7 +210,7 @@ fn render_diagnostic_mode_row(
         palette,
         "Diagnostic mode",
         "extra logging for bug reports",
-        |ui| {
+        |ui, _| {
             let mut on = orchestrator.redesign_settings.diagnostic_mode;
             let mut changed = false;
             toggle_row::render(ui, palette, "", &mut on, None, || changed = true);
@@ -213,32 +227,35 @@ fn settings_row(
     palette: ThemePalette,
     label: &str,
     hint: &str,
-    control: impl FnOnce(&mut egui::Ui),
+    control: impl FnOnce(&mut egui::Ui, egui::Id),
 ) {
     ui.add_space(8.0);
     let row_top = ui.cursor().top();
     ui.horizontal(|ui| {
         let cell_width = ui.available_width();
-        ui.allocate_ui_with_layout(
-            egui::vec2(cell_width, 36.0),
-            egui::Layout::top_down(egui::Align::LEFT),
-            |ui| {
-                ui.label(
-                    egui::RichText::new(label)
-                        .size(13.0)
-                        .family(egui::FontFamily::Name("poppins_medium".into()))
-                        .color(redesign_text_primary(palette)),
-                );
-                ui.label(
-                    egui::RichText::new(hint)
-                        .size(11.0)
-                        .family(egui::FontFamily::Proportional)
-                        .color(redesign_text_muted(palette)),
-                );
-            },
-        );
+        let label_id = ui
+            .allocate_ui_with_layout(
+                egui::vec2(cell_width, 36.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    let label_response = ui.label(
+                        egui::RichText::new(label)
+                            .size(13.0)
+                            .family(egui::FontFamily::Name("poppins_medium".into()))
+                            .color(redesign_text_primary(palette)),
+                    );
+                    ui.label(
+                        egui::RichText::new(hint)
+                            .size(11.0)
+                            .family(egui::FontFamily::Proportional)
+                            .color(redesign_text_muted(palette)),
+                    );
+                    label_response.id
+                },
+            )
+            .inner;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            control(ui);
+            control(ui, label_id);
         });
     });
     ui.add_space(8.0);

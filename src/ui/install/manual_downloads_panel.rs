@@ -166,7 +166,7 @@ fn render_source_cell(ui: &mut egui::Ui, palette: ThemePalette, w: f32, source: 
     if !sign_in_pending {
         layout.wrap.max_rows = 3;
     }
-    let galley = ui.fonts(|fonts| fonts.layout_job(layout));
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(layout));
     let needs_hover_text = !galley.elided;
     let response = ui.add_sized(egui::vec2(w, 18.0), egui::Label::new(galley));
     if needs_hover_text {
@@ -313,8 +313,9 @@ mod tests {
                 let mut harness = Harness::builder()
                     .with_size(egui::vec2(1100.0, 360.0))
                     .with_max_steps(12)
-                    .build_state(
-                        move |ctx, fonts_ready| {
+                    .build_ui_state(
+                        move |root_ui, fonts_ready| {
+                            let ctx = &root_ui.ctx().clone();
                             if !*fonts_ready {
                                 crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                                 *fonts_ready = true;
@@ -324,7 +325,8 @@ mod tests {
                             ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
                                 palette,
                             ));
-                            egui::CentralPanel::default().show(ctx, |ui| {
+                            root_ui.set_style(ctx.global_style());
+                            egui::CentralPanel::default().show(root_ui, |ui| {
                                 let _ = render(ui, palette, &state, egui::Frame::NONE, None);
                             });
                         },

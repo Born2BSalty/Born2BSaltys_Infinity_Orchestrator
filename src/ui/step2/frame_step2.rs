@@ -148,7 +148,7 @@ fn build_layout(ui: &mut egui::Ui, state: &mut WizardState) -> (Step2Layout, egu
 }
 
 fn handle_splitter(ui: &egui::Ui, state: &mut WizardState, layout: &Step2Layout) {
-    let splitter_id = ui.id().with("step2_splitter");
+    let splitter_id = ui.scope_id().with("step2_splitter");
     let splitter_resp = ui.interact(
         layout.splitter_rect,
         splitter_id,

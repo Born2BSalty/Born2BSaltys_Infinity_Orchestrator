@@ -210,8 +210,9 @@ mod gitlab_auth_tests {
         Harness::builder()
             .with_size(size)
             .with_max_steps(32)
-            .build_state(
-                move |ctx, scene: &mut Scene| {
+            .build_ui_state(
+                move |root_ui, scene: &mut Scene| {
+                    let ctx = &root_ui.ctx().clone();
                     if !fonts {
                         crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                         fonts = true;
@@ -221,7 +222,8 @@ mod gitlab_auth_tests {
                     ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
                         scene.palette,
                     ));
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                    root_ui.set_style(ctx.global_style());
+                    egui::CentralPanel::default().show(root_ui, |ui| {
                         let action = match scene.surface {
                             Surface::Accounts => {
                                 render_accounts(ui, &scene.github, &scene.gitlab, scene.palette)

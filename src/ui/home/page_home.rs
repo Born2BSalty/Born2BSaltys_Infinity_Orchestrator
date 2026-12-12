@@ -214,7 +214,7 @@ fn apply_card_intent(orchestrator: &mut OrchestratorApp, ctx: &egui::Context, in
 }
 
 fn edit_dialog_id(id: &str) -> egui::Id {
-    egui::Id::new(("orchestrator_edit_modlist_dialog", id))
+    egui::Id::unique(("orchestrator_edit_modlist_dialog", id))
 }
 
 fn close_edit_dialog(orchestrator: &mut OrchestratorApp) {
@@ -285,7 +285,7 @@ fn close_share_dialog(orchestrator: &mut OrchestratorApp) {
 }
 
 fn share_target_own_key(id: &str) -> egui::Id {
-    egui::Id::new(("home_share_target_is_own", id))
+    egui::Id::unique(("home_share_target_is_own", id))
 }
 
 fn share_target_is_own(orchestrator: &OrchestratorApp, ctx: &egui::Context, id: &str) -> bool {

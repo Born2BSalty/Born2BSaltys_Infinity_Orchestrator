@@ -238,7 +238,7 @@ fn mod_count_text(mod_count: usize) -> String {
 }
 
 fn rename_box(ui: &mut egui::Ui, rename: &mut SeparatorRename) -> (egui::Response, RenameOutcome) {
-    let id = egui::Id::new(("step3_separator_rename", rename.tab, &rename.block_id));
+    let id = egui::Id::unique(("step3_separator_rename", rename.tab, &rename.block_id));
     let response = ui.add(
         egui::TextEdit::singleline(&mut rename.text)
             .id(id)
@@ -312,11 +312,12 @@ mod tests {
             events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        ctx.run_ui(input, |root_ui| {
+            egui::CentralPanel::default().show(root_ui, |ui| {
                 outcome = rename_box(ui, rename).1;
             });
-        });
+        })
+        .drop_without_applying_deltas();
         outcome
     }
 

@@ -20,28 +20,27 @@ struct FixtureRoot {
 }
 
 impl FixtureRoot {
-    fn allocate() -> Self {
+    fn next_path() -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self {
-            path: std::env::temp_dir().join(format!(
-                "bio_paths_page_{}_{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            )),
-            previous_config: crate::platform_defaults::app_config_dir(),
-        }
+        std::env::temp_dir().join(format!(
+            "bio_paths_page_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
     }
 
-    fn initialize(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.path)?;
-        crate::platform_defaults::set_config_dir_override(Some(self.path.clone()));
-        Ok(())
+    fn try_new(path: PathBuf) -> std::io::Result<Self> {
+        std::fs::create_dir(&path)?;
+        let owner = Self {
+            path,
+            previous_config: crate::platform_defaults::app_config_dir(),
+        };
+        crate::platform_defaults::set_config_dir_override(Some(owner.path.clone()));
+        Ok(owner)
     }
 
     fn new() -> Self {
-        let owner = Self::allocate();
-        owner.initialize().unwrap();
-        owner
+        Self::try_new(Self::next_path()).unwrap()
     }
 }
 
@@ -90,8 +89,9 @@ fn scene(size: egui::Vec2, conflicting: Option<(usize, usize, bool)>) -> Harness
     Harness::builder()
         .with_size(size)
         .with_max_steps(12)
-        .build_state(
-            move |ctx, scene: &mut Scene| {
+        .build_ui_state(
+            move |root_ui, scene: &mut Scene| {
+                let ctx = &root_ui.ctx().clone();
                 if !fonts_ready {
                     crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
                     fonts_ready = true;
@@ -101,7 +101,8 @@ fn scene(size: egui::Vec2, conflicting: Option<(usize, usize, bool)>) -> Harness
                 ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(
                     scene.app.theme_palette,
                 ));
-                egui::CentralPanel::default().show(ctx, |ui| {
+                root_ui.set_style(ctx.global_style());
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     crate::ui::settings::page_settings::render(ui, &mut scene.app, ctx);
                 });
             },
@@ -137,11 +138,8 @@ fn assert_field_error(harness: &Harness<'_, Scene>, index: usize, expected: bool
 fn edit_value(harness: &mut Harness<'_, Scene>, old: &str, new: &str) {
     harness.get_all_by_value(old).next().unwrap().focus();
     harness.run();
-    harness.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-    harness
-        .input_mut()
-        .events
-        .push(egui::Event::Text(new.to_owned()));
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.event(egui::Event::Text(new.to_owned()));
     harness.run();
     harness.run_steps(2);
 }
@@ -290,24 +288,39 @@ fn paths_working_folders_production_render_normal_and_narrow() {
 }
 
 #[test]
+fn paths_ui_fixture_rejects_an_occupied_root() {
+    let owner = FixtureRoot::new();
+    let occupied = owner.path.join("occupied");
+    std::fs::create_dir(&occupied).unwrap();
+    let marker = occupied.join("marker");
+    std::fs::write(&marker, b"existing").unwrap();
+
+    let Err(error) = FixtureRoot::try_new(occupied) else {
+        panic!("claimed an occupied Paths fixture root");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(marker).unwrap(), b"existing");
+    assert_eq!(
+        crate::platform_defaults::app_config_dir(),
+        Some(owner.path.clone())
+    );
+}
+
+#[test]
 fn paths_ui_fixture_restores_config_and_cleans_on_setup_error_and_unwind() {
     let previous = crate::platform_defaults::app_config_dir();
-    let failed_owner = FixtureRoot::allocate();
-    let failed_path = failed_owner.path.clone();
+    let failed_path = FixtureRoot::next_path();
     let result = (|| -> std::io::Result<()> {
-        let root = failed_owner;
-        root.initialize()?;
+        let root = FixtureRoot::try_new(failed_path.clone())?;
         std::fs::write(root.path.join("blocker"), b"not a directory")?;
         std::fs::create_dir(root.path.join("blocker/child"))
     })();
     assert!(result.is_err());
     assert!(!failed_path.exists());
     assert_eq!(crate::platform_defaults::app_config_dir(), previous);
-    let owner = FixtureRoot::allocate();
-    let path = owner.path.clone();
+    let path = FixtureRoot::next_path();
     let result = std::panic::catch_unwind(|| {
-        let root = owner;
-        root.initialize().unwrap();
+        let root = FixtureRoot::try_new(path.clone()).unwrap();
         std::fs::write(root.path.join("owned"), b"fixture").unwrap();
         panic!("controlled Paths fixture unwind");
     });
