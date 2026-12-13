@@ -856,7 +856,7 @@ config_files = []
   label = "Morpheus-Mart"
   type = "gitlab"
   url = "https://gitlab.com/morpheus562/Enhanced-Powergaming-Scripts"
-  repo = "https://gitlab.com/morpheus562"
+  repo = "morpheus562/Enhanced-Powergaming-Scripts"
   commit = ""
   tag = ""
   branch = ""
@@ -878,7 +878,7 @@ config_files = []
   label = "Morpheus-Mart"
   type = "gitlab"
   url = "https://gitlab.com/morpheus562/Morpheus562-s-Kitpack"
-  repo = "https://gitlab.com/morpheus562"
+  repo = "morpheus562/Morpheus562-s-Kitpack"
   commit = ""
   tag = ""
   branch = ""
@@ -28337,28 +28337,6 @@ config_files = []
   label = "Morpheus-Mart"
   type = "page"
   url = "https://www.morpheus-mart.com/fight-the-heavens"
-  repo = ""
-  commit = ""
-  tag = ""
-  branch = ""
-  channel = ""
-  asset = ""
-  pkg_windows = "wzp,rar,7z,zip"
-  pkg_linux = "lin,rar,7z,zip"
-  pkg_macos = "mac,rar,7z,zip"
-
-[[mods]]
-categories = ["AI", "BGEE", "BG2EE", "EET", "IWDEE"]
-name = "Enhanced Powergaming Scripts"
-tp2 = "enhanced-powergaming-scripts"
-aliases = []
-config_files = []
-
-  [[mods.sources]]
-  id = "morpheus-mart"
-  label = "Morpheus-Mart"
-  type = "page"
-  url = "https://www.morpheus-mart.com/enhanced-powergaming-scripts"
   repo = ""
   commit = ""
   tag = ""

@@ -462,10 +462,7 @@ fn save_source_form(
             } else {
                 None
             };
-            if form.save_to == ModSourceEditDestination::ThisModlist
-                && form.identity.may_change_id
-                && !form.identity.is_new_mod
-            {
+            if form.identity.may_change_id && !form.identity.is_new_mod {
                 state.step2.selected_source_ids.insert(
                     mod_downloads::normalize_mod_download_tp2(&card_key),
                     new_source.source_id,
@@ -3410,6 +3407,61 @@ mod tests {
                 format!("https://github.com/{repo}/archive/{commit}.zip")
             );
         }
+    }
+
+    #[test]
+    fn global_fork_save_activates_source_without_writing_modlist() {
+        use crate::app::mod_downloads::{self, RepositoryProvider, SourceTier};
+        use crate::app::state::Step2DiscoveredFork;
+        use crate::ui::workspace::versions::versions_sheets::seed_source_form_from_fork;
+
+        let _lock = AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _config = SourceFormConfigDirGuard::new("global_fork_selection");
+        let target = TargetDirGuard::create("global_fork_selection");
+        let _ambient = AmbientGuard::acquire();
+        mod_downloads::set_active_modlist_dir(Some(target.0.clone()));
+        let list_path = mod_downloads::active_modlist_downloads_path().unwrap();
+        mod_downloads::ensure_mod_downloads_files().unwrap();
+        let unrelated = destination_text("Other mod", "Other/Repository");
+        std::fs::write(&list_path, &unrelated).unwrap();
+
+        let discovered = Step2DiscoveredFork {
+            provider: RepositoryProvider::GitHub,
+            full_name: FORK_REPO.to_string(),
+            html_url: format!("https://github.com/{FORK_REPO}"),
+            owner_login: FORK_ID.to_string(),
+            default_branch: "master".to_string(),
+            updated_at: String::new(),
+        };
+        let mut form = seed_source_form_from_fork(NPC, NPC, &discovered);
+        form.save_to = ModSourceEditDestination::GlobalDefault;
+        let mut state = WizardState::default();
+        state
+            .step2
+            .selected_source_ids
+            .insert(NPC.to_string(), UPSTREAM_ID.to_string());
+        state.step2.versions_ui.source_form = Some(form);
+
+        super::save_source_form(&mut state, &mut None);
+
+        assert!(
+            state.step2.versions_ui.source_form.is_none(),
+            "{}",
+            state.step2.scan_status
+        );
+        let selected = state.step2.selected_source_ids.get(NPC).unwrap();
+        assert_eq!(selected, FORK_ID);
+        assert_eq!(std::fs::read_to_string(list_path).unwrap(), unrelated);
+        let tiers = mod_downloads::load_source_tiers(&unrelated);
+        assert_eq!(tiers.tier_of(NPC, selected), SourceTier::User);
+        let saved = tiers
+            .find_sources(NPC)
+            .into_iter()
+            .find(|source| source.source_id == *selected)
+            .unwrap();
+        assert_eq!(saved.github.as_deref(), Some(FORK_REPO));
     }
 
     #[test]
