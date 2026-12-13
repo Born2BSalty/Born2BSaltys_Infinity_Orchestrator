@@ -257,6 +257,7 @@ pub struct OrchestratorApp {
     pub redesign_settings: RedesignSettings,
     pub settings_screen_state: SettingsScreenState,
     pub(crate) github_auth_rx: Option<Receiver<GitHubOAuthFlowResult>>,
+    pub(crate) gitlab_auth: crate::app::GitLabAuthRuntime,
     pub accounts_stub_hint: Option<String>,
     pub bio_settings_last_saved: AppSettings,
     pub bio_settings_last_dirty_at: Option<Instant>,
@@ -476,6 +477,7 @@ impl OrchestratorApp {
             redesign_settings,
             settings_screen_state: SettingsScreenState::default(),
             github_auth_rx: None,
+            gitlab_auth: crate::app::GitLabAuthRuntime::default(),
             accounts_stub_hint: None,
             bio_settings_last_saved: bio_settings_snapshot,
             bio_settings_last_dirty_at: None,
@@ -522,12 +524,29 @@ impl OrchestratorApp {
             isolated_test_config_root: None,
         };
 
-        if app.redesign_settings.validate_paths_on_startup {
-            app.settings_screen_state.path_validation_results =
-                crate::ui::settings::validate_now::run_now(&app.wizard_state.step1);
-        }
+        app.restore_startup_accounts_and_validate_paths();
 
         app
+    }
+
+    fn restore_startup_accounts_and_validate_paths(&mut self) {
+        oauth_glue::start_gitlab_restore(self);
+        if self.redesign_settings.validate_paths_on_startup {
+            self.settings_screen_state.path_validation_results =
+                crate::ui::settings::validate_now::run_now(&self.wizard_state.step1);
+        }
+    }
+
+    fn poll_sources_before_render(&mut self, ctx: &egui::Context) {
+        oauth_glue::poll_github_oauth_flow(self);
+        oauth_glue::poll_gitlab_oauth_flow(self, ctx);
+
+        self.catalog_runtime.poll(&mut self.catalog_screen_state);
+        self.poll_step2_channels();
+        self.reconcile_scan_and_advance_log_imports();
+        if self.step2_needs_repaint() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
     }
 
     pub const fn mark_workspace_dirty(&mut self) {
@@ -784,6 +803,14 @@ impl OrchestratorApp {
     }
 
     fn poll_step2_channels(&mut self) {
+        crate::app::github_release_list::synchronize_session(
+            &mut self.wizard_state.step2,
+            &self.gitlab_auth.session,
+        );
+        crate::app::github_release_list::synchronize_session(
+            &mut self.catalog_screen_state.editor_step2,
+            &self.gitlab_auth.session,
+        );
         if ((self.nav == NavDestination::Install
             && self.install_screen_state.pipeline_flags.armed())
             || self.archive_skip_rx.is_some()
@@ -896,6 +923,11 @@ impl OrchestratorApp {
         if !crate::ui::install::stage_downloading::guard_pipeline_working_folders(self) {
             return;
         }
+        let destination = self.install_screen_state.destination.clone();
+        crate::ui::install::stage_downloading::ingest_downloaded_archives_once(self, &destination);
+        if self.install_screen_state.pipeline_arm_error.is_some() {
+            return;
+        }
         let install_ctx_refs_path = self.install_ctx_refs_path();
         let started = app_step2_update_extract::start_step2_update_extract(
             &mut self.wizard_state,
@@ -999,30 +1031,34 @@ impl OrchestratorApp {
                     }
                 }
                 Ok(ArchiveSkipEvent::AssetHashStarted { .. }) => {}
-                Ok(ArchiveSkipEvent::AssetHashed {
-                    index,
-                    was_skipped,
-                    label,
-                    dest_display,
-                }) => {
+                Ok(ArchiveSkipEvent::AssetHashed { index, .. }) => {
                     if let Ok(mut g) = hash_progress.lock() {
                         let (c, t) = g.unwrap_or((0, 0));
                         *g = Some((c + 1, t));
                     }
                     install_screen_state.hashed_indices.insert(index);
-                    if was_skipped && let Some(dest) = dest_display {
+                }
+                Ok(ArchiveSkipEvent::Finished {
+                    summary, resolved, ..
+                }) => {
+                    *archive_skip_rx = None;
+                    install_screen_state.skip_indices.clear();
+                    for (index, asset, archive) in resolved {
+                        if !wizard_state
+                            .step2
+                            .update_selected_update_assets
+                            .get(index)
+                            .is_some_and(|current| current.same_download_identity(&asset))
+                        {
+                            continue;
+                        }
                         wizard_state
                             .step2
                             .update_selected_downloaded_sources
-                            .push(format!("{label} -> {dest}"));
+                            .push(format!("{} -> {}", asset.label, archive.path.display()));
+                        wizard_state.step2.record_resolved_archive(&asset, archive);
+                        install_screen_state.skip_indices.insert(index);
                     }
-                }
-                Ok(ArchiveSkipEvent::Finished {
-                    summary,
-                    skipped_indices,
-                }) => {
-                    *archive_skip_rx = None;
-                    install_screen_state.skip_indices = skipped_indices.into_iter().collect();
                     install_screen_state
                         .pipeline_flags
                         .set_archive_skip_completed(true);
@@ -1466,14 +1502,7 @@ impl eframe::App for OrchestratorApp {
             ctx.request_repaint_after(next_due_in);
         }
 
-        oauth_glue::poll_github_oauth_flow(self);
-
-        self.catalog_runtime.poll(&mut self.catalog_screen_state);
-        self.poll_step2_channels();
-        self.reconcile_scan_and_advance_log_imports();
-        if self.step2_needs_repaint() {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
+        self.poll_sources_before_render(ctx);
 
         let install_was_running = self.wizard_state.step5.install_running;
         let mut step5_requested_repaint = self.poll_step5_before_render();
@@ -1581,6 +1610,35 @@ impl eframe::App for OrchestratorApp {
 }
 
 #[cfg(test)]
+struct IsolatedAppRoot {
+    root: std::path::PathBuf,
+    transferred: bool,
+}
+
+#[cfg(test)]
+impl IsolatedAppRoot {
+    fn new(root: std::path::PathBuf) -> Self {
+        let guard = Self {
+            root,
+            transferred: false,
+        };
+        std::fs::create_dir_all(&guard.root).unwrap();
+        crate::platform_defaults::set_config_dir_override(Some(guard.root.clone()));
+        guard
+    }
+}
+
+#[cfg(test)]
+impl Drop for IsolatedAppRoot {
+    fn drop(&mut self) {
+        if !self.transferred {
+            crate::platform_defaults::clear_config_dir_override_if(&self.root);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+#[cfg(test)]
 impl OrchestratorApp {
     pub(crate) fn new_isolated_for_test(tag: &str) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1592,14 +1650,12 @@ impl OrchestratorApp {
         );
         let dir = std::env::temp_dir();
         let config_root = dir.join(format!("{stem}_config"));
-        crate::platform_defaults::set_config_dir_override(Some(config_root.clone()));
+        let mut guard = IsolatedAppRoot::new(config_root.clone());
         let mut app = Self::new(false);
-        app.registry_store =
-            RegistryStore::new_with_path(dir.join(format!("{stem}_registry.json")));
+        app.registry_store = RegistryStore::new_with_path(config_root.join("registry.json"));
         app.registry = ModlistRegistry::default();
-        app.settings_store = crate::settings::store::SettingsStore::new_with_path(
-            dir.join(format!("{stem}_settings.json")),
-        );
+        app.settings_store =
+            crate::settings::store::SettingsStore::new_with_path(config_root.join("settings.json"));
         app.wizard_state.step1 = crate::app::state::Step1State::default();
         app.path_validation = compute_path_validation_summary(&app.wizard_state);
         app.bio_settings_last_saved = AppSettings {
@@ -1608,6 +1664,7 @@ impl OrchestratorApp {
             general: app.redesign_settings.clone(),
         };
         app.isolated_test_config_root = Some(config_root);
+        guard.transferred = true;
         app
     }
 
@@ -1694,6 +1751,7 @@ impl OrchestratorApp {
 
     fn render_popups(&mut self, ctx: &egui::Context) {
         oauth_glue::render_github_popup_if_open(self, ctx);
+        oauth_glue::render_gitlab_popup_if_open(self, ctx);
         self.render_rename_mod_dialog(ctx);
     }
 
@@ -1815,6 +1873,7 @@ mod tests {
                     .send(ArchiveSkipEvent::Finished {
                         summary: SkipSummary::default(),
                         skipped_indices: vec![0],
+                        resolved: Vec::new(),
                     })
                     .unwrap();
             }
@@ -2739,10 +2798,16 @@ mod tests {
 
     #[test]
     fn pipeline_nothing_to_download_refusal_kicks_the_pipeline_extract() {
+        use crate::install_runtime::archive_store;
+
+        let _lock = crate::app::mod_downloads::AMBIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = EngineFinishRoot::new();
         let archive_dir = root.path.join("archives");
         std::fs::create_dir_all(&archive_dir).unwrap();
         let asset = crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: "cached/setup-cached.tp2".to_string(),
             label: "Cached".to_string(),
@@ -2752,20 +2817,33 @@ mod tests {
             asset_url: "http://127.0.0.1:9/cached.zip".to_string(),
             installed_source_ref: None,
         };
-        std::fs::write(
-            archive_dir.join(crate::app::app_step2_update_download::archive_file_name(
-                &asset,
-            )),
-            b"not-a-real-archive",
-        )
-        .unwrap();
+        let archive_path = archive_dir.join(
+            crate::app::app_step2_update_download::archive_file_name(&asset),
+        );
+        std::fs::write(&archive_path, b"not-a-real-archive").unwrap();
+        let hash = archive_store::hash_file(&archive_path).unwrap();
 
         let mut app = OrchestratorApp::new_isolated_for_test("dl-engine-pipeline-all-cached");
+        let sources_path = crate::app::mod_downloads::mod_downloads_user_path();
+        assert!(sources_path.starts_with(app.isolated_test_config_root.as_ref().unwrap()));
+        std::fs::create_dir_all(sources_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            sources_path,
+            "format = 2\n[[mods]]\nname = \"Cached\"\ntp2 = \"cached/setup-cached.tp2\"\n[[mods.sources]]\nid = \"github\"\ntype = \"url\"\nurl = \"http://127.0.0.1:9/cached.zip\"\n",
+        )
+        .unwrap();
         app.wizard_state.step1.download_archive = true;
         app.wizard_state.step1.mods_archive_folder = archive_dir.to_string_lossy().into_owned();
         app.wizard_state.step1.mods_folder = root.path.join("mods").to_string_lossy().into_owned();
         app.wizard_state.step1.mods_backup_folder =
             root.path.join("backup").to_string_lossy().into_owned();
+        app.wizard_state.step2.record_resolved_archive(
+            &asset,
+            archive_store::ResolvedArchive {
+                path: archive_path,
+                hash,
+            },
+        );
         app.wizard_state.step2.update_selected_update_assets = vec![asset];
         app.wizard_state.step2.update_selected_download_scope = Some("leftover".to_string());
         app.wizard_state.modlist_auto_build_active = true;
@@ -2792,10 +2870,15 @@ mod tests {
                 .pipeline_flags
                 .download_phase_started()
         );
-        let extract_rx = app
-            .step2_update_extract_rx
-            .take()
-            .expect("the pipeline extractor started at once");
+        let extract_rx = app.step2_update_extract_rx.take().unwrap_or_else(|| {
+            panic!(
+                "the pipeline extractor started at once: {}: {:?}",
+                app.wizard_state.step2.scan_status,
+                app.wizard_state
+                    .step2
+                    .update_selected_extract_failed_sources
+            )
+        });
         assert_eq!(
             app.wizard_state.step2.update_selected_extract_progress,
             Some((0, 1)),
@@ -2844,3 +2927,46 @@ mod tests {
 #[cfg(test)]
 #[path = "orchestrator_selection_recovery_tests.rs"]
 mod selection_recovery_tests;
+
+#[cfg(test)]
+mod gitlab_gl6_fixture_tests {
+    use super::*;
+
+    #[test]
+    fn gitlab_gl6_app_root_owns_partial_setup_on_error_and_unwind() {
+        for unwind in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "bio_gl6_partial_{}_{}",
+                std::process::id(),
+                unwind
+            ));
+            let result = std::panic::catch_unwind(|| {
+                let guard = IsolatedAppRoot::new(root.clone());
+                std::fs::write(guard.root.join("partial.json"), b"partial").unwrap();
+                assert!(!unwind, "controlled app fixture setup unwind");
+                Err::<(), _>(std::io::Error::other("controlled setup error"))
+            });
+            assert_eq!(result.is_err(), unwind);
+            if let Ok(value) = result {
+                assert!(value.is_err());
+            }
+            assert!(!root.exists());
+            assert_ne!(crate::platform_defaults::app_config_dir(), Some(root));
+        }
+        let mut app = OrchestratorApp::new_isolated_for_test("gl6_success");
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.gitlab_auth.receiver.is_some() && std::time::Instant::now() < deadline {
+            oauth_glue::poll_gitlab_oauth_flow(&mut app, &ctx);
+            std::thread::yield_now();
+        }
+        assert!(app.gitlab_auth.receiver.is_none());
+        assert!(!app.wizard_state.gitlab_auth.running);
+        let root = app.isolated_test_config_root.clone().unwrap();
+        assert!(app.registry_store.path().starts_with(&root));
+        assert!(app.settings_store.path().starts_with(&root));
+        drop(app);
+        assert!(!root.exists());
+        assert_ne!(crate::platform_defaults::app_config_dir(), Some(root));
+    }
+}

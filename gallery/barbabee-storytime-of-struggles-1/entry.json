@@ -1,0 +1,18 @@
+{
+  "id": "barbabee-storytime-of-struggles-1",
+  "name": "Barbabee's Storytime of Struggles 1",
+  "author": "Barbabee",
+  "description": "A content-packed BGEE megamod playthrough with extra classes and kits, NPCs, quests, lore and stories, plus Morpheus-style difficulty increases and game-mechanic changes. The aim is to fit in as much well-reviewed content as possible without breaking the game too much. Expect encounters that challenge your brain, plenty of ways to break the mechanics, and the freedom to play by your own ethical rules.",
+  "tags": [
+    "Quests",
+    "NPCs",
+    "Kits",
+    "Siege of Dragonspear",
+    "Tactics Remix"
+  ],
+  "game": "BGEE",
+  "featured": false,
+  "version": "1.0.0",
+  "requirements": "Baldur's Gate: Enhanced Edition with the Siege of Dragonspear DLC, Windows only (EEex)",
+  "order": 0
+}

@@ -541,3 +541,74 @@ fn unknown_lists_of_any_type_are_dropped_and_known_lists_keep_their_type() {
         parser_rules_transport_code(json!({"finished": "successfully installed"}), json!([]));
     assert!(decode_share_payload(&wrong_type).is_err());
 }
+
+const GITLAB_SOURCE_TOML: &str = "format = 2\n\n[[mods]]\nname = \"Crucible\"\ntp2 = \"crucible\"\n  [[mods.sources]]\n  id = \"primary\"\n  type = \"gitlab\"\n  repo = \"morpheus562/crucible\"\n  url = \"https://gitlab.com/morpheus562/crucible\"\n";
+
+const GITHUB_SOURCE_TOML: &str = "format = 2\n\n[[mods]]\nname = \"Tweaks\"\ntp2 = \"tweaks\"\n  [[mods.sources]]\n  id = \"primary\"\n  github = \"Owner/Tweaks\"\n  url = \"https://github.com/Owner/Tweaks\"\n";
+
+fn versioned_payload(version: u64, sources: Option<&str>, refs: Option<&str>) -> serde_json::Value {
+    json!({
+        "format_version": version,
+        "game_install": "BGEE",
+        "install_mode": "start_from_scratch",
+        "weidu_logs": {"bgee": "~MOD/MOD.TP2~ #0 #0 // Component: 1.0\n"},
+        "source_overrides": {"mod_downloads_user_toml": sources},
+        "installed_refs": {"mod_installed_refs_toml": refs},
+    })
+}
+
+fn encoded_format_version(payload: &serde_json::Value) -> serde_json::Value {
+    let code = encode_share_payload_text(&payload.to_string()).unwrap();
+    let encoded = code.strip_prefix(SHARE_CODE_PREFIX).unwrap();
+    let bytes = zlib_decompress(&base64url_decode(encoded).unwrap()).unwrap();
+    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["format_version"].clone()
+}
+
+#[test]
+fn share_code_with_gitlab_source_is_format_2() {
+    let resolved_refs = "[sources]\ncrucible = \"primary\"\n\n[resolved_repositories]\ncrucible = \"https://gitlab.com/morpheus562/crucible\"\n";
+    for payload in [
+        versioned_payload(1, Some(GITLAB_SOURCE_TOML), None),
+        versioned_payload(1, Some(GITHUB_SOURCE_TOML), Some(resolved_refs)),
+        versioned_payload(2, Some(GITLAB_SOURCE_TOML), None),
+    ] {
+        assert_eq!(encoded_format_version(&payload), json!(2));
+    }
+}
+
+#[test]
+fn share_code_without_gitlab_stays_format_1() {
+    let refs = "[sources]\ntweaks = \"primary\"\n\n[refs]\ntweaks = \"v1\"\n";
+    for payload in [
+        versioned_payload(1, Some(GITHUB_SOURCE_TOML), Some(refs)),
+        versioned_payload(1, None, None),
+    ] {
+        assert_eq!(encoded_format_version(&payload), json!(1));
+    }
+}
+
+#[test]
+fn format_2_code_imports() {
+    let code = encode_share_payload_text(
+        &versioned_payload(2, Some(GITLAB_SOURCE_TOML), None).to_string(),
+    )
+    .unwrap();
+    let payload = decode_share_payload(&code).expect("format 2 is readable");
+    assert_eq!(payload.format_version, 2);
+    assert_eq!(
+        payload.source_overrides.mod_downloads_user_toml.as_deref(),
+        Some(GITLAB_SOURCE_TOML)
+    );
+}
+
+#[test]
+fn format_3_code_is_refused() {
+    let code = encode_share_payload_text(
+        &versioned_payload(3, Some(GITLAB_SOURCE_TOML), None).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        decode_share_payload(&code).err().as_deref(),
+        Some("Unsupported modlist share format version: 3")
+    );
+}

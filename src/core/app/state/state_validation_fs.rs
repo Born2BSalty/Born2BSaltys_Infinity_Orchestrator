@@ -49,11 +49,17 @@ pub(super) fn same_windows_drive(left: &str, right: &str) -> bool {
 
 pub(super) fn has_tp2_within_depth(root: &Path, depth: usize) -> bool {
     fn walk(dir: &Path, remaining: usize) -> bool {
+        if !crate::mods::should_scan_path(dir) {
+            return false;
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             return false;
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            if !crate::mods::should_scan_path(&path) {
+                continue;
+            }
             if path.is_file() {
                 let is_tp2 = path
                     .extension()
@@ -77,3 +83,7 @@ fn windows_drive_prefix(path: &str) -> Option<&str> {
     (path.len() >= 2 && path.as_bytes()[0].is_ascii_alphabetic() && path.as_bytes()[1] == b':')
         .then(|| &path[..2])
 }
+
+#[cfg(test)]
+#[path = "state_validation_staging_tests.rs"]
+mod staging_tests;

@@ -22,6 +22,16 @@ fn row(id: &str) -> Step3ItemState {
     }
 }
 
+fn multikits_row(id: &str) -> Step3ItemState {
+    Step3ItemState {
+        tp_file: "A7-MULTIKITS/Setup-A7-MultiKits.TP2".to_string(),
+        mod_name: "A7 MultiKits".to_string(),
+        raw_line: format!("~A7-MULTIKITS/A7-MULTIKITS.TP2~ #0 #{id} // Choose a kit"),
+        block_id: "a7-multikits".to_string(),
+        ..row(id)
+    }
+}
+
 fn fixture() -> (WizardState, WorkspaceViewState) {
     let mut state = WizardState::default();
     state.step1.game_install = "BGEE".to_string();
@@ -64,6 +74,57 @@ fn next_with_saved_inputs_proceeds_to_step4_without_opening_editor() {
     assert_eq!(workspace.current_step, WorkspaceStep::Step4);
     assert!(workspace.completed_steps.contains(&WorkspaceStep::Step3));
     assert_eq!(state.step3.installer_answers, None);
+}
+
+#[test]
+fn next_with_only_unanswered_multikits_prompts_proceeds_to_step4() {
+    let (mut state, mut workspace) = fixture();
+    state.step3.bgee_items = vec![multikits_row("11"), multikits_row("12")];
+
+    assert!(request_step3_next(&mut state, &mut workspace, false));
+    assert_eq!(workspace.current_step, WorkspaceStep::Step4);
+    assert!(workspace.completed_steps.contains(&WorkspaceStep::Step3));
+    assert_eq!(state.step3.installer_answers, None);
+    assert!(
+        state
+            .step3
+            .bgee_items
+            .iter()
+            .all(|item| wlb_inputs::marker_spec(&item.raw_line).is_none())
+    );
+}
+
+#[test]
+fn next_with_mixed_missing_inputs_only_queues_required_answers() {
+    let (mut state, mut workspace) = fixture();
+    state.step3.bgee_items[0] = multikits_row("11");
+
+    assert!(!request_step3_next(&mut state, &mut workspace, false));
+    assert_eq!(workspace.current_step, WorkspaceStep::Step3);
+    assert!(!workspace.completed_steps.contains(&WorkspaceStep::Step3));
+    let editor = state.step3.installer_answers.as_ref().unwrap();
+    assert_eq!(editor.targets.len(), 1);
+    assert_eq!(editor.targets[0].tp_file, "quest.tp2");
+    assert_eq!(editor.targets[0].component_id, "12");
+}
+
+#[test]
+fn multikits_prompts_can_be_edited_manually_and_next_preserves_saved_answers() {
+    use crate::ui::step3::installer_answers_step3::{open_component, save_current};
+
+    let (mut state, mut workspace) = fixture();
+    state.step3.bgee_items = vec![multikits_row("11"), multikits_row("12")];
+    assert!(open_component(&mut state, "BGEE", 0));
+    let editor = state.step3.installer_answers.as_mut().unwrap();
+    assert!(!editor.review_missing);
+    editor.targets[0].answers[0].text = "2".to_string();
+    save_current(&mut state).unwrap();
+    let saved_line = state.step3.bgee_items[0].raw_line.clone();
+    let spec = wlb_inputs::marker_spec(&saved_line).unwrap();
+    assert_eq!(wlb_inputs::decode_answers(spec).unwrap(), ["2"]);
+
+    assert!(request_step3_next(&mut state, &mut workspace, false));
+    assert_eq!(state.step3.bgee_items[0].raw_line, saved_line);
 }
 
 #[test]

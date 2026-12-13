@@ -351,3 +351,11 @@ semantics = "install_before"
 guard = "NOT MOD_IS_INSTALLED ~EET_End.TP2~ ~0~ AND NOT MOD_IS_INSTALLED ~EET_End.TP2~ ~1~"
 target_aliases = ["EET_End.tp2", "setup-EET_End.tp2"]
 target_components = ["0", "1"]
+
+[[rules]]
+mod = "TDDZ"
+component_id = "0"
+mode = ["BG2EE", "EET"]
+tab = "BG2EE"
+kind = "warning"
+message = "Use Spellhold Studios' TDD v1.14 with TDDz, and place TDD above TDDz. For any other TDD version, do not use TDDz."

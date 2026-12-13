@@ -628,6 +628,7 @@ mod tests {
 
     fn card_in(phase: Option<FetchPhase>) -> VersionCard {
         VersionCard {
+            provider: None,
             tp2: "a".to_string(),
             name: "A".to_string(),
             status: CardStatus::Fetch,
@@ -709,6 +710,7 @@ mod tests {
 
     fn rendered_card(tp2: &str) -> (f32, String) {
         let card = VersionCard {
+            provider: None,
             tp2: tp2.to_string(),
             ..card_in(None)
         };
@@ -733,6 +735,7 @@ mod tests {
             );
         harness.run_steps(3);
         let title = card_title(&VersionCard {
+            provider: None,
             tp2: tp2.to_string(),
             ..card_in(None)
         });
@@ -758,6 +761,7 @@ mod tests {
         assert_eq!(
             painted,
             card_title(&VersionCard {
+                provider: None,
                 tp2: long_tp2.to_string(),
                 ..card_in(None)
             })
@@ -773,6 +777,7 @@ mod tests {
         use crate::app::mod_display_name::{NamesShownForTest, set_display_mod_names};
 
         let card = VersionCard {
+            provider: None,
             tp2: "biocardtweaks".to_string(),
             name: "biocardtweaks-folder".to_string(),
             ..card_in(None)

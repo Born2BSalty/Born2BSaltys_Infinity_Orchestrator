@@ -63,6 +63,16 @@ fn button(ui: &mut egui::Ui, palette: ThemePalette, text: &str) -> egui::Respons
     )
 }
 
+fn chip(ui: &egui::Ui, palette: ThemePalette, value: &str, width: f32) -> egui::Button<'static> {
+    let text: egui::WidgetText = label(value, palette, false).into();
+    egui::Button::new(text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        width,
+        egui::TextStyle::Button,
+    ))
+}
+
 fn render_cloud(
     ui: &mut egui::Ui,
     palette: ThemePalette,
@@ -72,22 +82,21 @@ fn render_cloud(
     let mut remove = None;
     let mut add = None;
     let query = form.category_editor.input.trim().to_lowercase();
+    let padding = ui.spacing().button_padding.x;
+    let width = 2.0_f32.mul_add(-padding, ui.available_width()).max(1.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
         for (index, category) in form.kept.categories.iter().enumerate() {
-            ui.push_id(index, |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(label(&format!("{category}  ×"), palette, false))
-                            .fill(redesign_border_soft(palette))
-                            .wrap(),
-                    )
-                    .on_hover_text(format!("Remove {category}"))
-                    .clicked()
-                {
-                    remove = Some(index);
-                }
-            });
+            if ui
+                .add(
+                    chip(ui, palette, &format!("{category}  ×"), width)
+                        .fill(redesign_border_soft(palette)),
+                )
+                .on_hover_text(format!("Remove {category}"))
+                .clicked()
+            {
+                remove = Some(index);
+            }
         }
         for (key, value) in available {
             if key.contains(&query)
@@ -98,10 +107,9 @@ fn render_cloud(
                     .any(|category| category.trim().to_lowercase() == *key)
                 && ui
                     .add(
-                        egui::Button::new(label(value, palette, false))
+                        chip(ui, palette, value, width)
                             .fill(redesign_input_bg(palette))
-                            .stroke(egui::Stroke::new(1.0_f32, redesign_border_soft(palette)))
-                            .wrap(),
+                            .stroke(egui::Stroke::new(1.0_f32, redesign_border_soft(palette))),
                     )
                     .clicked()
             {
@@ -112,10 +120,9 @@ fn render_cloud(
             let value = form.category_editor.input.trim();
             if ui
                 .add(
-                    egui::Button::new(label(value, palette, false))
+                    chip(ui, palette, value, width)
                         .fill(redesign_input_bg(palette))
-                        .stroke(egui::Stroke::new(1.0_f32, redesign_border_soft(palette)))
-                        .wrap(),
+                        .stroke(egui::Stroke::new(1.0_f32, redesign_border_soft(palette))),
                 )
                 .clicked()
             {
@@ -172,4 +179,69 @@ fn render_input(
         response.request_focus();
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn category_chips_wrap_at_full_cloud_width() {
+        let long = "A deliberately long category name that exceeds a narrow panel";
+        let labels = [
+            "Tweaks", "Rules", "BG1", "BG2", "BGEE", "SoD", "BG2EE", "EET", "Tutu", "BGT", "IWD",
+            "IWDEE", long,
+        ];
+        for width in [180.0_f32, 319.0, 547.0] {
+            for mode in 0..3 {
+                let ctx = egui::Context::default();
+                crate::ui::shared::redesign_fonts::install_redesign_fonts(&ctx);
+                let mut form = crate::app::source_form::from_source(
+                    &crate::app::mod_downloads::ModDownloadSource::default(),
+                    crate::app::source_form::SourceFormIdentity::default(),
+                    crate::app::step2_action::ModSourceEditDestination::GlobalDefault,
+                    "category-wrap-fixture",
+                );
+                if mode != 0 {
+                    form.kept.categories = labels.iter().map(|value| (*value).to_owned()).collect();
+                }
+                if mode == 2 {
+                    form.category_editor.input =
+                        "Custom category with another deliberately long readable name".to_owned();
+                }
+                let available = labels
+                    .iter()
+                    .map(|value| (value.to_lowercase(), (*value).to_owned()))
+                    .collect();
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0));
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = render_cloud(ui, ThemePalette::Dark, &mut form, &available);
+                        });
+                    },
+                );
+                let texts: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some(text),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(texts.len(), labels.len() + usize::from(mode == 2));
+                for text in texts {
+                    let bounds = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(bounds.left() >= 0.0 && bounds.right() <= width);
+                    assert!(
+                        text.galley.rows.len() <= if text.galley.text().len() > 30 { 6 } else { 1 }
+                    );
+                }
+            }
+        }
+    }
 }

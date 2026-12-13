@@ -36,6 +36,7 @@ pub(crate) fn fetch_github_forks(repo: &str) -> Result<Vec<Step2DiscoveredFork>,
     Ok(forks
         .into_iter()
         .map(|fork| Step2DiscoveredFork {
+            provider: super::mod_downloads::RepositoryProvider::GitHub,
             full_name: fork.full_name,
             html_url: fork.html_url,
             owner_login: fork.owner.login,

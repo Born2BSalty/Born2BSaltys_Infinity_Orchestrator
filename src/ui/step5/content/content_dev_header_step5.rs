@@ -3,7 +3,7 @@
 
 use eframe::egui;
 
-use crate::app::game_authority;
+use crate::app::game_authority::{self, GameSlot};
 use crate::app::state::WizardState;
 use crate::app::terminal::EmbeddedTerminal;
 
@@ -23,47 +23,13 @@ fn step5_title(state: &WizardState, terminal: Option<&EmbeddedTerminal>) -> Stri
     if !state.step5.install_running {
         return STEP5_TITLE.to_string();
     }
-    let Some(current_tp2) = terminal.and_then(EmbeddedTerminal::current_scripted_component_tp2)
+    let Some((slot, index, total)) = terminal.and_then(EmbeddedTerminal::install_mod_progress)
     else {
         return STEP5_TITLE.to_string();
     };
-    let current_tp2 = crate::platform_defaults::normalize_tp2_filename(&current_tp2);
-    if current_tp2.trim().is_empty() {
-        return STEP5_TITLE.to_string();
-    }
-
-    let first_progress = mod_progress_for_items(&current_tp2, &state.step3.bgee_items);
-    let second_progress = mod_progress_for_items(&current_tp2, &state.step3.bg2ee_items);
-    match (first_progress, second_progress) {
-        (Some((index, total)), None) => {
-            let first_slot_name = game_authority::first_slot_tab(&state.step1.game_install);
-            format!("{STEP5_TITLE} — Installing {first_slot_name} mod {index}/{total}")
-        }
-        (None, Some((index, total))) => {
-            format!("{STEP5_TITLE} — Installing BG2EE mod {index}/{total}")
-        }
-        _ => STEP5_TITLE.to_string(),
-    }
-}
-
-fn mod_progress_for_items(
-    current_tp2: &str,
-    items: &[crate::app::state::Step3ItemState],
-) -> Option<(usize, usize)> {
-    let mut ordered_tp2s = Vec::<String>::new();
-    for item in items.iter().filter(|item| !item.is_parent) {
-        let tp2 = crate::platform_defaults::normalize_tp2_filename(&item.tp_file);
-        if !tp2.trim().is_empty()
-            && !ordered_tp2s
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(&tp2))
-        {
-            ordered_tp2s.push(tp2);
-        }
-    }
-
-    ordered_tp2s
-        .iter()
-        .position(|tp2| tp2.eq_ignore_ascii_case(current_tp2))
-        .map(|index| (index + 1, ordered_tp2s.len()))
+    let game = match slot {
+        GameSlot::First => game_authority::first_slot_tab(&state.step1.game_install),
+        GameSlot::Second => game_authority::TAB_BG2EE,
+    };
+    format!("{STEP5_TITLE} — Installing {game} mod {index}/{total}")
 }

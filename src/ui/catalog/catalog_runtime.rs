@@ -11,11 +11,10 @@ use crate::app::app_step2_update_download::{self, Step2UpdateDownloadEvent};
 use crate::app::app_step2_update_extract::{archive, plan};
 use crate::app::app_step2_update_source_refs::{self, RemoteFileFacts};
 use crate::app::github_forks_list::{self, ForksFetch, ForksStatus};
-use crate::app::github_release_list::{
-    self, ReleaseListEvent, ReleaseListState, ReleaseListStatus,
-};
+use crate::app::github_release_list::{self, ReleaseListFetch, ReleaseListState};
 use crate::app::mod_downloads;
 use crate::app::state::{Step2DiscoveredFork, Step2UpdateAsset, VersionsSheet, WizardState};
+use crate::install_runtime::archive_store::ResolvedArchive;
 use crate::ui::workspace::versions::versions_sheets;
 
 use super::state_catalog::{
@@ -52,7 +51,7 @@ pub(crate) struct CatalogRuntime {
     pub(crate) scan_rx: Option<Receiver<ScanResult>>,
     pub(crate) transfer_rx: Option<Receiver<(u64, CatalogTransferEvent)>>,
     fork_fetch: Option<ForksFetch>,
-    release_rx: Option<Receiver<ReleaseListEvent>>,
+    release_rx: Option<ReleaseListFetch>,
     save_state: WizardState,
     source_stamp: Option<(u64, Option<SystemTime>)>,
     pending_source_choice: Option<(String, String)>,
@@ -180,9 +179,15 @@ impl CatalogRuntime {
         let (tx, rx) = mpsc::channel();
         self.transfer_rx = Some(rx);
         state.status = format!("Resolving {} selected mods\u{2026}", snapshot.sources.len());
+        let repository_session = state.editor_step2.repository_session.clone().filter(|_| {
+            snapshot
+                .sources
+                .iter()
+                .any(|source| source.gitlab.is_some())
+        });
         std::thread::spawn(move || {
             let _lease = lease;
-            run_transfer(run_id, &snapshot, &token, &tx);
+            run_transfer(run_id, &snapshot, &token, &tx, repository_session.as_ref());
         });
         Ok(run_id)
     }
@@ -317,39 +322,30 @@ impl CatalogRuntime {
                 ForksStatus::Idle | ForksStatus::Loading => {}
             }
         }
+        let list = &mut state.editor_step2.versions_ui.release_list;
         if state
             .editor_step2
             .versions_ui
             .source_form
             .as_ref()
-            .is_some_and(|form| form.repo != state.editor_step2.versions_ui.release_list.repo)
+            .is_some_and(|form| {
+                form.repo.trim() != list.repo
+                    || github_release_list::source_form_provider(form) != Some(list.key().provider)
+            })
         {
             self.release_rx = None;
-            state.editor_step2.versions_ui.release_list = ReleaseListState::default();
+            *list = ReleaseListState::default();
         }
-        if let Some(rx) = &self.release_rx {
-            match rx.try_recv() {
-                Ok(ReleaseListEvent::Finished { repo, result }) => {
-                    state.accept_releases(&repo, result);
-                    self.release_rx = None;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    let repo = state.editor_step2.versions_ui.release_list.repo.clone();
-                    state.accept_releases(&repo, Err("The release lookup stopped".to_string()));
-                    self.release_rx = None;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
+        github_release_list::poll_release_list_state(list, &mut self.release_rx);
     }
 
     pub(crate) fn open_forks(&mut self, state: &mut CatalogScreenState, tp2: &str) {
         let Some(source) = state.source(tp2).cloned() else {
             return;
         };
-        let Some(repo) = source
-            .github
-            .filter(|repo| repo.split('/').count() == 2 && !repo.trim().is_empty())
+        let Some((provider, repo)) = source
+            .repository()
+            .filter(|(_, repo)| !repo.trim().is_empty())
         else {
             return;
         };
@@ -357,27 +353,35 @@ impl CatalogRuntime {
         state.editor_step2.mod_download_forks_popup_error = None;
         state
             .editor_step2
-            .mod_download_forks_popup_tp2
+            .mod_download_forks_popup_target
+            .tp2
             .clone_from(&source.tp2);
         state
             .editor_step2
-            .mod_download_forks_popup_label
+            .mod_download_forks_popup_target
+            .label
             .clone_from(&source.name);
-        state.editor_step2.forks_list.repo = repo;
-        state.editor_step2.forks_list.status = ForksStatus::Loading;
+        state.editor_step2.forks_list = github_forks_list::ForksListState::begin(
+            repo.to_string(),
+            provider,
+            state.editor_step2.repository_session.clone(),
+        );
         state.editor_step2.versions_ui.sheet = Some(VersionsSheet::Forks);
         self.fork_fetch = None;
     }
 
-    pub(crate) fn request_releases(&mut self, state: &mut CatalogScreenState, repo: String) {
-        state
-            .editor_step2
-            .versions_ui
-            .release_list
-            .repo
-            .clone_from(&repo);
-        state.editor_step2.versions_ui.release_list.status = ReleaseListStatus::Loading;
-        self.release_rx = Some(github_release_list::spawn_release_list_fetch(repo, false));
+    pub(crate) fn request_releases(
+        &mut self,
+        state: &mut CatalogScreenState,
+        repo: String,
+        provider: mod_downloads::RepositoryProvider,
+    ) {
+        state.editor_step2.versions_ui.release_list = ReleaseListState::begin(
+            repo,
+            provider,
+            state.editor_step2.repository_session.clone(),
+        );
+        self.release_rx = None;
     }
 
     pub(crate) fn use_fork(
@@ -386,8 +390,8 @@ impl CatalogRuntime {
         discovered: &Step2DiscoveredFork,
     ) {
         let mut form = versions_sheets::seed_source_form_from_fork(
-            &state.editor_step2.mod_download_forks_popup_tp2,
-            &state.editor_step2.mod_download_forks_popup_label,
+            &state.editor_step2.mod_download_forks_popup_target.tp2,
+            &state.editor_step2.mod_download_forks_popup_target.label,
             discovered,
         );
         form.card_key = format!(
@@ -451,7 +455,11 @@ pub(crate) fn scan_local_sources(
     let mut names = BTreeMap::new();
     let error = if root.is_dir() {
         let mut error = None;
-        for entry in walkdir::WalkDir::new(root).follow_links(false) {
+        for entry in walkdir::WalkDir::new(root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| crate::mods::should_scan_path(entry.path()))
+        {
             match entry {
                 Ok(entry)
                     if entry.file_type().is_file()
@@ -504,7 +512,12 @@ pub(crate) fn resolver_request(
         tp_file: source.tp2.clone(),
         label: source.name.clone(),
         source_id: source.source_id.clone(),
-        repo: source.github.clone().unwrap_or_default(),
+        provider: source.repository().map(|(provider, _)| provider),
+        exact_gitlab: source.exact_gitlab.clone(),
+        gitlab_context: None,
+        repo: source
+            .repository()
+            .map_or_else(String::new, |(_, repo)| repo.to_string()),
         exact_github: source.exact_github.clone(),
         source_url: source.url.clone(),
         channel: source.channel.clone(),
@@ -527,11 +540,20 @@ fn run_transfer(
     snapshot: &CatalogTransferSnapshot,
     cancel: &Arc<AtomicBool>,
     tx: &Sender<(u64, CatalogTransferEvent)>,
+    repository_session: Option<&github_release_list::RepositorySession>,
 ) {
     let mut settled = BTreeSet::new();
     if !cancel.load(Ordering::Relaxed) {
         let rx = app_step2_update_check_worker::spawn_update_check_worker(
-            snapshot.sources.iter().map(resolver_request).collect(),
+            snapshot
+                .sources
+                .iter()
+                .map(|source| {
+                    let mut request = resolver_request(source);
+                    request.gitlab_context = repository_session.cloned();
+                    request
+                })
+                .collect(),
         );
         let outcomes = loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
@@ -551,8 +573,19 @@ fn run_transfer(
                 break Vec::new();
             }
         };
+        if repository_session.is_some_and(github_release_list::RepositorySession::has_changed) {
+            cancel.store(true, Ordering::Relaxed);
+        }
         if !cancel.load(Ordering::Relaxed) {
-            transfer_resolved(run_id, snapshot, outcomes, cancel, tx, &mut settled);
+            transfer_resolved(
+                run_id,
+                snapshot,
+                outcomes,
+                cancel,
+                tx,
+                &mut settled,
+                repository_session,
+            );
         }
     }
     for source in &snapshot.sources {
@@ -576,6 +609,7 @@ fn transfer_resolved(
     cancel: &Arc<AtomicBool>,
     tx: &Sender<(u64, CatalogTransferEvent)>,
     settled: &mut BTreeSet<String>,
+    repository_session: Option<&github_release_list::RepositorySession>,
 ) {
     let mut resolved = collect_resolved_assets(run_id, outcomes, tx, settled);
     if archive_destinations_conflict(&snapshot.destination.archives, &resolved.assets) {
@@ -586,12 +620,27 @@ fn transfer_resolved(
         }
         return;
     }
-    let success = download_resolved_assets(run_id, snapshot, &resolved.assets, cancel, tx, settled);
+    let archives = if repository_session.is_some() {
+        download_resolved_assets_with_session(
+            run_id,
+            snapshot,
+            &resolved.assets,
+            cancel,
+            tx,
+            settled,
+            repository_session,
+        )
+    } else {
+        download_resolved_assets(run_id, snapshot, &resolved.assets, cancel, tx, settled)
+    };
+    if repository_session.is_some_and(|session| !session.is_current()) {
+        cancel.store(true, Ordering::Relaxed);
+    }
     extract_resolved_assets(
         run_id,
         snapshot,
         &mut resolved,
-        success,
+        archives,
         cancel,
         tx,
         settled,
@@ -651,6 +700,9 @@ fn collect_resolved_assets(
                 asset_name: name.clone(),
                 asset_url: url.clone(),
                 installed_source_ref: outcome.source_ref,
+                resolved_repository: app_step2_update_source_refs::canonical_resolved_repository(
+                    &outcome.source_url,
+                ),
             });
         } else {
             settled.insert(key.clone());
@@ -677,13 +729,26 @@ fn download_resolved_assets(
     cancel: &Arc<AtomicBool>,
     tx: &Sender<(u64, CatalogTransferEvent)>,
     settled: &mut BTreeSet<String>,
-) -> BTreeSet<usize> {
-    let rx = app_step2_update_download::spawn_global_download(
+) -> BTreeMap<usize, ResolvedArchive> {
+    download_resolved_assets_with_session(run_id, snapshot, assets, cancel, tx, settled, None)
+}
+
+fn download_resolved_assets_with_session(
+    run_id: u64,
+    snapshot: &CatalogTransferSnapshot,
+    assets: &[Step2UpdateAsset],
+    cancel: &Arc<AtomicBool>,
+    tx: &Sender<(u64, CatalogTransferEvent)>,
+    settled: &mut BTreeSet<String>,
+    repository_session: Option<&github_release_list::RepositorySession>,
+) -> BTreeMap<usize, ResolvedArchive> {
+    let rx = app_step2_update_download::spawn_global_download_with_session(
         snapshot.destination.archives.clone(),
         assets.to_vec(),
         Arc::clone(cancel),
+        repository_session.cloned(),
     );
-    let mut success = BTreeSet::new();
+    let mut archives = BTreeMap::new();
     while let Ok(event) = rx.recv() {
         match event {
             Step2UpdateDownloadEvent::AssetProgress {
@@ -705,20 +770,28 @@ fn download_resolved_assets(
                 }
             }
             Step2UpdateDownloadEvent::AssetDone {
-                index, ok, error, ..
+                index,
+                ok,
+                error,
+                archive,
+                ..
             } => {
                 if let Some(asset) = assets.get(index) {
-                    if ok {
-                        success.insert(index);
+                    if let (true, Some(archive)) = (ok, archive) {
+                        archives.insert(index, archive);
                     } else {
                         let key = mod_downloads::normalize_mod_download_tp2(&asset.tp_file);
                         settled.insert(key.clone());
                         let outcome = if cancel.load(Ordering::Relaxed) {
                             CatalogItemOutcome::Canceled
                         } else {
-                            CatalogItemOutcome::Failed(
-                                error.unwrap_or_else(|| "Download failed".to_string()),
-                            )
+                            CatalogItemOutcome::Failed(error.unwrap_or_else(|| {
+                                if ok {
+                                    "The download did not return an archive path".to_string()
+                                } else {
+                                    "Download failed".to_string()
+                                }
+                            }))
                         };
                         emit(tx, run_id, CatalogTransferEvent::Item { tp2: key, outcome });
                     }
@@ -727,29 +800,40 @@ fn download_resolved_assets(
             Step2UpdateDownloadEvent::Finished(_) => break,
         }
     }
-    success
+    archives
 }
 
 fn extract_resolved_assets(
     run_id: u64,
     snapshot: &CatalogTransferSnapshot,
     resolved: &mut ResolvedCatalogAssets,
-    success: BTreeSet<usize>,
+    archives: BTreeMap<usize, ResolvedArchive>,
     cancel: &Arc<AtomicBool>,
     tx: &Sender<(u64, CatalogTransferEvent)>,
     settled: &mut BTreeSet<String>,
 ) {
-    for index in success {
+    for (index, downloaded_archive) in archives {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let asset = &resolved.assets[index];
         let key = mod_downloads::normalize_mod_download_tp2(&asset.tp_file);
-        let Some(source) = snapshot
-            .sources
-            .iter()
-            .find(|source| mod_downloads::normalize_mod_download_tp2(&source.tp2) == key)
-        else {
+        let Some(source) = snapshot.sources.iter().find(|source| {
+            mod_downloads::normalize_mod_download_tp2(&source.tp2) == key
+                && mod_downloads::normalize_source_id(&source.source_id)
+                    == mod_downloads::normalize_source_id(&asset.source_id)
+        }) else {
+            settled.insert(key.clone());
+            emit(
+                tx,
+                run_id,
+                CatalogTransferEvent::Item {
+                    tp2: key,
+                    outcome: CatalogItemOutcome::Failed(
+                        "Downloaded source is no longer available".to_string(),
+                    ),
+                },
+            );
             continue;
         };
         emit(
@@ -757,7 +841,7 @@ fn extract_resolved_assets(
             run_id,
             CatalogTransferEvent::Progress(format!("Extracting {}\u{2026}", asset.label)),
         );
-        let job = plan::build_global_extract_job(
+        let mut job = plan::build_global_extract_job(
             asset,
             source,
             &snapshot.destination.archives,
@@ -765,6 +849,8 @@ fn extract_resolved_assets(
             &snapshot.destination.backup_root,
             resolved.remote.remove(&key),
         );
+        job.logical_archive_name = Some(app_step2_update_download::archive_file_name(asset));
+        job.archive_path = downloaded_archive.path;
         let result = archive::extract_one_archive_global(&job).and_then(|(root, record)| {
             let folder = snapshot.destination.mods_root.to_string_lossy();
             let path = app_step2_update_source_refs::mods_folder_refs_path(&folder)
@@ -821,3 +907,236 @@ mod sentrizeal_tests {
         assert!(!requests[2].contains("Range:"));
     }
 }
+
+#[cfg(test)]
+mod gitlab_gl5_tests {
+    use super::*;
+    use crate::app::app_step2_update_check::{alternative_outcome, version_asset};
+
+    #[test]
+    fn gitlab_actual_catalog_collect_and_versions_preserve_same_exact_alternative_tuple() {
+        let outcome = alternative_outcome();
+        let versions = version_asset(&outcome);
+        let (tx, _) = mpsc::channel();
+        let resolved = collect_resolved_assets(7, vec![outcome], &tx, &mut BTreeSet::new());
+        assert_eq!(resolved.assets.len(), 1);
+        let catalog = &resolved.assets[0];
+        assert_eq!(catalog.source_id, versions.source_id);
+        assert_eq!(catalog.resolved_repository, versions.resolved_repository);
+        assert_eq!(catalog.asset_url, versions.asset_url);
+        assert_eq!(catalog.tag, versions.tag);
+        let source = crate::app::mod_source_history::source();
+        let job = plan::build_global_extract_job(
+            catalog,
+            &source,
+            Path::new("archives"),
+            Path::new("mods"),
+            Path::new("backups"),
+            None,
+        );
+        assert_eq!(job.installed_source_id.as_deref(), Some("kept-id"));
+        assert_eq!(job.installed_source_ref.as_deref(), Some("v1.2"));
+        assert_eq!(job.resolved_repository, catalog.resolved_repository);
+    }
+}
+
+#[cfg(test)]
+mod gitlab_gl6_tests {
+    use super::super::catalog_tests::{FixtureRoot, destination};
+    use super::*;
+
+    #[test]
+    fn gitlab_gl6_frozen_catalog_rejects_mismatched_source_id_before_filesystem_work() {
+        let source = crate::app::mod_source_history::source();
+        let outcome = crate::app::app_step2_update_check::alternative_outcome();
+        let (tx, rx) = mpsc::channel();
+        let mut settled = BTreeSet::new();
+        let mut resolved = collect_resolved_assets(7, vec![outcome], &tx, &mut settled);
+        resolved.assets[0].source_id = "different-source-id".to_string();
+        let root = FixtureRoot::new();
+        let snapshot = CatalogTransferSnapshot {
+            generation: 1,
+            sources: vec![source],
+            destination: destination(&root),
+        };
+        extract_resolved_assets(
+            7,
+            &snapshot,
+            &mut resolved,
+            BTreeMap::from([(
+                0,
+                ResolvedArchive {
+                    path: snapshot.destination.archives.join("unused.zip"),
+                    hash: String::new(),
+                },
+            )]),
+            &Arc::new(AtomicBool::new(false)),
+            &tx,
+            &mut settled,
+        );
+        assert_eq!(settled, BTreeSet::from(["gl5mod".to_string()]));
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(&events[0], (7, CatalogTransferEvent::Item { outcome: CatalogItemOutcome::Failed(error), .. }) if error.contains("no longer available"))
+        );
+        for path in [
+            &snapshot.destination.mods_root,
+            &snapshot.destination.archives,
+            &snapshot.destination.backup_root,
+        ] {
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn gitlab_gl6_catalog_transfer_poll_discards_previous_run_and_finished_events() {
+        let mut runtime = CatalogRuntime {
+            running: true,
+            run_id: 8,
+            ..Default::default()
+        };
+        let mut state = CatalogScreenState::default();
+        assert!(!runtime.accept_transfer(
+            &mut state,
+            7,
+            CatalogTransferEvent::Item {
+                tp2: "gl5mod".to_string(),
+                outcome: CatalogItemOutcome::Completed("old".to_string())
+            }
+        ));
+        assert!(runtime.outcomes.is_empty());
+        assert!(runtime.accept_transfer(
+            &mut state,
+            8,
+            CatalogTransferEvent::Item {
+                tp2: "gl5mod".to_string(),
+                outcome: CatalogItemOutcome::Failed("current".to_string())
+            }
+        ));
+        assert_eq!(
+            runtime.outcomes.get("gl5mod"),
+            Some(&CatalogItemOutcome::Failed("current".to_string()))
+        );
+        assert!(runtime.accept_transfer(&mut state, 8, CatalogTransferEvent::Finished));
+        assert!(!runtime.running);
+        assert!(!runtime.accept_transfer(
+            &mut state,
+            8,
+            CatalogTransferEvent::Progress("late".to_string())
+        ));
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::super::catalog_tests::{FixtureRoot, destination, write_archive};
+    use super::*;
+
+    #[test]
+    fn catalog_transfer_extracts_hash_named_archive_without_a_plain_alias() {
+        use crate::app::app_step2_update_check::{alternative_outcome, version_asset};
+        use crate::install_runtime::archive_store::{
+            ARCHIVE_INDEX_FILENAME, hash_file, stored_filename,
+        };
+        use std::io::{self, BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let root = FixtureRoot::new();
+        let snapshot = CatalogTransferSnapshot {
+            generation: 1,
+            sources: vec![crate::app::mod_source_history::source()],
+            destination: destination(&root),
+        };
+        let refs_path = app_step2_update_source_refs::mods_folder_refs_path(
+            &snapshot.destination.mods_root.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(refs_path.starts_with(root.join("config")));
+        let fixture = root.join("served.zip");
+        write_archive(&fixture, &[("gl5mod/setup-gl5mod.tp2", b"BACKUP ~backup~")]);
+        let body = std::fs::read(&fixture).unwrap();
+        let hash = hash_file(&fixture).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut outcome = alternative_outcome();
+        outcome.source_url.clear();
+        outcome.asset_url = Some(format!("http://{}/mod.zip", listener.local_addr().unwrap()));
+        let logical_name = app_step2_update_download::archive_file_name(&version_asset(&outcome));
+        let (tx, rx) = mpsc::channel();
+        let mut settled = BTreeSet::new();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let timeout = Duration::from_secs(10);
+                let deadline = Instant::now() + timeout;
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "Catalog request did not arrive");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("Catalog fixture accept failed: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(timeout)).unwrap();
+                stream.set_write_timeout(Some(timeout)).unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            });
+            transfer_resolved(
+                7,
+                &snapshot,
+                vec![outcome],
+                &Arc::new(AtomicBool::new(false)),
+                &tx,
+                &mut settled,
+                None,
+            );
+        });
+
+        let installed_root = snapshot.destination.mods_root.join("gl5mod");
+        assert!(installed_root.join("setup-gl5mod.tp2").is_file());
+        assert_eq!(settled, BTreeSet::from(["gl5mod".to_string()]));
+        assert!(rx.try_iter().any(|(_, event)| {
+            matches!(
+                event,
+                CatalogTransferEvent::Item {
+                    outcome: CatalogItemOutcome::Completed(_),
+                    ..
+                }
+            )
+        }));
+        let archives = &snapshot.destination.archives;
+        let saved_name = stored_filename(&logical_name, &hash);
+        assert_eq!(std::fs::read(archives.join(&saved_name)).unwrap(), body);
+        let entries = std::fs::read_dir(archives)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            entries,
+            BTreeSet::from([saved_name, ARCHIVE_INDEX_FILENAME.to_string()])
+        );
+        let refs = app_step2_update_source_refs::load_refs_file_at(&refs_path);
+        let record = &refs.archives["gl5mod"];
+        assert_eq!(record.name, logical_name);
+        assert_eq!(record.hash, hash);
+    }
+}
+
+#[cfg(test)]
+#[path = "catalog_staging_tests.rs"]
+mod staging_tests;

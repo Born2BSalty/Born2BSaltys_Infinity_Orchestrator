@@ -10,7 +10,7 @@ use crate::ui::step5::state_step5::Step5ConsoleViewState;
 
 pub(crate) fn render_console(
     ui: &mut egui::Ui,
-    state: &mut WizardState,
+    state: &WizardState,
     console_view: &mut Step5ConsoleViewState,
     terminal: Option<&mut EmbeddedTerminal>,
     terminal_error: Option<&str>,
@@ -95,16 +95,4 @@ pub(crate) fn render_status_and_input(
             terminal.as_deref(),
         );
     });
-
-    if !state.step5.last_status_text.trim().is_empty() {
-        let status = state.step5.last_status_text.clone();
-        ui.add_space(crate::ui::shared::layout_tokens_global::SPACE_XS * 0.5);
-        ui.horizontal(|ui| {
-            let width = ui.available_width().max(320.0);
-            ui.add_sized(
-                [width, 0.0],
-                egui::Label::new(crate::ui::shared::typography_global::weak(status)),
-            );
-        });
-    }
 }

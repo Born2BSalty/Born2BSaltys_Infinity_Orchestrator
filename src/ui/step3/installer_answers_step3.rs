@@ -318,6 +318,7 @@ pub(crate) fn open_missing(state: &mut WizardState) -> bool {
         let prompt_eval = prompt_context_for_tab(state, game_tab);
         for (index, item) in items_for_tab(state, game_tab).iter().enumerate() {
             if !has_saved_answers(&item.raw_line)
+                && normalize_mod_download_tp2(&item.tp_file) != "a7-multikits"
                 && let Some(target) = make_target(state, game_tab, index, &prompt_eval)
             {
                 targets.push(target);

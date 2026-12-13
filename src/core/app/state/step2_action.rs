@@ -32,12 +32,14 @@ pub enum Step2Action {
     OpenModDownloadsUserSource,
     ReloadModDownloadSources,
     DiscoverModDownloadForks {
+        provider: super::mod_downloads::RepositoryProvider,
         tp2: String,
         label: String,
         repo: String,
     },
     SaveSourceForm,
     RequestReleaseList {
+        provider: super::mod_downloads::RepositoryProvider,
         repo: String,
     },
     UseKnownSource {

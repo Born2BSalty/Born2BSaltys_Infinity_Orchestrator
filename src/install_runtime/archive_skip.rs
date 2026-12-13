@@ -400,6 +400,7 @@ mod tests {
 
     fn asset(tp: &str, src: &str, tag: &str, name: &str) -> Step2UpdateAsset {
         Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: tp.to_string(),
             label: tp.to_string(),

@@ -29,9 +29,52 @@ pub fn render(
     disable_prev: bool,
     left_status: Option<&str>,
 ) -> NavBarOutcome {
-    let mut outcome = NavBarOutcome::default();
+    render_navigation(
+        ui,
+        palette,
+        current.next(),
+        &PreviousButton {
+            label: "Previous",
+            disabled: disable_prev,
+            disabled_tooltip: PREV_DISABLED_TOOLTIP,
+        },
+        left_status,
+    )
+}
 
-    let is_last = current.next().is_none();
+pub(crate) fn render_gallery_install(
+    ui: &mut egui::Ui,
+    palette: ThemePalette,
+    disabled: bool,
+) -> bool {
+    render_navigation(
+        ui,
+        palette,
+        None,
+        &PreviousButton {
+            label: "Back to gallery",
+            disabled,
+            disabled_tooltip: "Available after installation stops",
+        },
+        None,
+    )
+    .prev_clicked
+}
+
+struct PreviousButton {
+    label: &'static str,
+    disabled: bool,
+    disabled_tooltip: &'static str,
+}
+
+fn render_navigation(
+    ui: &mut egui::Ui,
+    palette: ThemePalette,
+    next: Option<WorkspaceStep>,
+    previous: &PreviousButton,
+    left_status: Option<&str>,
+) -> NavBarOutcome {
+    let mut outcome = NavBarOutcome::default();
 
     ui.add_space(20.0);
     let top_y = ui.cursor().top();
@@ -47,20 +90,19 @@ pub fn render(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
 
-        let prev_disabled = disable_prev;
         let prev_resp = glyph_btn(
             ui,
             palette,
             GlyphSide::Leading(ARROW_BACK),
-            "Previous",
+            previous.label,
             false,
-            prev_disabled,
+            previous.disabled,
         );
-        if prev_resp.clicked() && !prev_disabled {
+        if prev_resp.clicked() && !previous.disabled {
             outcome.prev_clicked = true;
         }
-        if prev_disabled {
-            prev_resp.on_hover_text(PREV_DISABLED_TOOLTIP);
+        if previous.disabled {
+            prev_resp.on_hover_text(previous.disabled_tooltip);
         }
         if let Some(status) = left_status.filter(|text| !text.trim().is_empty()) {
             render_left_status(ui, palette, status);
@@ -68,33 +110,27 @@ pub fn render(
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            if is_last {
-                ui.label(
-                    egui::RichText::new("final step")
-                        .size(14.0)
-                        .family(egui::FontFamily::Name("poppins_light".into()))
-                        .color(redesign_text_faint(palette)),
-                );
-            } else {
-                let resp = glyph_btn(
-                    ui,
-                    palette,
-                    GlyphSide::Trailing(ARROW_FWD),
-                    "Next",
-                    true,
-                    false,
-                );
-                if resp.clicked() {
-                    outcome.next_clicked = true;
-                }
-                let hint = format!("next: {}", current.next().map_or("", WorkspaceStep::label));
-                ui.label(
-                    egui::RichText::new(hint)
-                        .size(14.0)
-                        .family(egui::FontFamily::Name("poppins_light".into()))
-                        .color(redesign_text_faint(palette)),
-                );
-            }
+            let hint = next.map_or_else(
+                || "final step".to_string(),
+                |next| {
+                    let resp = glyph_btn(
+                        ui,
+                        palette,
+                        GlyphSide::Trailing(ARROW_FWD),
+                        "Next",
+                        true,
+                        false,
+                    );
+                    outcome.next_clicked = resp.clicked();
+                    format!("next: {}", next.label())
+                },
+            );
+            ui.label(
+                egui::RichText::new(hint)
+                    .size(14.0)
+                    .family(egui::FontFamily::Name("poppins_light".into()))
+                    .color(redesign_text_faint(palette)),
+            );
         });
     });
 

@@ -62,8 +62,8 @@ pub(crate) fn render_catalog_selector(
         visuals.window_stroke = egui::Stroke::new(1.0_f32, redesign_border_strong(palette));
         visuals.menu_corner_radius = egui::CornerRadius::same(3);
         let repository = selected
-            .github
-            .as_deref()
+            .repository()
+            .map(|(_, repo)| repo)
             .map(str::trim)
             .filter(|repo| !repo.is_empty())
             .map_or_else(
@@ -75,7 +75,16 @@ pub(crate) fn render_catalog_selector(
                         label.to_string()
                     }
                 },
-                |repo| format!("GitHub · {repo}"),
+                |repo| {
+                    format!(
+                        "{} · {repo}",
+                        if selected.gitlab.is_some() {
+                            "GitLab"
+                        } else {
+                            "GitHub"
+                        }
+                    )
+                },
             );
         let rule_words = crate::app::versions_view::rule_words(selected);
         let rule = format!("Version: {rule_words}");
@@ -354,9 +363,18 @@ fn catalog_source_row(
             &source.source_label
         }
     );
-    let location = source.github.as_deref().map_or_else(
+    let location = source.repository().map_or_else(
         || source.url.clone(),
-        |repo| format!("GitHub \u{b7} {repo}"),
+        |(provider, repo)| {
+            format!(
+                "{} \u{b7} {repo}",
+                if provider == mod_downloads::RepositoryProvider::GitLab {
+                    "GitLab"
+                } else {
+                    "GitHub"
+                }
+            )
+        },
     );
     let rule = format!("Version: {}", crate::app::versions_view::rule_words(source));
     let lines = [heading, location, rule];
@@ -416,6 +434,9 @@ fn popup_frame(palette: ThemePalette) -> egui::Frame {
 
 fn find_forks_action(card: &VersionCard) -> Step2Action {
     Step2Action::DiscoverModDownloadForks {
+        provider: card
+            .provider
+            .unwrap_or(mod_downloads::RepositoryProvider::GitHub),
         tp2: card.tp2.clone(),
         label: card.name.clone(),
         repo: card.repo.clone().unwrap_or_default(),

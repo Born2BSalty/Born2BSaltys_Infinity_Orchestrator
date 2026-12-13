@@ -299,6 +299,7 @@ pub(crate) fn overlay_workspace_wlb(
     let output = rewrite_payload(&base, |obj| {
         let original = obj.clone();
         overlay_workspace_logs(obj, workspace);
+        crate::app::modlist_share::stamp_share_format_version(obj);
         changed = *obj != original;
     })?;
     Ok(if changed { output } else { base })
@@ -430,7 +431,22 @@ fn rewrite_payload(
 ) -> Result<String, String> {
     let mut payload = decode_payload_object(code)?;
     edit(&mut payload);
+    crate::app::modlist_share::stamp_share_format_version(&mut payload);
 
+    let out_bytes =
+        serde_json::to_vec(&payload).map_err(|err| format!("re-serialize failed: {err}"))?;
+    let recompressed = zlib_compress(&out_bytes)?;
+    Ok(format!(
+        "{SHARE_CODE_PREFIX}{}",
+        base64url_encode(&recompressed)
+    ))
+}
+
+pub(crate) fn restamp_share_format_version(code: &str) -> Result<String, String> {
+    let mut payload = decode_payload_object(code)?;
+    if !crate::app::modlist_share::stamp_share_format_version(&mut payload) {
+        return Ok(code.to_string());
+    }
     let out_bytes =
         serde_json::to_vec(&payload).map_err(|err| format!("re-serialize failed: {err}"))?;
     let recompressed = zlib_compress(&out_bytes)?;
@@ -588,17 +604,12 @@ pub fn build_archive_meta_from_install_lock(
     destination: &str,
     archive_dir: &std::path::Path,
 ) -> Vec<ArchiveMeta> {
-    use crate::install_runtime::archive_store::{InstallArchiveLock, stored_filename};
+    use crate::install_runtime::archive_store::{ArchiveIndex, InstallArchiveLock};
     let lock = InstallArchiveLock::load(destination);
+    let index = ArchiveIndex::load(archive_dir);
     let mut out = Vec::with_capacity(lock.resolved.len());
     for (name, hash) in &lock.resolved {
-        let stored = archive_dir.join(stored_filename(name, hash));
-        let deterministic = archive_dir.join(name);
-        let size = std::fs::metadata(&stored)
-            .or_else(|_| std::fs::metadata(&deterministic))
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .map(|m| m.len());
+        let size = index.installed_archive_size(archive_dir, name, hash);
         let Some(size) = size else {
             continue;
         };
@@ -1305,6 +1316,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let mk = |tp: &str, src: &str, tag: &str, name: &str| Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: tp.to_string(),
             label: tp.to_string(),
@@ -1488,6 +1500,59 @@ mod tests {
         assert!(v.get("author").is_none());
         assert!(v.get("description").is_none());
         assert!(v.get("forked_from").is_none());
+    }
+
+    #[test]
+    fn rewrite_keeps_gitlab_payload_at_format_2() {
+        let base = make_base(&json!({
+            "format_version": 1,
+            "game_install": "BGEE",
+            "install_mode": "start_from_scratch",
+            "source_overrides": {
+                "mod_downloads_user_toml": "format = 2\n\n[[mods]]\nname = \"Crucible\"\ntp2 = \"crucible\"\n  [[mods.sources]]\n  id = \"primary\"\n  type = \"gitlab\"\n  repo = \"morpheus562/crucible\"\n  url = \"https://gitlab.com/morpheus562/crucible\"\n",
+            },
+        }));
+
+        let renamed = set_packed_name(&base, "Crucible list").unwrap();
+        assert_eq!(decode_payload(&renamed)["format_version"], json!(2));
+
+        let rewritten = set_allow_auto_install(&renamed, false).unwrap();
+        let v = decode_payload(&rewritten);
+        assert_eq!(v["format_version"], json!(2));
+        assert_eq!(v["name"], json!("Crucible list"));
+    }
+
+    #[test]
+    fn restamp_turns_stored_v1_gitlab_code_into_v2() {
+        let stored = make_base(&json!({
+            "format_version": 1,
+            "game_install": "BGEE",
+            "install_mode": "start_from_scratch",
+            "source_overrides": {
+                "mod_downloads_user_toml": "format = 2\n\n[[mods]]\nname = \"Crucible\"\ntp2 = \"crucible\"\n  [[mods.sources]]\n  id = \"primary\"\n  type = \"gitlab\"\n  repo = \"morpheus562/crucible\"\n  url = \"https://gitlab.com/morpheus562/crucible\"\n",
+            },
+        }));
+
+        let restamped = restamp_share_format_version(&stored).unwrap();
+
+        assert_ne!(restamped, stored);
+        let v = decode_payload(&restamped);
+        assert_eq!(v["format_version"], json!(2));
+        assert_eq!(v["game_install"], json!("BGEE"));
+    }
+
+    #[test]
+    fn restamp_leaves_v1_github_code_byte_identical() {
+        let stored = make_base(&json!({
+            "format_version": 1,
+            "game_install": "BGEE",
+            "install_mode": "start_from_scratch",
+            "source_overrides": {
+                "mod_downloads_user_toml": "format = 2\n\n[[mods]]\nname = \"Tweaks\"\ntp2 = \"cdtweaks\"\n  [[mods.sources]]\n  id = \"primary\"\n  type = \"github\"\n  repo = \"Gibberlings3/Tweaks-Anthology\"\n  url = \"https://github.com/Gibberlings3/Tweaks-Anthology\"\n",
+            },
+        }));
+
+        assert_eq!(restamp_share_format_version(&stored).unwrap(), stored);
     }
 }
 

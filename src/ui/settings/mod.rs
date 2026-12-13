@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Born2BSalty
 
+pub(crate) mod gitlab_auth_popup;
 pub mod oauth_glue;
 pub mod page_settings;
 pub mod state_settings;

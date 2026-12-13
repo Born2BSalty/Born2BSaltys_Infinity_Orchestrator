@@ -6,19 +6,23 @@ use eframe::egui;
 use crate::app::state::{Step5State, WizardState};
 use crate::app::step5::install_flow::step3_install_block_reason;
 use crate::registry::operations;
-use crate::ui::install::state_install::InstallStage;
+use crate::ui::install::state_install::{
+    InstallScreenState, InstallStage, PipelineKind, ReviewOrigin,
+};
 use crate::ui::orchestrator::nav_destination::NavDestination;
 use crate::ui::orchestrator::orchestrator_app::OrchestratorApp;
 use crate::ui::orchestrator::page_router;
 use crate::ui::orchestrator::widgets::help_button::{self, HelpPage};
-use crate::ui::orchestrator::widgets::render_screen_title;
+use crate::ui::orchestrator::widgets::{BtnOpts, redesign_btn, render_screen_title};
 use crate::ui::shared::redesign_tokens::{
     REDESIGN_BORDER_RADIUS_U8, REDESIGN_BORDER_WIDTH_PX, ThemePalette, redesign_border_strong,
     redesign_shell_bg, redesign_text_primary,
 };
 use crate::ui::step5::action_step5::Step5Action;
+use crate::ui::workspace::state_workspace::WorkspaceStep;
 use crate::ui::workspace::step5::state_workspace_step5::PostInstallAction;
 use crate::ui::workspace::step5::{post_install_actions, success_banner};
+use crate::ui::workspace::{workspace_nav_bar, workspace_progress_bar, workspace_view};
 
 const FALLBACK_NAME: &str = "Shared modlist";
 
@@ -27,26 +31,14 @@ pub enum StageInstallingOutcome {
     #[default]
     Stay,
     Back(InstallStage),
+    BackToGallery,
     BackAfterCompletedInstall,
     Nav(NavDestination),
 }
 
 pub fn render(ui: &mut egui::Ui, orchestrator: &mut OrchestratorApp) -> StageInstallingOutcome {
     let palette = orchestrator.theme_palette;
-
-    let name = orchestrator
-        .install_screen_state
-        .parsed_preview
-        .as_ref()
-        .and_then(|p| p.name.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(FALLBACK_NAME)
-        .to_string();
-
-    let mut outcome = render_header(ui, orchestrator, palette, &name);
-    ui.add_space(10.0);
-
+    let gallery = is_gallery_install(&orchestrator.install_screen_state);
     let dest = orchestrator
         .install_screen_state
         .destination
@@ -58,14 +50,85 @@ pub fn render(ui: &mut egui::Ui, orchestrator: &mut OrchestratorApp) -> StageIns
         .iter()
         .find(|e| e.destination_folder.trim() == dest && !dest.is_empty())
         .cloned();
+    let registered_name = entry.as_ref().filter(|_| gallery).map(|e| e.name.as_str());
+    let name = orchestrator
+        .install_screen_state
+        .parsed_preview
+        .as_ref()
+        .and_then(|p| p.name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| registered_name.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(FALLBACK_NAME)
+        .to_string();
+
+    let mut outcome = if gallery {
+        render_gallery_header(ui, palette, &name);
+        StageInstallingOutcome::Stay
+    } else {
+        render_header(ui, orchestrator, palette, &name)
+    };
+    ui.add_space(10.0);
     sync_share_provenance(orchestrator, entry.as_ref());
 
-    let entry_for_row = entry.clone().unwrap_or_default();
+    let fallback_entry = crate::registry::model::ModlistEntry::default();
+    let entry_for_row = entry.as_ref().unwrap_or(&fallback_entry);
+    let (action, post_install_action) = if gallery {
+        workspace_progress_bar::render_gallery_install(ui, palette);
+        workspace_view::render_step_body(ui, palette, WorkspaceStep::Step5, |ui| {
+            render_body(ui, orchestrator, entry_for_row)
+        })
+    } else {
+        render_body(ui, orchestrator, entry_for_row)
+    };
 
-    success_banner::render(ui, palette, &orchestrator.wizard_state, &entry_for_row);
+    request_install_start(orchestrator, action.as_ref(), entry.is_some());
 
-    let post_install_action: Option<PostInstallAction> =
-        post_install_actions::render(ui, palette, &orchestrator.wizard_state, &entry_for_row);
+    if gallery
+        && workspace_nav_bar::render_gallery_install(
+            ui,
+            palette,
+            !gallery_back_available(orchestrator),
+        )
+    {
+        outcome = StageInstallingOutcome::BackToGallery;
+    }
+
+    match post_install_action {
+        Some(PostInstallAction::ReturnToHome) => {
+            outcome = StageInstallingOutcome::Nav(NavDestination::Home);
+        }
+        Some(PostInstallAction::OpenGameFolder) => {
+            open_game_folder_after_install(orchestrator, entry, &name, &dest);
+        }
+        None => {}
+    }
+
+    outcome
+}
+
+pub(crate) const fn is_gallery_install(state: &InstallScreenState) -> bool {
+    matches!(state.review.origin, ReviewOrigin::Details)
+        && matches!(state.pipeline_kind, PipelineKind::Install)
+}
+
+pub(crate) const fn gallery_back_available(orchestrator: &OrchestratorApp) -> bool {
+    let install = &orchestrator.install_screen_state;
+    let pending_start = orchestrator.step5_prep_rx.is_some()
+        || orchestrator.step5_pending_start.is_some()
+        || (install.pipeline_flags.armed() && !install.auto_start_fired());
+    !page_router::step5_attempt_in_progress(&orchestrator.wizard_state, pending_start)
+}
+
+fn render_body(
+    ui: &mut egui::Ui,
+    orchestrator: &mut OrchestratorApp,
+    entry: &crate::registry::model::ModlistEntry,
+) -> (Option<Step5Action>, Option<PostInstallAction>) {
+    let palette = orchestrator.theme_palette;
+    success_banner::render(ui, palette, &orchestrator.wizard_state, entry);
+    let post_install_action =
+        post_install_actions::render(ui, palette, &orchestrator.wizard_state, entry);
 
     let exe_fingerprint = orchestrator.exe_fingerprint.clone();
     crate::ui::step5::service_diagnostics_support_step5::apply_diagnostic_log_level(
@@ -74,9 +137,8 @@ pub fn render(ui: &mut egui::Ui, orchestrator: &mut OrchestratorApp) -> StageIns
         orchestrator.dev_mode_cli_flag,
     );
     let panel_rect = ui.available_rect_before_wrap();
-    let mut action: Option<Step5Action> = None;
-    clipped_pane(ui, panel_rect, |ui| {
-        action = crate::ui::step5::page_step5::render(
+    let action = clipped_pane(ui, panel_rect, |ui| {
+        crate::ui::step5::page_step5::render(
             ui,
             &mut orchestrator.wizard_state,
             &mut orchestrator.step5_console_view,
@@ -87,10 +149,17 @@ pub fn render(ui: &mut egui::Ui, orchestrator: &mut OrchestratorApp) -> StageIns
                 exe_fingerprint: &exe_fingerprint,
                 palette,
             },
-        );
+        )
     });
+    (action, post_install_action)
+}
 
-    if action == Some(Step5Action::StartInstall) {
+fn request_install_start(
+    orchestrator: &mut OrchestratorApp,
+    action: Option<&Step5Action>,
+    registered: bool,
+) {
+    if action == Some(&Step5Action::StartInstall) {
         let s5 = &orchestrator.wizard_state.step5;
         let already_in_flight = s5.start_install_requested || s5.install_running || s5.prep_running;
         if already_in_flight {
@@ -107,7 +176,6 @@ pub fn render(ui: &mut egui::Ui, orchestrator: &mut OrchestratorApp) -> StageIns
     if !orchestrator.install_screen_state.auto_start_fired() {
         orchestrator.install_screen_state.set_auto_start_fired(true);
         let armed = orchestrator.install_screen_state.pipeline_flags.armed();
-        let registered = entry.is_some();
         let allowed = auto_start_allowed(
             &orchestrator.wizard_state,
             orchestrator.step5_terminal_error.as_deref(),
@@ -120,18 +188,6 @@ pub fn render(ui: &mut egui::Ui, orchestrator: &mut OrchestratorApp) -> StageIns
             );
         }
     }
-
-    match post_install_action {
-        Some(PostInstallAction::ReturnToHome) => {
-            outcome = StageInstallingOutcome::Nav(NavDestination::Home);
-        }
-        Some(PostInstallAction::OpenGameFolder) => {
-            open_game_folder_after_install(orchestrator, entry, &name, &dest);
-        }
-        None => {}
-    }
-
-    outcome
 }
 
 pub(crate) fn auto_start_allowed(state: &WizardState, terminal_error: Option<&str>) -> bool {
@@ -180,6 +236,38 @@ fn open_game_folder_after_install(
     if let Err(msg) = result {
         orchestrator.notification_manager.error(msg);
     }
+}
+
+fn render_gallery_header(ui: &mut egui::Ui, palette: ThemePalette, name: &str) {
+    ui.horizontal_top(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            redesign_btn(
+                ui,
+                palette,
+                "Share this modlist",
+                BtnOpts {
+                    small: true,
+                    disabled: true,
+                    ..Default::default()
+                },
+            )
+            .on_hover_text("Already available in Gallery");
+            ui.add_space(8.0);
+            help_button::render(ui, palette, HelpPage::Installing);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(name)
+                            .size(13.0)
+                            .family(egui::FontFamily::Name("poppins_medium".into()))
+                            .color(redesign_text_primary(palette)),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(name);
+            });
+        });
+    });
 }
 
 fn render_header(
@@ -255,7 +343,7 @@ fn sync_share_provenance(
     }
 }
 
-fn clipped_pane(ui: &mut egui::Ui, rect: egui::Rect, add: impl FnOnce(&mut egui::Ui)) {
+fn clipped_pane<R>(ui: &mut egui::Ui, rect: egui::Rect, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect)
@@ -263,8 +351,9 @@ fn clipped_pane(ui: &mut egui::Ui, rect: egui::Rect, add: impl FnOnce(&mut egui:
     );
     let clip = rect.intersect(ui.clip_rect());
     child.set_clip_rect(clip);
-    add(&mut child);
+    let result = add(&mut child);
     ui.allocate_rect(rect, egui::Sense::hover());
+    result
 }
 
 fn back_to_import_btn(ui: &mut egui::Ui, palette: ThemePalette, label: &str) -> egui::Response {

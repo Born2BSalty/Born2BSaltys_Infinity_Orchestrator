@@ -17,7 +17,12 @@ pub struct DiscoveryIndex {
 impl DiscoveryIndex {
     pub fn build(mod_root: &Path, depth: usize) -> Result<Self> {
         let mut by_component = HashMap::new();
-        for entry in WalkDir::new(mod_root).follow_links(true).max_depth(depth) {
+        for entry in WalkDir::new(mod_root)
+            .follow_links(true)
+            .max_depth(depth)
+            .into_iter()
+            .filter_entry(|entry| crate::mods::should_scan_path(entry.path()))
+        {
             let entry = entry.map_err(|err| {
                 anyhow!("failed to scan mods folder {}: {err}", mod_root.display())
             })?;
@@ -103,3 +108,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 }
+
+#[cfg(test)]
+#[path = "discovery_staging_tests.rs"]
+mod staging_tests;

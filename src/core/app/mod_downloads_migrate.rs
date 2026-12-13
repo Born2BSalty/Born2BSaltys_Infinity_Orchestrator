@@ -939,4 +939,35 @@ mod tests {
         migrate_source_files_at_launch();
         assert_reference_files_current(&root.default_dir());
     }
+
+    #[test]
+    fn gitlab_unversioned_import_migration_preserves_provider_and_exact_fallbacks() {
+        let text = r#"[[mods]]
+name = "GitLab Mod"
+tp2 = "gitlabmod"
+  [[mods.sources]]
+  id = "maintainer"
+  label = "Maintainer"
+  type = "gitlab"
+  repo = "Team/Subgroup/Mod"
+  url = "https://gitlab.com/Team/Subgroup/Mod"
+  exact_gitlab = ["Other/Nested/Mod"]
+  branch = "feature/KeepCase"
+"#;
+        let MigrateResult::Rewritten(migrated) =
+            migrate_source_text(text, "", "", MigrateTier::User)
+        else {
+            panic!("expected unversioned source import to migrate")
+        };
+        let load = mod_downloads::load_mod_download_sources_from_texts("", &migrated, "");
+        assert!(load.error.is_none(), "{:?}", load.error);
+        let source = load
+            .resolve_source("gitlabmod", Some("maintainer"))
+            .unwrap();
+        assert_eq!(source.gitlab.as_deref(), Some("Team/Subgroup/Mod"));
+        assert_eq!(source.exact_gitlab, vec!["Other/Nested/Mod"]);
+        assert_eq!(source.branch.as_deref(), Some("feature/KeepCase"));
+        assert!(source.github.is_none());
+        assert!(migrated.contains("type = \"gitlab\""));
+    }
 }

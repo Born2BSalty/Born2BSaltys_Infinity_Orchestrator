@@ -5,6 +5,7 @@ use super::app_step2_update_check::{
     Step2PackageKind, Step2UpdateCheckOutcome, Step2UpdateCheckRequest, failed_outcome,
 };
 use super::app_step2_update_source_refs::RemoteFileFacts;
+use super::mod_downloads::parse_dropbox_url;
 
 const ARCHIVE_SUFFIXES_LONGEST_FIRST: [&str; 9] = [
     ".tar.bz2", ".tar.gz", ".tar.xz", ".tbz2", ".zip", ".rar", ".tgz", ".txz", ".7z",
@@ -69,7 +70,10 @@ pub(super) fn probe_remote_file(agent: &ureq::Agent, url: &str) -> Result<Remote
     if let Ok(response) = agent.head(url).set("User-Agent", PROBE_USER_AGENT).call()
         && (200..300).contains(&response.status())
     {
-        return facts_from(&response, content_length(&response));
+        let facts = facts_from(&response, content_length(&response));
+        if facts.is_ok() || parse_dropbox_url(url).is_none() {
+            return facts;
+        }
     }
     match agent
         .get(url)
@@ -87,14 +91,29 @@ pub(super) fn probe_remote_file(agent: &ureq::Agent, url: &str) -> Result<Remote
     }
 }
 
+fn dropbox_download_url(url: &str) -> Option<String> {
+    let parsed = parse_dropbox_url(url)?;
+    let mut download = parsed.as_url().clone();
+    let mut pairs = parsed.query_pairs().into_iter();
+    let raw = download.query().filter(|query| !query.is_empty());
+    let segments = raw.into_iter().flat_map(|query| query.split('&'));
+    let kept = segments
+        .filter(|segment| segment.is_empty() || pairs.next().is_some_and(|(key, _)| key != "dl"));
+    let query = kept.chain(["dl=1"]).collect::<Vec<_>>().join("&");
+    download.set_query(Some(&query));
+    Some(download.into())
+}
+
 pub(super) fn check_direct_archive(
     request: &Step2UpdateCheckRequest,
     probe: RemoteFileProbe<'_>,
 ) -> Step2UpdateCheckOutcome {
-    let Some((file_name, stem)) = direct_archive_names(&request.source_url) else {
+    let normalized = dropbox_download_url(&request.source_url);
+    let download_url = normalized.as_deref().unwrap_or(&request.source_url);
+    let Some((file_name, stem)) = direct_archive_names(download_url) else {
         return failed_outcome(request.clone(), "direct link has no file name");
     };
-    let facts = match probe(&request.source_url) {
+    let facts = match probe(download_url) {
         Ok(facts) => facts,
         Err(message) => return failed_outcome(request.clone(), &message),
     };
@@ -107,7 +126,7 @@ pub(super) fn check_direct_archive(
         tag: Some(stem),
         source_ref: None,
         asset_name: Some(file_name),
-        asset_url: Some(request.source_url.trim().to_string()),
+        asset_url: Some(download_url.trim().to_string()),
         error: None,
         package_kind: Step2PackageKind::ReleaseAsset,
         version_pin_overridden: None,
@@ -117,14 +136,48 @@ pub(super) fn check_direct_archive(
 
 #[cfg(test)]
 mod tests {
-    use super::{check_direct_archive, direct_archive_names};
-    use crate::app::app_step2_update_check::Step2UpdateCheckRequest;
+    use super::{
+        check_direct_archive, direct_archive_names, dropbox_download_url, probe_remote_file,
+    };
+    use crate::app::app_step2_update_check::{
+        Step2UpdateCheckRequest, check_latest_release_for_worker,
+    };
     use crate::app::app_step2_update_source_refs::RemoteFileFacts;
+    use crate::app::mod_downloads::is_direct_archive_url;
+    use ureq::{Middleware, MiddlewareNext, Request, Response};
 
     const QUESTPACK_URL: &str = "https://pocketplane.net/mods/questpack-v35-win.zip";
 
+    struct FixtureTransport {
+        url: &'static str,
+        methods: std::sync::Mutex<std::slice::Iter<'static, &'static str>>,
+    }
+
+    impl Middleware for FixtureTransport {
+        fn handle(&self, request: Request, _: MiddlewareNext<'_>) -> Result<Response, ureq::Error> {
+            let method = request.method();
+            assert_eq!(request.url(), self.url);
+            assert_eq!(Some(method), self.methods.lock().unwrap().next().copied());
+            if method == "HEAD" {
+                return Response::new(200, "OK", "");
+            }
+            assert_eq!(request.header("Range"), Some("bytes=0-0"));
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/123\r\n\r\nP".parse()
+        }
+    }
+
+    fn fixture_agent(url: &'static str, methods: &'static [&'static str]) -> ureq::Agent {
+        let methods = std::sync::Mutex::new(methods.iter());
+        ureq::builder()
+            .middleware(FixtureTransport { url, methods })
+            .build()
+    }
+
     fn questpack_request() -> Step2UpdateCheckRequest {
         Step2UpdateCheckRequest {
+            provider: None,
+            exact_gitlab: Vec::new(),
+            gitlab_context: None,
             game_tab: "BGEE".to_string(),
             tp_file: "d0questpack/setup-d0questpack.tp2".to_string(),
             label: "d0questpack".to_string(),
@@ -178,6 +231,65 @@ mod tests {
         assert_eq!(outcome.error.as_deref(), Some("HTTP 404"));
         assert_eq!(outcome.tag, None);
         assert_eq!(outcome.remote_file, None);
+    }
+
+    #[test]
+    fn dropbox_share_zip_uses_download_url_and_retries_empty_head() {
+        let mut request = questpack_request();
+        request.source_url =
+            "https://www.dropbox.com/scl/fi/key/mod.zip?rlkey=fake&dl=0".to_string();
+        let download_url = "https://www.dropbox.com/scl/fi/key/mod.zip?rlkey=fake&dl=1";
+        let agent = fixture_agent(download_url, &["HEAD", "GET"]);
+
+        let outcome = check_latest_release_for_worker(&agent, request);
+
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.asset_name.as_deref(), Some("mod.zip"));
+        assert_eq!(outcome.asset_url.as_deref(), Some(download_url));
+        assert_eq!(outcome.remote_file.unwrap().size, Some(123));
+    }
+
+    #[test]
+    fn dropbox_share_links_use_supported_hosts_and_preserve_query_values() {
+        for host in [
+            "dropbox.com",
+            "www.dropbox.com",
+            "dl.dropboxusercontent.com",
+        ] {
+            let base = format!("https://{host}");
+            assert!(is_direct_archive_url(&format!("{base}/mod.ZIP?dl=0")));
+            assert!(!is_direct_archive_url(&format!("{base}/page?name=mod.zip")));
+        }
+        for host in [
+            "other.dropbox.com",
+            "dropbox.com.example.test",
+            "dropbox.com@example.test",
+        ] {
+            let url = format!("https://{host}/mod.zip?dl=0");
+            assert!(!is_direct_archive_url(&url));
+            assert_eq!(dropbox_download_url(&url), None);
+        }
+        assert!(is_direct_archive_url(QUESTPACK_URL));
+
+        let url = "https://dropbox.com/s/mod.zip?rlkey=a%2bb&&dl=0&opt=1&%64l=1&opt=2&token=%FF&";
+        assert_eq!(
+            dropbox_download_url(url).as_deref(),
+            Some("https://dropbox.com/s/mod.zip?rlkey=a%2bb&&opt=1&opt=2&token=%FF&&dl=1")
+        );
+        assert_eq!(
+            dropbox_download_url("https://dl.dropboxusercontent.com/s/mod.zip").as_deref(),
+            Some("https://dl.dropboxusercontent.com/s/mod.zip?dl=1")
+        );
+    }
+
+    #[test]
+    fn dropbox_empty_head_fallback_leaves_other_hosts_unchanged() {
+        let agent = fixture_agent(QUESTPACK_URL, &["HEAD"]);
+
+        assert_eq!(
+            probe_remote_file(&agent, QUESTPACK_URL),
+            Err("server gives no file details".to_string())
+        );
     }
 
     fn names(file_name: &str, stem: &str) -> (String, String) {

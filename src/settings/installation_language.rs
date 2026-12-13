@@ -13,6 +13,10 @@ pub(crate) const INSTALLATION_LANGUAGES: &[(&str, &str)] = &[
     ("tr_TR", "Turkish"),
     ("uk_UA", "Ukrainian"),
     ("ru_RU", "Russian"),
+    ("hu_HU", "Hungarian"),
+    ("ja_JP", "Japanese"),
+    ("ko_KR", "Korean"),
+    ("zh_CN", "Simplified Chinese"),
 ];
 
 pub(crate) fn normalize_installation_locale(value: &str) -> String {

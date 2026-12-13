@@ -263,7 +263,10 @@ pub fn prepare_start_request(
 
     term.invalidate_capture();
     state.step5.capture_run = None;
-    let scripted = super::scripted_inputs::load_from_step1(&state.step1).unwrap_or_else(|error| {
+    let install_config = build_install_command_config(&state.step1);
+    let inputs = super::scripted_inputs::load_attempt_inputs(&install_config);
+    term.set_install_mod_plan(inputs.mod_plan);
+    let scripted = inputs.replay.unwrap_or_else(|error| {
         term.append_marker(&format!("Scripted inputs disabled: {error}"));
         super::answer_capture::ReplayPlan::default()
     });
@@ -273,7 +276,6 @@ pub fn prepare_start_request(
     }
     let resume_mode = state.step5.resume_available;
     let restart_mode = !resume_mode && state.step5.has_run_once;
-    let install_config = build_install_command_config(&state.step1);
     let (program, args) = if resume_mode {
         build_resume_invocation(&install_config, &state.step5.resume_targets)
     } else {

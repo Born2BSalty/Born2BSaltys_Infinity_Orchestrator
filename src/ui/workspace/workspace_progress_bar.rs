@@ -28,6 +28,13 @@ enum SegKind {
     Upcoming,
 }
 
+#[derive(Clone, Copy)]
+struct ProgressSegment {
+    label: &'static str,
+    kicker: Option<&'static str>,
+    kind: SegKind,
+}
+
 #[must_use]
 const fn stacked_needed(inline_widths: &[f32], seg_w: f32) -> bool {
     let mut i = 0;
@@ -79,31 +86,36 @@ impl SegMeasure {
         } else {
             0.0
         };
-        SEG_PAD_X.mul_add(2.0, self.kicker + SEG_GAP + self.label + completed_tail)
+        SEG_PAD_X.mul_add(2.0, self.kicker + self.label + completed_tail)
     }
 }
 
 fn measure_segment(
     painter: &egui::Painter,
-    step: WorkspaceStep,
-    kind: SegKind,
+    segment: ProgressSegment,
     kicker_font: &egui::FontId,
     check_font: &egui::FontId,
 ) -> SegMeasure {
-    let kicker_text = step.step_kicker().to_uppercase();
-    let kicker = painter
-        .layout_no_wrap(kicker_text, kicker_font.clone(), egui::Color32::WHITE)
-        .size()
-        .x;
+    let kicker = segment.kicker.map_or(0.0, |kicker| {
+        painter
+            .layout_no_wrap(
+                kicker.to_uppercase(),
+                kicker_font.clone(),
+                egui::Color32::WHITE,
+            )
+            .size()
+            .x
+            + SEG_GAP
+    });
     let label = painter
         .layout_no_wrap(
-            step.label().to_string(),
-            label_font_for(kind),
+            segment.label.to_string(),
+            label_font_for(segment.kind),
             egui::Color32::WHITE,
         )
         .size()
         .x;
-    let check = if kind == SegKind::Completed {
+    let check = if segment.kind == SegKind::Completed {
         painter
             .layout_no_wrap(
                 "\u{2713}".to_string(),
@@ -123,8 +135,31 @@ fn measure_segment(
 }
 
 pub fn render(ui: &mut egui::Ui, palette: ThemePalette, state: &WorkspaceViewState) {
-    let steps = WorkspaceStep::ALL;
-    let n16 = u16::try_from(steps.len()).unwrap_or(1);
+    let segments = WorkspaceStep::ALL.map(|step| ProgressSegment {
+        label: step.label(),
+        kicker: Some(step.step_kicker()),
+        kind: segment_kind(step, state),
+    });
+    render_segments(ui, palette, &segments);
+}
+
+pub(crate) fn render_gallery_install(ui: &mut egui::Ui, palette: ThemePalette) {
+    let segments = [
+        ("Gallery", SegKind::Completed),
+        ("Review", SegKind::Completed),
+        ("Download & Extract", SegKind::Completed),
+        ("Install", SegKind::Current),
+    ]
+    .map(|(label, kind)| ProgressSegment {
+        label,
+        kicker: None,
+        kind,
+    });
+    render_segments(ui, palette, &segments);
+}
+
+fn render_segments(ui: &mut egui::Ui, palette: ThemePalette, segments: &[ProgressSegment; 4]) {
+    let n16 = u16::try_from(segments.len()).unwrap_or(1);
     let full_w = ui.available_width();
     let seg_w = full_w / f32::from(n16);
 
@@ -139,26 +174,16 @@ pub fn render(ui: &mut egui::Ui, palette: ThemePalette, state: &WorkspaceViewSta
     });
     let kicker_h = ui.fonts(|f| f.row_height(&kicker_font));
 
-    let kinds: Vec<SegKind> = steps
-        .iter()
-        .map(|step| segment_kind(*step, state))
-        .collect();
-    let measure_painter = ui.painter().clone();
-    let measured: Vec<SegMeasure> = steps
-        .iter()
-        .zip(kinds.iter())
-        .map(|(step, kind)| {
-            measure_segment(&measure_painter, *step, *kind, &kicker_font, &check_font)
-        })
-        .collect();
+    let measured =
+        segments.map(|segment| measure_segment(ui.painter(), segment, &kicker_font, &check_font));
     let inline_widths: Vec<f32> = measured
         .iter()
-        .zip(kinds.iter())
-        .map(|(m, kind)| m.inline_width(*kind))
+        .zip(segments)
+        .map(|(m, segment)| m.inline_width(segment.kind))
         .collect();
 
     let stacked = stacked_needed(&inline_widths, seg_w);
-    let seg_h = if stacked {
+    let seg_h = if stacked && segments.iter().any(|segment| segment.kicker.is_some()) {
         SEG_PAD_Y.mul_add(2.0, kicker_h + STACK_GAP + label_h)
     } else {
         SEG_PAD_Y.mul_add(2.0, label_h).max(SEG_MIN_H)
@@ -177,22 +202,24 @@ pub fn render(ui: &mut egui::Ui, palette: ThemePalette, state: &WorkspaceViewSta
     let painter = ui.painter();
     let radius = egui::CornerRadius::same(REDESIGN_BORDER_RADIUS_U8);
 
-    for (i, step) in steps.iter().enumerate() {
-        let kind = kinds[i];
+    for (i, segment) in segments.iter().copied().enumerate() {
         let i16 = u16::try_from(i).unwrap_or(0);
         paint_segment(
             painter,
             &SegmentPaint {
                 palette,
-                step: *step,
-                kind,
+                segment,
                 index: i16,
                 count: n16,
                 bar_rect,
                 seg_h,
                 seg_w,
                 stacked,
-                label_max_w: label_max_width(seg_w, kind == SegKind::Completed, measured[i].check),
+                label_max_w: label_max_width(
+                    seg_w,
+                    segment.kind == SegKind::Completed,
+                    measured[i].check,
+                ),
             },
         );
     }
@@ -207,8 +234,7 @@ pub fn render(ui: &mut egui::Ui, palette: ThemePalette, state: &WorkspaceViewSta
 
 struct SegmentPaint {
     palette: ThemePalette,
-    step: WorkspaceStep,
-    kind: SegKind,
+    segment: ProgressSegment,
     index: u16,
     count: u16,
     bar_rect: egui::Rect,
@@ -228,7 +254,7 @@ fn paint_segment(painter: &egui::Painter, paint: &SegmentPaint) {
     );
     let seg_rect = egui::Rect::from_min_size(seg_min, egui::vec2(paint.seg_w, paint.seg_h));
 
-    let (bg, alpha) = match paint.kind {
+    let (bg, alpha) = match paint.segment.kind {
         SegKind::Current => (redesign_accent(palette), 1.0),
         SegKind::Upcoming => (redesign_chrome_bg(palette), 0.55),
         SegKind::Completed => (redesign_shell_bg(palette), 1.0),
@@ -243,20 +269,19 @@ fn paint_segment(painter: &egui::Painter, paint: &SegmentPaint) {
         );
     }
 
-    let kicker_color = match paint.kind {
+    let kicker_color = match paint.segment.kind {
         SegKind::Upcoming => redesign_text_faint(palette),
         SegKind::Completed => redesign_text_muted(palette),
         SegKind::Current => ON_ACCENT_INK,
     };
-    let label_color = match paint.kind {
+    let label_color = match paint.segment.kind {
         SegKind::Upcoming => redesign_text_faint(palette),
         SegKind::Current => ON_ACCENT_INK,
         SegKind::Completed => redesign_text_primary(palette),
     };
 
     let text_params = SegTextParams {
-        step: paint.step,
-        kind: paint.kind,
+        segment: paint.segment,
         seg_rect,
         kicker_color,
         label_color,
@@ -268,7 +293,7 @@ fn paint_segment(painter: &egui::Painter, paint: &SegmentPaint) {
     paint_completed_check(
         painter,
         palette,
-        paint.kind,
+        paint.segment.kind,
         seg_rect,
         paint.stacked,
         label_row_cy,
@@ -276,8 +301,7 @@ fn paint_segment(painter: &egui::Painter, paint: &SegmentPaint) {
 }
 
 struct SegTextParams {
-    step: WorkspaceStep,
-    kind: SegKind,
+    segment: ProgressSegment,
     seg_rect: egui::Rect,
     kicker_color: egui::Color32,
     label_color: egui::Color32,
@@ -290,35 +314,58 @@ fn paint_segment_text(painter: &egui::Painter, params: &SegTextParams) -> f32 {
     let painter = painter.with_clip_rect(params.seg_rect.intersect(painter.clip_rect()));
     let kicker_font =
         egui::FontId::new(KICKER_SIZE, egui::FontFamily::Name("poppins_medium".into()));
-    let kicker_text = params.step.step_kicker().to_uppercase();
-    let label_font = label_font_for(params.kind);
+    let label_font = label_font_for(params.segment.kind);
+    let seg_rect = params.seg_rect;
+    let label_x = seg_rect.min.x + SEG_PAD_X;
+    let row_cy = seg_rect.center().y;
 
     if params.stacked {
-        paint_stacked_segment_text(&painter, params, &kicker_text, kicker_font, label_font)
-    } else {
-        paint_inline_segment_text(&painter, params, &kicker_text, kicker_font, label_font)
+        let label_y = params.segment.kicker.map(|kicker| {
+            painter
+                .text(
+                    egui::pos2(label_x, seg_rect.min.y + SEG_PAD_Y),
+                    egui::Align2::LEFT_TOP,
+                    kicker.to_uppercase(),
+                    kicker_font,
+                    with_alpha(params.kicker_color, params.alpha),
+                )
+                .bottom()
+                + STACK_GAP
+        });
+        return paint_stacked_segment_label(&painter, params, label_x, label_y, label_font);
     }
+
+    let label_x = params.segment.kicker.map_or(label_x, |kicker| {
+        painter
+            .text(
+                egui::pos2(label_x, row_cy),
+                egui::Align2::LEFT_CENTER,
+                kicker.to_uppercase(),
+                kicker_font,
+                with_alpha(params.kicker_color, params.alpha),
+            )
+            .right()
+            + SEG_GAP
+    });
+    painter.text(
+        egui::pos2(label_x, row_cy),
+        egui::Align2::LEFT_CENTER,
+        params.segment.label,
+        label_font,
+        with_alpha(params.label_color, params.alpha),
+    );
+    row_cy
 }
 
-fn paint_stacked_segment_text(
+fn paint_stacked_segment_label(
     painter: &egui::Painter,
     params: &SegTextParams,
-    kicker_text: &str,
-    kicker_font: egui::FontId,
+    label_x: f32,
+    label_y: Option<f32>,
     label_font: egui::FontId,
 ) -> f32 {
-    let seg_rect = params.seg_rect;
-    let kicker_rect = painter.text(
-        egui::pos2(seg_rect.min.x + SEG_PAD_X, seg_rect.min.y + SEG_PAD_Y),
-        egui::Align2::LEFT_TOP,
-        kicker_text,
-        kicker_font,
-        with_alpha(params.kicker_color, params.alpha),
-    );
-
-    let label_pos = egui::pos2(seg_rect.min.x + SEG_PAD_X, kicker_rect.bottom() + STACK_GAP);
     let mut job = egui::text::LayoutJob::single_section(
-        params.step.label().to_string(),
+        params.segment.label.to_string(),
         egui::text::TextFormat::simple(label_font, with_alpha(params.label_color, params.alpha)),
     );
     job.wrap = egui::text::TextWrapping {
@@ -329,39 +376,16 @@ fn paint_stacked_segment_text(
     };
     let galley = painter.layout_job(job);
     let label_h = galley.size().y;
+    let label_pos = egui::pos2(
+        label_x,
+        label_y.unwrap_or_else(|| params.seg_rect.center().y - label_h / 2.0),
+    );
     painter.galley(
         label_pos,
         galley,
         with_alpha(params.label_color, params.alpha),
     );
     label_pos.y + label_h / 2.0
-}
-
-fn paint_inline_segment_text(
-    painter: &egui::Painter,
-    params: &SegTextParams,
-    kicker_text: &str,
-    kicker_font: egui::FontId,
-    label_font: egui::FontId,
-) -> f32 {
-    let seg_rect = params.seg_rect;
-    let row_cy = seg_rect.center().y;
-    let kicker_rect = painter.text(
-        egui::pos2(seg_rect.min.x + SEG_PAD_X, row_cy),
-        egui::Align2::LEFT_CENTER,
-        kicker_text,
-        kicker_font,
-        with_alpha(params.kicker_color, params.alpha),
-    );
-
-    painter.text(
-        egui::pos2(kicker_rect.right() + SEG_GAP, row_cy),
-        egui::Align2::LEFT_CENTER,
-        params.step.label(),
-        label_font,
-        with_alpha(params.label_color, params.alpha),
-    );
-    row_cy
 }
 
 fn paint_completed_check(

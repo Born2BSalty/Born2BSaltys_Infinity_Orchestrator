@@ -54,7 +54,12 @@ pub fn resolve_scan_game_dir(step1: &Step1State) -> Option<PathBuf> {
 
 pub fn group_tp2s(mod_root: &Path, depth: usize) -> Result<Vec<(String, Vec<PathBuf>)>, String> {
     let mut tp2_paths = Vec::<PathBuf>::new();
-    for entry in WalkDir::new(mod_root).follow_links(false).max_depth(depth) {
+    for entry in WalkDir::new(mod_root)
+        .follow_links(false)
+        .max_depth(depth)
+        .into_iter()
+        .filter_entry(|entry| crate::mods::should_scan_path(entry.path()))
+    {
         let entry = entry
             .map_err(|err| format!("failed to scan mods folder {}: {err}", mod_root.display()))?;
         if !entry.file_type().is_file() {
@@ -281,3 +286,7 @@ mod tests {
         assert_eq!(group, "questpack");
     }
 }
+
+#[cfg(test)]
+#[path = "discovery_staging_tests.rs"]
+mod staging_tests;

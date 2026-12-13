@@ -73,6 +73,7 @@ impl WizardState {
             step1,
             step1_path_check: None,
             step1_mods_folder_has_tp2: None,
+            gitlab_auth: crate::app::GitLabAuthState::default(),
             github_auth_popup_open: false,
             github_auth_running: false,
             github_auth_login: String::new(),

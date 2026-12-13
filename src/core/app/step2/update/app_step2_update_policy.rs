@@ -52,6 +52,45 @@ pub(crate) fn source_ref_matches(
         })
 }
 
+pub(crate) fn source_ref_matches_with_repository(
+    lookup: &InstalledRefLookup,
+    tp_file: &str,
+    source_id: &str,
+    latest_ref: &str,
+    repository: Option<&str>,
+) -> bool {
+    let Some(repository) = repository else {
+        return source_ref_matches(lookup, tp_file, source_id, latest_ref);
+    };
+    lookup
+        .source_context(tp_file)
+        .is_some_and(|(id, installed_ref, installed_repository)| {
+            id.trim().eq_ignore_ascii_case(source_id.trim())
+                && refs_equal(&installed_ref, latest_ref)
+                && installed_repository
+                    .as_deref()
+                    .and_then(super::app_step2_update_source_refs::canonical_resolved_repository)
+                    .as_deref()
+                    == Some(repository)
+        })
+}
+
+pub(crate) fn source_ref_is_update_with_repository(
+    lookup: &InstalledRefLookup,
+    tp_file: &str,
+    source_id: &str,
+    latest_ref: &str,
+    repository: Option<&str>,
+) -> bool {
+    if repository.is_none() {
+        return source_ref_is_update(lookup, tp_file, source_id, latest_ref);
+    }
+    lookup
+        .source_context(tp_file)
+        .is_some_and(|(id, _, _)| id.trim().eq_ignore_ascii_case(source_id.trim()))
+        && !source_ref_matches_with_repository(lookup, tp_file, source_id, latest_ref, repository)
+}
+
 pub(crate) fn refs_equal(installed: &str, latest: &str) -> bool {
     let installed = installed.trim();
     let latest = latest.trim();

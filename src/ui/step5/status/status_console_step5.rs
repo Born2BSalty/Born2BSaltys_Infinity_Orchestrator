@@ -142,7 +142,7 @@ fn append_styled_text(
 
 pub(crate) fn render_console_panel(
     ui: &mut egui::Ui,
-    _state: &mut WizardState,
+    _state: &WizardState,
     console_view: &mut Step5ConsoleViewState,
     terminal: Option<&mut EmbeddedTerminal>,
     terminal_error: Option<&str>,

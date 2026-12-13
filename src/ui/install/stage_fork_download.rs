@@ -8,10 +8,9 @@ use crate::registry::store_workspace::WorkspaceStore;
 use crate::ui::install::manual_downloads_panel::PanelAction;
 use crate::ui::install::stage_downloading::{
     self, DownloadProgress, DownloadScreenCopy, LivePipelineInputs, build_and_hold_progress,
-    enter_manual_hold_once, ingest_downloaded_archives_once, kick_explicit_resolve_once,
-    kick_streaming_downloader_once, open_manual_page, pick_manual_file, render_chrome,
-    render_manual_confirm_dialog, stage_and_kick_archive_skip_once,
-    verify_downloaded_archives_once,
+    enter_manual_hold_once, kick_explicit_resolve_once, kick_streaming_downloader_once,
+    open_manual_page, pick_manual_file, render_chrome, render_manual_confirm_dialog,
+    stage_and_kick_archive_skip_once,
 };
 use crate::ui::orchestrator::orchestrator_app::OrchestratorApp;
 use crate::ui::shared::redesign_tokens::ThemePalette;
@@ -131,8 +130,6 @@ fn fork_pipeline_tick(orchestrator: &mut OrchestratorApp, inputs: &LivePipelineI
     enter_manual_hold_once(orchestrator, inputs);
     stage_and_kick_archive_skip_once(orchestrator, inputs);
     kick_streaming_downloader_once(orchestrator);
-    verify_downloaded_archives_once(orchestrator, &inputs.destination);
-    ingest_downloaded_archives_once(orchestrator, &inputs.destination);
 }
 
 fn fork_empty_asset_finish(orchestrator: &OrchestratorApp) -> bool {
@@ -524,6 +521,7 @@ mod tests {
 
     fn fork_asset(label: &str) -> crate::app::state::Step2UpdateAsset {
         crate::app::state::Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: format!("{label}/setup-{label}.tp2"),
             label: label.to_string(),

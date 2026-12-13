@@ -122,7 +122,13 @@ fn list_zip_entries(path: &Path) -> std::io::Result<Vec<String>> {
     let file = fs::File::open(path)?;
     let archive =
         zip::read::ZipArchive::new(file).map_err(|err| std::io::Error::other(err.to_string()))?;
-    Ok(archive.file_names().map(ToString::to_string).collect())
+    archive
+        .file_names()
+        .map(|name| {
+            name.map(std::borrow::Cow::into_owned)
+                .map_err(std::io::Error::other)
+        })
+        .collect()
 }
 
 fn list_tar_gz_entries(path: &Path) -> std::io::Result<Vec<String>> {

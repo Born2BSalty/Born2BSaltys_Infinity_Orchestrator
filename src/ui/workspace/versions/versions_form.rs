@@ -4,9 +4,7 @@
 use eframe::egui;
 
 use crate::app::app_step2_router::is_new_mod_form;
-use crate::app::github_release_list::{
-    CachedAsset, CachedRelease, ReleaseListState, ReleaseListStatus,
-};
+use crate::app::github_release_list::{CachedRelease, ReleaseListState, ReleaseListStatus};
 use crate::app::source_form::{self, AssetPick, Follow, SourceForm, SourceKind};
 use crate::app::step2_action::ModSourceEditDestination;
 use crate::ui::orchestrator::widgets::{BtnOpts, InputOpts, redesign_btn, redesign_text_input};
@@ -67,7 +65,7 @@ pub(crate) fn render(
     render_source_row(ctx, ui, palette, form);
     ui.add_space(ROW_GAP);
 
-    if form.kind == SourceKind::GitHub {
+    if matches!(form.kind, SourceKind::GitHub | SourceKind::GitLab) {
         render_follow_pills(ui, palette, form);
         ui.add_space(ROW_GAP);
         render_follow_body(ctx, ui, palette, form, env, &mut outcome);
@@ -392,14 +390,16 @@ fn render_save_to(ui: &mut egui::Ui, palette: ThemePalette, form: &mut SourceFor
 const fn source_kind_label(kind: SourceKind) -> &'static str {
     match kind {
         SourceKind::GitHub => "GitHub",
+        SourceKind::GitLab => "GitLab",
         SourceKind::WeaselMods => "Weasel Mods",
         SourceKind::MorpheusMart => "Morpheus Mart",
         SourceKind::DirectLink => "Direct link",
     }
 }
 
-const SOURCE_KINDS: [SourceKind; 4] = [
+const SOURCE_KINDS: [SourceKind; 5] = [
     SourceKind::GitHub,
+    SourceKind::GitLab,
     SourceKind::WeaselMods,
     SourceKind::MorpheusMart,
     SourceKind::DirectLink,
@@ -467,11 +467,14 @@ fn render_source_row(
         ui.vertical(|ui| {
             ui.set_width(width);
             match form.kind {
-                SourceKind::GitHub => {
+                SourceKind::GitHub | SourceKind::GitLab => {
                     field_label(ui, palette, "Repository");
-                    if text_field(ui, palette, &mut form.repo, "owner/repository", true, width)
-                        .changed()
-                    {
+                    let placeholder = if form.kind == SourceKind::GitLab {
+                        "group/subgroup/project"
+                    } else {
+                        "owner/repository"
+                    };
+                    if text_field(ui, palette, &mut form.repo, placeholder, true, width).changed() {
                         form.error = None;
                     }
                 }
@@ -544,14 +547,16 @@ fn maybe_request_release_list(
     outcome: &mut FormOutcome,
     retry_on_reopen: bool,
 ) {
-    if !env.logged_in {
+    if !env.logged_in && form.kind != SourceKind::GitLab {
         return;
     }
     let repo = form.repo.trim();
     if repo.is_empty() {
         return;
     }
-    let same_repo = env.release_list.repo == repo;
+    let same_repo = env.release_list.repo == repo
+        && crate::app::github_release_list::source_form_provider(form)
+            == Some(env.release_list.key().provider);
     let needs_request = !same_repo
         || matches!(env.release_list.status, ReleaseListStatus::Idle)
         || (retry_on_reopen && matches!(env.release_list.status, ReleaseListStatus::Failed(_)));
@@ -577,7 +582,7 @@ fn render_release_body(
         ui.vertical(|ui| {
             ui.set_width(width);
             field_label(ui, palette, "Release");
-            if env.logged_in {
+            if env.logged_in || form.kind == SourceKind::GitLab {
                 render_release_control(ctx, ui, palette, form, env, outcome, width);
             } else {
                 text_field(ui, palette, &mut form.release, "e.g. v35.17", true, width);
@@ -585,7 +590,9 @@ fn render_release_body(
         });
         ui.vertical(|ui| {
             ui.add_space(toggle_offset);
-            render_toggle_track(ui, palette, &mut form.allow_pre, "Allow pre-releases");
+            if form.kind == SourceKind::GitHub {
+                render_toggle_track(ui, palette, &mut form.allow_pre, "Allow pre-releases");
+            }
         });
     });
     ui.add_space(ROW_GAP);
@@ -706,7 +713,10 @@ fn render_release_list_body(
                         &format!("Could not load releases \u{b7} {message}"),
                     );
                 }
-                ReleaseListStatus::Ready(releases) if env.release_list.repo == form.repo.trim() => {
+                ReleaseListStatus::Ready(releases)
+                    if form.kind == SourceKind::GitHub
+                        && env.release_list.repo == form.repo.trim() =>
+                {
                     let query = form.release_query.trim().to_ascii_lowercase();
                     for release in releases
                         .iter()
@@ -722,7 +732,35 @@ fn render_release_list_body(
                         }
                     }
                 }
-                ReleaseListStatus::Ready(_) | ReleaseListStatus::Idle => {}
+                ReleaseListStatus::RepositoryReady(releases)
+                    if form.kind == SourceKind::GitLab
+                        && env.release_list.repo == form.repo.trim() =>
+                {
+                    let query = form.release_query.trim().to_ascii_lowercase();
+                    for release in releases.iter().filter(|release| {
+                        query.is_empty()
+                            || release.tag.to_ascii_lowercase().contains(&query)
+                            || release.title.to_ascii_lowercase().contains(&query)
+                    }) {
+                        let label = if release.title.is_empty() {
+                            release.tag.clone()
+                        } else {
+                            format!("{} · {}", release.tag, release.title)
+                        };
+                        let label = release.published_at.as_ref().map_or_else(
+                            || label.clone(),
+                            |date| format!("{label} · {}", date.split('T').next().unwrap_or(date)),
+                        );
+                        if menu_check_item(ui, palette, &label, form.release == release.tag) {
+                            form.release.clone_from(&release.tag);
+                            form.asset = AssetPick::BestForOs;
+                            selected = true;
+                        }
+                    }
+                }
+                ReleaseListStatus::Ready(_)
+                | ReleaseListStatus::RepositoryReady(_)
+                | ReleaseListStatus::Idle => {}
             }
         });
     selected
@@ -903,14 +941,41 @@ fn asset_label(asset: &AssetPick) -> String {
     }
 }
 
-fn current_release_assets<'a>(form: &SourceForm, env: &FormEnv<'a>) -> &'a [CachedAsset] {
-    if let ReleaseListStatus::Ready(releases) = &env.release_list.status
-        && env.release_list.repo == form.repo.trim()
-        && let Some(release) = releases.iter().find(|release| release.tag == form.release)
+fn current_release_assets(
+    form: &SourceForm,
+    env: &FormEnv<'_>,
+) -> Vec<crate::app::gitlab_release_list::RepositoryAssetChoice> {
+    if env.release_list.repo != form.repo.trim()
+        || crate::app::github_release_list::source_form_provider(form)
+            != Some(env.release_list.key().provider)
     {
-        return &release.assets;
+        return Vec::new();
     }
-    &[]
+    match &env.release_list.status {
+        ReleaseListStatus::Ready(releases) => releases
+            .iter()
+            .find(|release| release.tag == form.release)
+            .map_or_else(Vec::new, |release| {
+                release
+                    .assets
+                    .iter()
+                    .map(
+                        |asset| crate::app::gitlab_release_list::RepositoryAssetChoice {
+                            name: asset.name.clone(),
+                            download_url: asset.download_url.clone(),
+                            size: Some(asset.size),
+                            content_type: None,
+                            source_archive: false,
+                        },
+                    )
+                    .collect()
+            }),
+        ReleaseListStatus::RepositoryReady(releases) => releases
+            .iter()
+            .find(|release| release.tag == form.release)
+            .map_or_else(Vec::new, |release| release.assets.clone()),
+        _ => Vec::new(),
+    }
 }
 
 fn render_asset_control(
@@ -921,7 +986,7 @@ fn render_asset_control(
     env: &FormEnv<'_>,
 ) {
     field_label(ui, palette, "Asset");
-    if env.logged_in {
+    if env.logged_in || form.kind == SourceKind::GitLab {
         render_asset_dropdown(ctx, ui, palette, form, env);
     } else {
         render_asset_logged_out(ui, palette, form);
@@ -947,7 +1012,7 @@ fn render_asset_dropdown(
     if !open {
         return;
     }
-    let assets = current_release_assets(form, env).to_vec();
+    let assets = current_release_assets(form, env);
     let pos = egui::pos2(rect.left(), rect.bottom() + 2.0);
     let area = egui::Area::new(id.with("popup"))
         .order(egui::Order::Tooltip)
@@ -968,7 +1033,11 @@ fn render_asset_dropdown(
                     let selected =
                         matches!(&form.asset, AssetPick::Named(name) if name == &asset.name);
                     if menu_check_item(ui, palette, &asset.name, selected) {
-                        form.asset = AssetPick::Named(asset.name.clone());
+                        form.asset = if asset.source_archive {
+                            AssetPick::SourceZip
+                        } else {
+                            AssetPick::Named(asset.name.clone())
+                        };
                         set_menu_open(ctx, id, false);
                     }
                 }
@@ -1238,4 +1307,242 @@ fn render_will_fetch(ui: &mut egui::Ui, palette: ThemePalette, form: &SourceForm
             .truncate(),
         );
     });
+}
+
+#[cfg(test)]
+mod gitlab_gl4_tests {
+    use super::*;
+
+    fn text(shape: &egui::Shape, output: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(value) => output.push(value.galley.text().to_string()),
+            egui::Shape::Vec(values) => {
+                for value in values {
+                    text(value, output);
+                }
+            }
+            _ => {}
+        }
+    }
+    #[test]
+    fn gitlab_actual_form_renders_and_requests_public_releases_without_github_login() {
+        for palette in [ThemePalette::Dark, ThemePalette::Light] {
+            let ctx = egui::Context::default();
+            crate::ui::shared::redesign_fonts::install_redesign_fonts(&ctx);
+            let source = crate::app::mod_downloads::ModDownloadSource {
+                tp2: "mod".to_string(),
+                gitlab: Some("Group/Sub/Mod".to_string()),
+                ..Default::default()
+            };
+            let mut form = source_form::from_source(
+                &source,
+                source_form::SourceFormIdentity::default(),
+                ModSourceEditDestination::GlobalDefault,
+                "gitlab-gl4-form",
+            );
+            form.follow = Follow::Release;
+            let list = ReleaseListState::default();
+            let env = FormEnv {
+                has_modlist_destination: true,
+                logged_in: false,
+                release_list: &list,
+                category_options: &[],
+            };
+            let mut outcome = FormOutcome::default();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 1300.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        outcome = render(ctx, ui, palette, &mut form, &env);
+                    });
+                },
+            );
+            assert_eq!(
+                outcome.request_release_list.as_deref(),
+                Some("Group/Sub/Mod")
+            );
+            assert_eq!(form.kind, SourceKind::GitLab);
+            let mut labels = Vec::new();
+            for shape in output.shapes {
+                text(&shape.shape, &mut labels);
+            }
+            assert!(
+                !labels
+                    .iter()
+                    .any(|label| label.contains("Allow pre-releases"))
+            );
+            assert!(labels.iter().any(|label| label.contains("GitLab")));
+        }
+    }
+}
+
+#[cfg(test)]
+mod gitlab_gl6_tests {
+    use super::*;
+    use crate::app::gitlab_release_list::{RepositoryAssetChoice, RepositoryReleaseChoice};
+    use crate::app::mod_downloads::RepositoryProvider;
+
+    fn collect(shape: &egui::Shape, labels: &mut String) {
+        match shape {
+            egui::Shape::Text(text) => labels.push_str(text.galley.text()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect(shape, labels);
+                }
+            }
+            _ => {}
+        }
+    }
+    use egui_kittest::Harness;
+
+    struct Scene {
+        form: SourceForm,
+        list: ReleaseListState,
+    }
+
+    fn bounds(shape: &egui::Shape, label: &str) -> Option<egui::Rect> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| bounds(shape, label)),
+            _ => None,
+        }
+    }
+
+    fn click(harness: &mut Harness<'_, Scene>, label: &str) {
+        let pos = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| bounds(&shape.shape, label))
+            .unwrap_or_else(|| panic!("missing click target {label}"))
+            .center();
+        harness.input_mut().events.extend([
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        harness.run_steps(4);
+    }
+
+    #[test]
+    fn gitlab_gl6_versions_actual_release_asset_menus_and_scenes() {
+        for (theme, palette) in [("dark", ThemePalette::Dark), ("light", ThemePalette::Light)] {
+            for (width, size) in [
+                ("normal", egui::vec2(900.0, 1300.0)),
+                ("narrow", egui::vec2(620.0, 1300.0)),
+            ] {
+                let source = crate::app::mod_downloads::ModDownloadSource {
+                    tp2: "gl6mod".to_string(),
+                    name: "GitLab release fixture".to_string(),
+                    gitlab: Some("Group/Sub/Mod".to_string()),
+                    ..Default::default()
+                };
+                let mut form = source_form::from_source(
+                    &source,
+                    source_form::SourceFormIdentity::default(),
+                    ModSourceEditDestination::ThisModlist,
+                    "gl6-versions",
+                );
+                form.follow = Follow::Release;
+                form.release.clear();
+                form.asset = AssetPick::BestForOs;
+                let list = ReleaseListState {
+                    provider: Some(RepositoryProvider::GitLab),
+                    repo: "Group/Sub/Mod".to_string(),
+                    status: ReleaseListStatus::RepositoryReady(vec![RepositoryReleaseChoice {
+                        provider: RepositoryProvider::GitLab,
+                        tag: "v2/Case".to_string(),
+                        title: "Chosen release".to_string(),
+                        published_at: None,
+                        prerelease: None,
+                        assets: vec![RepositoryAssetChoice {
+                            name: "fixture.zip".to_string(),
+                            download_url: "https://example.invalid/fixture.zip".to_string(),
+                            size: Some(4),
+                            content_type: None,
+                            source_archive: false,
+                        }],
+                    }]),
+                    ..Default::default()
+                };
+                let mut fonts = false;
+                let mut harness = Harness::builder().with_size(size).build_state(
+                    move |ctx, scene: &mut Scene| {
+                        if !fonts {
+                            crate::ui::shared::redesign_fonts::install_redesign_fonts(ctx);
+                            fonts = true;
+                            ctx.request_repaint();
+                            return;
+                        }
+                        ctx.set_visuals(crate::ui::shared::redesign_visuals::build_for(palette));
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE.fill(redesign_shell_bg(palette)))
+                            .show(ctx, |_| {});
+                        egui::Area::new(egui::Id::new("gl6-versions-sheet"))
+                            .order(egui::Order::Tooltip)
+                            .fixed_pos(egui::Pos2::ZERO)
+                            .show(ctx, |ui| {
+                                ui.set_width(size.x - 32.0);
+                                let env = FormEnv {
+                                    has_modlist_destination: true,
+                                    logged_in: false,
+                                    release_list: &scene.list,
+                                    category_options: &[],
+                                };
+                                render(ctx, ui, palette, &mut scene.form, &env);
+                            });
+                    },
+                    Scene { form, list },
+                );
+                harness.run_steps(4);
+                click(&mut harness, "Newest");
+                click(&mut harness, "v2/Case · Chosen release");
+                assert_eq!(harness.state().form.release, "v2/Case");
+                click(&mut harness, "Best for this OS");
+                click(&mut harness, "fixture.zip");
+                assert_eq!(
+                    harness.state().form.asset,
+                    AssetPick::Named("fixture.zip".to_string())
+                );
+                assert_eq!(harness.state().form.kind, SourceKind::GitLab);
+                let mut labels = String::new();
+                for shape in &harness.output().shapes {
+                    collect(&shape.shape, &mut labels);
+                }
+                assert!(!labels.contains("Allow pre-releases"));
+                assert!(!labels.contains("Connect GitHub"));
+                if let Some(directory) = std::env::var_os("BIO_TEST_SCREENSHOT_DIR") {
+                    let path = std::path::PathBuf::from(directory);
+                    std::fs::create_dir_all(&path).unwrap();
+                    let image = harness.render().unwrap();
+                    std::fs::create_dir_all(&path).unwrap();
+                    let destination = path.join(format!("gitlab-versions-{theme}-{width}.png"));
+                    eprintln!(
+                        "GL6 snapshot parent exists={} destination={}",
+                        path.is_dir(),
+                        destination.display()
+                    );
+                    image.save(&destination).unwrap();
+                }
+            }
+        }
+    }
 }

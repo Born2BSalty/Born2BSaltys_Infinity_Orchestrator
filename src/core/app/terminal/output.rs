@@ -3,6 +3,9 @@
 
 mod accessors {
     use super::super::{EmbeddedTerminal, PromptInfo, analyze, analyze_error_block};
+    use crate::app::game_authority::GameSlot;
+    use crate::app::mod_downloads::normalize_mod_download_tp2;
+    use crate::app::step5::scripted_inputs::InstallModPlan;
 
     impl EmbeddedTerminal {
         #[must_use]
@@ -93,6 +96,18 @@ mod accessors {
         #[must_use]
         pub fn current_scripted_component_tp2(&self) -> Option<String> {
             self.current_component_tp2.clone()
+        }
+
+        pub(crate) fn set_install_mod_plan(&mut self, plan: InstallModPlan) {
+            self.install_mod_plan = plan;
+            self.current_component_slot = None;
+        }
+
+        pub(crate) fn install_mod_progress(&self) -> Option<(GameSlot, usize, usize)> {
+            let slot = self.current_component_slot?;
+            let tp2 = normalize_mod_download_tp2(self.current_component_tp2.as_deref()?);
+            let mods = self.install_mod_plan.get(&slot)?;
+            Some((slot, *mods.get(&tp2)?, mods.len()))
         }
 
         #[must_use]
@@ -248,7 +263,11 @@ mod capture {
                 let expanded = expand_escaped_newlines(line);
                 for sub in expanded.lines() {
                     if let Some(session) = self.capture_session.as_mut() {
+                        let previous_phase = session.phase();
                         session.observe_line(sub);
+                        if session.phase() != previous_phase {
+                            self.current_component_slot = None;
+                        }
                     }
                     super::super::scripted_inputs::update_current_component_from_output(self, sub);
                     if is_batch_line(sub) {
@@ -323,6 +342,138 @@ mod capture {
 #[cfg(test)]
 mod tests {
     use super::super::EmbeddedTerminal;
+
+    fn installer_component(term: &mut EmbeddedTerminal, tp2: &str, component: u32) {
+        term.update_important_lines(&format!(
+            "[2026-09-29T03:30:35Z INFO  mod_installer::installers] Installing mod WeiduBatchedComponents([WeiduComponent {{ tp_file: {tp2:?}, name: \"Fixture\", lang: \"0\", component: \"{component}\", component_name: \"Choice\", sub_component: \"\", version: \"1.0\" }}])\n"
+        ));
+    }
+
+    fn install_progress_terminal(game: &str) -> EmbeddedTerminal {
+        use crate::app::step5::answer_capture::{CaptureRunKey, CaptureSession};
+
+        let mut term = EmbeddedTerminal::new().expect("terminal");
+        term.set_capture_session(CaptureSession::new(
+            CaptureRunKey {
+                run_id: 1,
+                workspace_id: None,
+                generation: 1,
+                game_install: game.to_string(),
+            },
+            Vec::new(),
+        ));
+        term
+    }
+
+    fn rendered_install_heading(term: &EmbeddedTerminal, game: &str, running: bool) -> String {
+        use crate::app::state::WizardState;
+        use eframe::egui;
+
+        let mut state = WizardState::default();
+        state.step1.game_install = game.to_string();
+        state.step5.install_running = running;
+        egui::Context::default()
+            .run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::step5::content_dev_header_step5::render_dev_header(
+                        ui,
+                        &state,
+                        Some(term),
+                    );
+                });
+            })
+            .shapes
+            .into_iter()
+            .find_map(|clipped| match clipped.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with("Step 5: Install") => {
+                    Some(text.galley.text().to_string())
+                }
+                _ => None,
+            })
+            .expect("Step 5 heading")
+    }
+
+    #[test]
+    fn gallery_run_progress_follows_log_mods_across_component_events() {
+        use crate::app::game_authority::GameSlot;
+        use crate::app::step5::scripted_inputs::{load_from_logs, ordered_mods_from_logs};
+
+        let logs = [(
+            GameSlot::First,
+            concat!(
+                "~FORGOTTEN-ARMAMENT/SETUP-FORGOTTEN-ARMAMENT.TP2~ #0 #28 // First\n",
+                "~FORGOTTEN-ARMAMENT/SETUP-FORGOTTEN-ARMAMENT.TP2~ #0 #43 // More\n",
+                "~DLCMERGER.TP2~ #0 #1 // Next // @wlb-inputs: bio-json-v1:[\n",
+            )
+            .to_string(),
+        )];
+        assert!(load_from_logs(&logs, Vec::new()).is_err());
+        let plan = ordered_mods_from_logs(&logs);
+        for game in ["BGEE", "IWDEE"] {
+            let mut term = install_progress_terminal(game);
+            term.set_install_mod_plan(plan.clone());
+            assert_eq!(term.install_mod_progress(), None);
+
+            installer_component(&mut term, "forgotten-armament.tp2", 28);
+            assert_eq!(term.install_mod_progress(), Some((GameSlot::First, 1, 2)));
+            assert_eq!(
+                rendered_install_heading(&term, game, true),
+                format!("Step 5: Install, Logs, Diagnostics — Installing {game} mod 1/2"),
+            );
+            installer_component(
+                &mut term,
+                "FORGOTTEN-ARMAMENT/SETUP-FORGOTTEN-ARMAMENT.TP2",
+                43,
+            );
+            assert_eq!(term.install_mod_progress(), Some((GameSlot::First, 1, 2)));
+            installer_component(&mut term, "DLCMERGER.TP2", 1);
+            assert_eq!(term.install_mod_progress(), Some((GameSlot::First, 2, 2)));
+            assert_eq!(
+                rendered_install_heading(&term, game, false),
+                "Step 5: Install, Logs, Diagnostics",
+            );
+            installer_component(&mut term, "UNKNOWN.TP2", 9);
+            assert_eq!(term.install_mod_progress(), None);
+            installer_component(&mut term, "DLCMERGER.TP2", 1);
+            term.set_install_mod_plan(plan.clone());
+            assert_eq!(term.install_mod_progress(), None);
+        }
+    }
+
+    #[test]
+    fn same_mod_gets_its_ordinal_from_the_observed_eet_phase() {
+        use crate::app::game_authority::GameSlot;
+        use crate::app::step5::scripted_inputs::ordered_mods_from_logs;
+
+        let logs = [
+            (
+                GameSlot::First,
+                "~SHARED.TP2~ #0 #1 // Shared\n~FIRST.TP2~ #0 #2 // First only".to_string(),
+            ),
+            (
+                GameSlot::Second,
+                "~SECOND.TP2~ #0 #3 // Second only\n~SHARED.TP2~ #0 #1 // Shared\n~AFTER.TP2~ #0 #4 // After".to_string(),
+            ),
+        ];
+        let plan = ordered_mods_from_logs(&logs);
+        let mut term = install_progress_terminal("EET");
+        term.set_install_mod_plan(plan.clone());
+        installer_component(&mut term, "SHARED.TP2", 1);
+        assert_eq!(term.install_mod_progress(), None);
+
+        term.update_important_lines("Beginning pre EET install process\n");
+        installer_component(&mut term, "SHARED.TP2", 1);
+        assert_eq!(term.install_mod_progress(), Some((GameSlot::First, 1, 2)));
+        term.update_important_lines("Beginning EET install process\n");
+        assert_eq!(term.install_mod_progress(), None);
+        installer_component(&mut term, "SHARED.TP2", 1);
+        assert_eq!(term.install_mod_progress(), Some((GameSlot::Second, 2, 3)));
+
+        let mut term = install_progress_terminal("BG2EE");
+        term.set_install_mod_plan(plan);
+        installer_component(&mut term, "SHARED.TP2", 1);
+        assert_eq!(term.install_mod_progress(), Some((GameSlot::Second, 2, 3)));
+    }
 
     #[test]
     fn output_revision_moves_when_capped_buffer_is_full() {

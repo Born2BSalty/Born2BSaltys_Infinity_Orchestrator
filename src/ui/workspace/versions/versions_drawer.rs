@@ -1699,6 +1699,7 @@ mod tests {
 
     fn queue_test_card(tp2: &str, can_fetch: bool, locked: bool) -> VersionCard {
         VersionCard {
+            provider: None,
             tp2: tp2.to_string(),
             name: tp2.to_string(),
             status: versions_view::CardStatus::Fetch,
@@ -1809,6 +1810,7 @@ mod tests {
 
     fn fetch_asset(tp_file: &str) -> Step2UpdateAsset {
         Step2UpdateAsset {
+            resolved_repository: None,
             game_tab: "BGEE".to_string(),
             tp_file: tp_file.to_string(),
             label: tp_file.to_string(),
