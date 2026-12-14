@@ -23,7 +23,7 @@ Join the BIO Discord for:
 - modlist sharing
 - development discussion
 
-[![Discord](https://img.shields.io/badge/Discord-Join%20BIO-5865F2?logo=discord&logoColor=white)](https://discord.gg/zwHfmwcM6B)
+[![Discord](https://img.shields.io/badge/Discord-Join%20BIO-5865F2?logo=discord&logoColor=white)](https://discord.gg/sFWDEwfY8p)
 
 ## What BIO Does
 
