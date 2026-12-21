@@ -359,3 +359,18 @@ mode = ["BG2EE", "EET"]
 tab = "BG2EE"
 kind = "warning"
 message = "Use Spellhold Studios' TDD v1.14 with TDDz, and place TDD above TDDz. For any other TDD version, do not use TDDz."
+
+[[rules]]
+mod = "ja#bgt_advpack"
+component_id = ["11", "19"]
+mode = ["BGEE", "EET"]
+tab = ["bgee", "bg2ee"]
+kind = "included"
+message = "Already restored in BG:EE."
+
+[[rules]]
+mod = "ja#bgt_advpack"
+component_id = "50"
+mode = ["EET", "BGEE", "BG2EE"]
+kind = "mismatch"
+message = "Disabled for BGEE, EET, and BG2EE. Use BGEE Classic Movies on BGEE. EET already supplies the movie."
