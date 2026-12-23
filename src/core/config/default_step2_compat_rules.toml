@@ -359,3 +359,39 @@ mode = ["BG2EE", "EET"]
 tab = "BG2EE"
 kind = "warning"
 message = "Use Spellhold Studios' TDD v1.14 with TDDz, and place TDD above TDDz. For any other TDD version, do not use TDDz."
+
+[[rules]]
+mod = "ja#bgt_advpack"
+component_id = ["11", "19"]
+mode = ["BGEE", "EET"]
+tab = ["bgee", "bg2ee"]
+kind = "included"
+message = "Already restored in BG:EE."
+
+[[rules]]
+mod = "ja#bgt_advpack"
+component_id = "50"
+mode = ["EET", "BGEE", "BG2EE"]
+kind = "mismatch"
+message = "Disabled for BGEE, EET, and BG2EE. Use BGEE Classic Movies on BGEE. EET already supplies the movie."
+
+[[rules]]
+mod = "cdtweaks"
+component_id = "4130"
+mode = ["BG2EE"]
+tab = ["BG2EE"]
+kind = "missing_dep"
+related_mod = "xan"
+related_component = "0"
+message = "Requires Xan NPC on BG2EE."
+
+[[rules]]
+mod = "cdtweaks"
+component_id = "4130"
+mode = ["BG2EE"]
+tab = ["BG2EE"]
+kind = "order_block"
+related_mod = "xan"
+related_component = "0"
+position = "after"
+message = "Install Xan NPC before Make Xan a Generalist Mage."
