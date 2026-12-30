@@ -84,6 +84,7 @@ pub fn populate_wizard_state_from_workspace(
     wizard_state.step2.versions_ui = crate::app::state::VersionsDrawerUi::default();
     wizard_state.step2.pending_log_ticks.clear();
     wizard_state.step3.pending_log_placements.clear();
+    wizard_state.step3.pending_component_uncheck_signature = None;
     wizard_state.step1.game_install = entry.game.to_legacy_string().to_string();
     wizard_state.step2.active_game_tab = game_authority::normalized_tab(
         &wizard_state.step1.game_install,
@@ -340,8 +341,12 @@ pub(crate) fn restore_separators(
 
 pub fn sync_step3_from_step2_if_changed(wizard_state: &mut WizardState) {
     use crate::app::app_nav::{step2_selection_signature, step3_has_no_real_items};
-    use crate::app::app_step3_sync_flow::sync_step3_from_step2;
+    use crate::app::app_step3_sync_flow::reconcile_step3_from_step2;
 
+    let uncheck_signature = wizard_state
+        .step3
+        .pending_component_uncheck_signature
+        .take();
     if wizard_state.step2.is_scanning || wizard_state.step1.installs_exactly_from_weidu_logs() {
         return;
     }
@@ -351,7 +356,10 @@ pub fn sync_step3_from_step2_if_changed(wizard_state: &mut WizardState) {
         .as_deref()
         .is_none_or(|existing| existing != signature);
     if step3_has_no_real_items(wizard_state) || changed {
-        sync_step3_from_step2(wizard_state);
+        let preserve_current_order = wizard_state.last_step2_sync_signature.is_some()
+            && wizard_state.step3.pending_log_placements.is_empty()
+            && uncheck_signature.as_ref() == Some(&signature);
+        reconcile_step3_from_step2(wizard_state, preserve_current_order);
         wizard_state.set_last_step2_sync_signature(signature);
     }
 }
@@ -1914,13 +1922,13 @@ mod tests {
         fn named(prefix: &str) -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             static N: AtomicU64 = AtomicU64::new(0);
-            let root = Self(std::env::temp_dir().join(format!(
+            let path = std::env::temp_dir().join(format!(
                 "{prefix}_{}_{}",
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
-            )));
-            std::fs::create_dir_all(&root.0).expect("create temp root");
-            root
+            ));
+            std::fs::create_dir(&path).expect("create exclusive temp root");
+            Self(path)
         }
 
         fn path_of(&self, name: &str) -> String {
@@ -2067,6 +2075,307 @@ mod tests {
         recompute_mod_checked(&mut ws.step2.bgee_mods);
         ws.step2.next_selection_order = max_selected_order(&ws.step2.bgee_mods) + 1;
         crate::app::app_step3_sync_flow::sync_step3_from_step2(ws);
+    }
+
+    fn manually_ordered_uncheck_state() -> WizardState {
+        let names = ["A", "B", "C", "D", "E"];
+        let mut ws = WizardState::default();
+        ws.step1.game_install = "BGEE".to_string();
+        ws.step2.bgee_mods = lettered_mods(&names);
+        apply_plain(&lettered_order(&names[..4]), &mut ws.step2.bgee_mods);
+        recompute_mod_checked(&mut ws.step2.bgee_mods);
+        sync_step3_from_step2_if_changed(&mut ws);
+        ws.step3
+            .bgee_items
+            .sort_by(|a, b| b.mod_name.cmp(&a.mod_name));
+        ws
+    }
+
+    fn uncheck_from_step3(ws: &mut WizardState, tab: &str, name: &str) {
+        use crate::ui::step3::service_component_uncheck_step3::apply_component_unchecks;
+        let request = (format!("{name}/Setup-{name}.tp2"), "0".to_string());
+        apply_component_unchecks(ws, tab, &[request]);
+    }
+
+    #[test]
+    fn step3_uncheck_preserves_order_at_each_position_and_after_reload() {
+        use crate::registry::store_workspace::WorkspaceStore;
+
+        let root = TempRoot::named("bio_step3_uncheck_order");
+        let store = WorkspaceStore::new_with_path(root.0.join("workspace.json"));
+        for (removed, expected) in [
+            ("D", ["C", "B", "A"]),
+            ("B", ["D", "C", "A"]),
+            ("A", ["D", "C", "B"]),
+        ] {
+            let mut ws = manually_ordered_uncheck_state();
+            sync_step3_from_step2_if_changed(&mut ws);
+            let prior = extract_workspace_state_from_wizard(&ws, &ModlistWorkspaceState::default());
+            assert_eq!(prior.order_bgee, lettered_order(&["D", "C", "B", "A"]));
+
+            uncheck_from_step3(&mut ws, "BGEE", removed);
+            sync_step3_from_step2_if_changed(&mut ws);
+            let removed_mod = ws
+                .step2
+                .bgee_mods
+                .iter()
+                .find(|m| m.tp_file == format!("{removed}/Setup-{removed}.tp2"))
+                .expect("fixture mod");
+            assert!(!removed_mod.components[0].checked);
+            assert_eq!(removed_mod.components[0].selected_order, None);
+
+            let saved = extract_workspace_state_from_wizard(&ws, &prior);
+            assert_eq!(saved.order_bgee, lettered_order(&expected));
+            store.save(&saved).expect("save workspace");
+            let reloaded = store.load().expect("load workspace");
+            let mut reopened = WizardState::default();
+            open_workspace(&reloaded, Game::BGEE, &mut reopened);
+            scan_and_sync(
+                &mut reopened,
+                &["A", "B", "C", "D", "E"],
+                &reloaded.order_bgee,
+            );
+            sync_step3_from_step2_if_changed(&mut reopened);
+            assert_eq!(
+                shape(&reopened.step3.bgee_items),
+                shape(&ws.step3.bgee_items)
+            );
+        }
+    }
+
+    #[test]
+    fn step3_uncheck_keeps_expanded_and_split_group_metadata() {
+        let mut ws = manually_ordered_uncheck_state();
+        let mut extra = comp("1", "Extra A component");
+        extra.checked = true;
+        extra.selected_order = Some(5);
+        ws.step2.bgee_mods[0].components.push(extra);
+        sync_step3_from_step2_if_changed(&mut ws);
+
+        let items = &mut ws.step3.bgee_items;
+        let mut split_parent = items
+            .iter()
+            .find(|row| row.is_mod_header() && row.mod_name == "A")
+            .expect("A header")
+            .clone();
+        split_parent.block_id.push_str("::split8");
+        split_parent.parent_placeholder = true;
+        let split = split_parent.block_id.clone();
+        let split_child = items
+            .iter()
+            .position(|row| !row.is_parent && row.mod_name == "A" && row.component_id == "1")
+            .expect("second A component");
+        items[split_child].block_id.clone_from(&split);
+        items.insert(split_child, split_parent);
+        ws.step3.bgee_clone_seq = 9;
+
+        let removed = items
+            .iter()
+            .find(|row| row.is_mod_header() && row.mod_name == "B")
+            .expect("B header")
+            .block_id
+            .clone();
+        ws.step3.bgee_collapsed_blocks = vec![split.clone(), removed.clone()];
+        ws.step3.bgee_locked_blocks = vec![split.clone(), removed.clone()];
+        let expected: Vec<_> = items
+            .iter()
+            .filter(|row| row.block_id != removed)
+            .cloned()
+            .collect();
+
+        uncheck_from_step3(&mut ws, "BGEE", "B");
+        sync_step3_from_step2_if_changed(&mut ws);
+        assert_eq!(ws.step3.bgee_items, expected);
+        assert_eq!(ws.step3.bgee_collapsed_blocks, std::slice::from_ref(&split));
+        assert_eq!(ws.step3.bgee_locked_blocks, [split]);
+        assert_eq!(ws.step3.bgee_clone_seq, 9);
+
+        let saved = extract_workspace_state_from_wizard(&ws, &ModlistWorkspaceState::default());
+        let mut expected_order = lettered_order(&["D", "C", "A", "A"]);
+        expected_order[3].id = 1;
+        assert_eq!(saved.order_bgee, expected_order);
+    }
+
+    #[test]
+    fn step3_uncheck_reconciles_a_stale_component_row() {
+        let mut ws = manually_ordered_uncheck_state();
+        let extra_row = ws.step3.bgee_items[1].clone();
+        ws.step3.bgee_items.push(extra_row);
+
+        uncheck_from_step3(&mut ws, "BGEE", "B");
+        sync_step3_from_step2_if_changed(&mut ws);
+        assert_eq!(
+            shape(&ws.step3.bgee_items),
+            ["D:", "D0", "C:", "C0", "A:", "A0"]
+        );
+        assert_eq!(
+            ws.step3.bgee_collapsed_blocks,
+            step3_sync::collect_parent_block_ids(&ws.step3.bgee_items)
+        );
+    }
+
+    #[test]
+    fn step3_uncheck_keeps_a_partially_unchecked_group_expanded() {
+        let mut ws = manually_ordered_uncheck_state();
+        let mut extra = comp("1", "Extra A component");
+        extra.checked = true;
+        extra.selected_order = Some(max_selected_order(&ws.step2.bgee_mods) + 1);
+        ws.step2.bgee_mods[0].components.push(extra);
+        sync_step3_from_step2_if_changed(&mut ws);
+
+        let group = ws
+            .step3
+            .bgee_items
+            .iter()
+            .find(|row| row.is_mod_header() && row.mod_name == "A")
+            .expect("A header")
+            .block_id
+            .clone();
+        let components: Vec<_> = ws
+            .step3
+            .bgee_items
+            .iter()
+            .filter(|row| row.block_id == group && !row.is_parent)
+            .map(|row| row.component_id.as_str())
+            .collect();
+        assert_eq!(components, ["0", "1"]);
+        ws.step3.bgee_collapsed_blocks.retain(|id| id != &group);
+
+        uncheck_from_step3(&mut ws, "BGEE", "A");
+        sync_step3_from_step2_if_changed(&mut ws);
+
+        let mut rows = ws
+            .step3
+            .bgee_items
+            .iter()
+            .filter(|row| row.block_id == group);
+        let header = rows.next().expect("surviving A header");
+        assert!(header.is_mod_header());
+        assert_eq!(header.mod_name, "A");
+        let child = rows.next().expect("surviving A component");
+        assert!(!child.is_parent);
+        assert_eq!(child.component_id, "1");
+        assert!(rows.next().is_none());
+        assert!(!ws.step3.bgee_collapsed_blocks.contains(&group));
+        assert!(!ws.step2.bgee_mods[0].components[0].checked);
+        assert!(ws.step2.bgee_mods[0].components[1].checked);
+    }
+
+    #[test]
+    fn consecutive_step3_unchecks_keep_order_across_eet_tabs() {
+        use crate::app::step3_separators::separator_row;
+
+        let mut ws = manually_ordered_uncheck_state();
+        ws.step1.game_install = "EET".to_string();
+        ws.step2.bg2ee_mods = lettered_mods(&["X"]);
+        apply_plain(&lettered_order(&["X"]), &mut ws.step2.bg2ee_mods);
+        recompute_mod_checked(&mut ws.step2.bg2ee_mods);
+        sync_step3_from_step2_if_changed(&mut ws);
+        ws.step3
+            .bgee_items
+            .sort_by(|a, b| b.mod_name.cmp(&a.mod_name));
+        let separator = "SEPARATOR::1".to_string();
+        ws.step3
+            .bg2ee_items
+            .insert(0, separator_row("Group", separator.clone()));
+        ws.step3.bg2ee_collapsed_blocks.push(separator);
+        let x_block = ws.step3.bg2ee_items[1].block_id.clone();
+        ws.step3.bg2ee_locked_blocks.push(x_block);
+        ws.step3.bgee_collapsed_blocks.clear();
+        ws.step3.bgee_clone_seq = 9;
+        let first_survivors: Vec<_> = ws
+            .step3
+            .bgee_items
+            .iter()
+            .filter(|row| matches!(row.mod_name.as_str(), "A" | "C"))
+            .cloned()
+            .collect();
+
+        uncheck_from_step3(&mut ws, "BGEE", "B");
+        ws.step3.active_game_tab = "BG2EE".to_string();
+        uncheck_from_step3(&mut ws, "BG2EE", "X");
+        ws.step3.active_game_tab = "BGEE".to_string();
+        uncheck_from_step3(&mut ws, "BGEE", "D");
+        sync_step3_from_step2_if_changed(&mut ws);
+        assert_eq!(ws.step3.bg2ee_items, [] as [Step3ItemState; 0]);
+        assert_eq!(ws.step3.bg2ee_collapsed_blocks, [] as [String; 0]);
+        assert_eq!(ws.step3.bg2ee_locked_blocks, [] as [String; 0]);
+        assert_eq!(ws.step3.bgee_items, first_survivors);
+        assert_eq!(ws.step3.bgee_collapsed_blocks, [] as [String; 0]);
+        assert_eq!(ws.step3.bgee_clone_seq, 9);
+        assert_eq!(ws.step3.pending_separators[0].0, GameSlot::Second);
+        assert_eq!(shape(&ws.step3.bgee_items), ["C:", "C0", "A:", "A0"]);
+
+        uncheck_from_step3(&mut ws, "BGEE", "A");
+        sync_step3_from_step2_if_changed(&mut ws);
+        assert_eq!(shape(&ws.step3.bgee_items), ["C:", "C0"]);
+    }
+
+    #[test]
+    fn a_real_step2_order_change_still_syncs_after_a_step3_uncheck() {
+        use crate::ui::step2::tree_selection_rules_step2::set_component_checked_state;
+
+        let mut ws = manually_ordered_uncheck_state();
+        uncheck_from_step3(&mut ws, "BGEE", "B");
+        apply_plain(&lettered_order(&["D", "A", "C"]), &mut ws.step2.bgee_mods);
+        recompute_mod_checked(&mut ws.step2.bgee_mods);
+        sync_step3_from_step2_if_changed(&mut ws);
+        assert_eq!(
+            shape(&ws.step3.bgee_items),
+            ["D:", "D0", "A:", "A0", "C:", "C0"]
+        );
+        assert!(ws.step3.pending_component_uncheck_signature.is_none());
+
+        ws.step2.next_selection_order = max_selected_order(&ws.step2.bgee_mods) + 1;
+        for index in [1, 4] {
+            let component = &mut ws.step2.bgee_mods[index].components[0];
+            component.checked = true;
+            set_component_checked_state(component, &mut ws.step2.next_selection_order);
+        }
+        recompute_mod_checked(&mut ws.step2.bgee_mods);
+        sync_step3_from_step2_if_changed(&mut ws);
+        let saved = extract_workspace_state_from_wizard(&ws, &ModlistWorkspaceState::default());
+        assert_eq!(saved.order_bgee, lettered_order(&["D", "A", "C", "B", "E"]));
+    }
+
+    #[test]
+    fn deferred_workspace_sync_discards_a_pending_step3_uncheck() {
+        for scanning in [false, true] {
+            let mut ws = manually_ordered_uncheck_state();
+            uncheck_from_step3(&mut ws, "BGEE", "B");
+            assert!(ws.step3.pending_component_uncheck_signature.is_some());
+            ws.step2.is_scanning = scanning;
+            if !scanning {
+                ws.step1.install_mode = Step1State::INSTALL_MODE_EXACT_WEIDU_LOGS.to_string();
+            }
+            sync_step3_from_step2_if_changed(&mut ws);
+            assert!(ws.step3.pending_component_uncheck_signature.is_none());
+            assert_eq!(
+                shape(&ws.step3.bgee_items),
+                ["D:", "D0", "C:", "C0", "A:", "A0"]
+            );
+
+            ws.step2.is_scanning = false;
+            ws.step1.install_mode = Step1State::INSTALL_MODE_BUILD_FROM_SCANNED_MODS.to_string();
+            sync_step3_from_step2_if_changed(&mut ws);
+            assert_eq!(
+                shape(&ws.step3.bgee_items),
+                ["A:", "A0", "C:", "C0", "D:", "D0"]
+            );
+        }
+    }
+
+    #[test]
+    fn forced_step3_sync_discards_a_pending_step3_uncheck() {
+        let mut ws = manually_ordered_uncheck_state();
+        uncheck_from_step3(&mut ws, "BGEE", "B");
+        assert!(ws.step3.pending_component_uncheck_signature.is_some());
+        crate::app::app_step3_sync_flow::sync_step3_from_step2(&mut ws);
+        assert!(ws.step3.pending_component_uncheck_signature.is_none());
+        assert_eq!(
+            shape(&ws.step3.bgee_items),
+            ["A:", "A0", "C:", "C0", "D:", "D0"]
+        );
     }
 
     #[test]

@@ -87,7 +87,8 @@ fn load_component_deprecated_hits(tp2_path: &str) -> HashMap<String, DeprecatedH
 }
 
 fn load_component_deprecated_hits_uncached(tp2_path: &str) -> HashMap<String, DeprecatedHit> {
-    let Ok(tp2_text) = fs::read_to_string(tp2_path) else {
+    let Ok(tp2_text) = crate::app::compat_text::read_compat_text(std::path::Path::new(tp2_path))
+    else {
         return HashMap::new();
     };
 
@@ -242,3 +243,7 @@ fn parse_designated_id(upper_line: &str) -> Option<String> {
 fn deprecated_source(tp2_path: &str) -> String {
     tp2_path.trim().to_string()
 }
+
+#[cfg(test)]
+#[path = "compat_deprecated_scan_tests.rs"]
+mod tests;

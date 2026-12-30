@@ -16,6 +16,7 @@ pub(super) fn start_step2_scan(
     step2_cancel: &mut Option<Arc<AtomicBool>>,
     step2_progress_queue: &mut VecDeque<(usize, usize, String)>,
 ) {
+    state.step3.pending_component_uncheck_signature = None;
     cancel_step2_scan(state, step2_cancel.as_ref());
     let (tx, rx) = mpsc::channel::<Step2ScanEvent>();
     let cancel = Arc::new(AtomicBool::new(false));
