@@ -29,8 +29,12 @@ struct TabRebuild {
 fn reconcile_tab(
     source: &TabSource<'_>,
     pending: &mut Vec<(GameSlot, Vec<SeparatorAnchor>)>,
-) -> TabRebuild {
-    let mut children = reconcile_step3_children(source.current, build_step3_items(source.mods));
+    preserve_current_order: bool,
+) -> Option<TabRebuild> {
+    let fresh = build_step3_items(source.mods);
+    let expected_children =
+        preserve_current_order.then(|| fresh.iter().filter(|item| !item.is_parent).count());
+    let mut children = reconcile_step3_children(source.current, fresh, preserve_current_order);
     for (log_order, placed) in &source.placements {
         place_logged_children(&mut children, log_order, placed);
     }
@@ -42,10 +46,17 @@ fn reconcile_tab(
                 pending.push((source.tree, captured));
             }
         }
-        return TabRebuild {
+        return Some(TabRebuild {
             items: Vec::new(),
             collapsed: Vec::new(),
-        };
+        });
+    }
+    if expected_children == Some(children.len())
+        && source.placements.is_empty()
+        && pending_idx.is_none()
+        && same_component_rows(source.current, &children)
+    {
+        return None;
     }
     let anchors = pending_idx.map_or_else(
         || capture_separator_anchors(source.current, source.collapsed),
@@ -61,10 +72,40 @@ fn reconcile_tab(
             collapsed.push(block_id.clone());
         }
     }
-    TabRebuild { items, collapsed }
+    Some(TabRebuild { items, collapsed })
+}
+
+fn same_component_rows(current: &[Step3ItemState], fresh: &[Step3ItemState]) -> bool {
+    let mut current = current.iter().filter(|item| !item.is_parent);
+    fresh.iter().all(|item| {
+        current.next().is_some_and(|existing| {
+            let mut item = item.clone();
+            item.block_id.clone_from(&existing.block_id);
+            &item == existing
+        })
+    }) && current.next().is_none()
+}
+
+fn retain_group_metadata(
+    items: &[Step3ItemState],
+    collapsed: &mut Vec<String>,
+    locked: &mut Vec<String>,
+) {
+    let groups: BTreeSet<_> = items
+        .iter()
+        .filter(|item| item.is_parent)
+        .map(|item| item.block_id.as_str())
+        .collect();
+    collapsed.retain(|id| groups.contains(id.as_str()));
+    locked.retain(|id| groups.contains(id.as_str()));
 }
 
 pub(crate) fn sync_step3_from_step2(state: &mut WizardState) {
+    state.step3.pending_component_uncheck_signature = None;
+    reconcile_step3_from_step2(state, false);
+}
+
+pub(crate) fn reconcile_step3_from_step2(state: &mut WizardState, preserve_current_order: bool) {
     let placements = std::mem::take(&mut state.step3.pending_log_placements);
     let mut pending = std::mem::take(&mut state.step3.pending_separators);
     let placements_for = |tree: GameSlot| -> Vec<TabPlacement<'_>> {
@@ -84,6 +125,7 @@ pub(crate) fn sync_step3_from_step2(state: &mut WizardState) {
             placements: placements_for(GameSlot::First),
         },
         &mut pending,
+        preserve_current_order,
     );
     let second_tab = reconcile_tab(
         &TabSource {
@@ -94,14 +136,37 @@ pub(crate) fn sync_step3_from_step2(state: &mut WizardState) {
             placements: placements_for(GameSlot::Second),
         },
         &mut pending,
+        preserve_current_order,
     );
     state.step3.pending_separators = pending;
-    state.step3.bgee_items = first_tab.items;
-    state.step3.bg2ee_items = second_tab.items;
-    state.step3.bgee_collapsed_blocks = first_tab.collapsed;
-    state.step3.bg2ee_collapsed_blocks = second_tab.collapsed;
-    state.step3.bgee_clone_seq = 1;
-    state.step3.bg2ee_clone_seq = 1;
+    if let Some(tab) = first_tab {
+        state.step3.bgee_items = tab.items;
+        state.step3.bgee_collapsed_blocks = tab.collapsed;
+        state.step3.bgee_clone_seq = 1;
+        if preserve_current_order && state.step3.bgee_items.is_empty() {
+            state.step3.bgee_locked_blocks.clear();
+        }
+    } else {
+        retain_group_metadata(
+            &state.step3.bgee_items,
+            &mut state.step3.bgee_collapsed_blocks,
+            &mut state.step3.bgee_locked_blocks,
+        );
+    }
+    if let Some(tab) = second_tab {
+        state.step3.bg2ee_items = tab.items;
+        state.step3.bg2ee_collapsed_blocks = tab.collapsed;
+        state.step3.bg2ee_clone_seq = 1;
+        if preserve_current_order && state.step3.bg2ee_items.is_empty() {
+            state.step3.bg2ee_locked_blocks.clear();
+        }
+    } else {
+        retain_group_metadata(
+            &state.step3.bg2ee_items,
+            &mut state.step3.bg2ee_collapsed_blocks,
+            &mut state.step3.bg2ee_locked_blocks,
+        );
+    }
     state.step3.bgee_selected.clear();
     state.step3.bg2ee_selected.clear();
     state.step3.bgee_drag_from = None;
@@ -118,6 +183,7 @@ pub(crate) fn sync_step3_from_step2(state: &mut WizardState) {
 fn reconcile_step3_children(
     current: &[Step3ItemState],
     fresh: Vec<Step3ItemState>,
+    preserve_current_order: bool,
 ) -> Vec<Step3ItemState> {
     let current_order: Vec<String> = current
         .iter()
@@ -136,7 +202,7 @@ fn reconcile_step3_children(
         && current_order
             .iter()
             .all(|key| fresh_by_key.contains_key(key));
-    if same_selected_set && current_order != fresh_order {
+    if !preserve_current_order && same_selected_set && current_order != fresh_order {
         let mut reordered_children = Vec::<Step3ItemState>::new();
         for key in fresh_order {
             if let Some(fresh_item) = fresh_by_key.remove(&key) {
